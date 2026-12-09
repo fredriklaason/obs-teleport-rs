@@ -6,6 +6,11 @@
 //! round trip, so the estimate from the fastest exchange in a sliding window
 //! is used. The offset handed out moves toward new estimates at no more than
 //! [`MAX_SLEW_PER_SECOND`], so OBS never sees a timestamp jump.
+//!
+//! The first exchange sets the starting offset, and it can be off by half
+//! a stalled round trip (a pong held 20 ms behind video under load reads as
+//! 10 ms). Until the window is full the offset may therefore move at
+//! [`SETTLING_SLEW_PER_SECOND`], fixing such a start within a second.
 
 use std::collections::VecDeque;
 
@@ -14,6 +19,11 @@ pub const WINDOW: usize = 16;
 
 /// Fastest the handed-out offset may move: 1 ms per second.
 pub const MAX_SLEW_PER_SECOND: f64 = 0.001;
+
+/// Fastest it may move while the window fills (the first 8 s): 20 ms per
+/// second, at most 0.33 ms between two 60 fps frames, so timestamps still
+/// only move forward and frame spacing changes by 2 % at most.
+pub const SETTLING_SLEW_PER_SECOND: f64 = 0.02;
 
 /// One Ping/Pong exchange. `t1`, `t4` are on the local clock, `t2`, `t3` on
 /// the remote clock, all in nanoseconds.
@@ -89,7 +99,12 @@ impl ClockEstimator {
         let target = self.target()? as f64;
         let (current, since) = self.current?;
         let elapsed = now.saturating_sub(since) as f64;
-        let step = elapsed * MAX_SLEW_PER_SECOND;
+        let rate = if self.window.len() < WINDOW {
+            SETTLING_SLEW_PER_SECOND
+        } else {
+            MAX_SLEW_PER_SECOND
+        };
+        let step = elapsed * rate;
         let next = current + (target - current).clamp(-step, step);
         self.current = Some((next, now.max(since)));
         Some(next.round() as i64)
