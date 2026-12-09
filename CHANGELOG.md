@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 (2026-12-09)
 
 - Clearer settings in OBS. The Tools dialog says what it sends and opens
   with "Send this OBS's output" instead of "Teleport Enabled". Every setting
@@ -8,6 +8,12 @@
   when to pick HEVC or H.264, when Paired is worth it, and why buffered
   output suits streaming. Each settings window has a Help button that opens
   the guide. Saved settings are unchanged.
+- A log for field tests. Senders now log one line a minute per receiver
+  (frame rate, bitrate, encode time, peak queue, drops), and both sides log
+  a summary when a connection ends: duration, frames, drops, worst minute
+  latency p95 and average bitrate. About 13 KB per hour per side; share it
+  with Help → Log Files → Upload Current Log File. The log also names the
+  plugin version.
 
 ## 1.1.0 (2026-12-09)
 
