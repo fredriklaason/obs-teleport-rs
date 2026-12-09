@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 (2026-12-09)
 
 - Receiving sources show video about 15-25 ms sooner. OBS paces a buffered
   async source from the first frame it gets, holding every later frame as
