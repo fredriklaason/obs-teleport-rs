@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (2026-12-09)
 
-- Senders default to Open mode (unencrypted), for sending between your own
-  machines on a home LAN. Choose Paired in the sender's settings to
-  encrypt. A 1.0.0 sender left on the default becomes Open after the
-  update, and its receivers that hold a pairing code refuse it until the
-  code is cleared or the sender is set back to Paired.
+**Behaviour change: senders now default to Open (unencrypted).** Most
+streamers send between their own machines on a home LAN. A 1.0.0 sender
+left on the default stops encrypting after the update, and receivers that
+hold its pairing code refuse it until the code is cleared or the sender is
+set back to Paired in its settings. The wire format is unchanged, so 1.0.0
+and 1.1.0 senders and receivers work together.
 
 - JPEG frames encode and decode in up to 16 strips at once. With one core
   busy (as on a streaming machine), 1080p60 latency p95 drops from 8.0 ms
