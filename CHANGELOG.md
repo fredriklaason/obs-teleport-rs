@@ -12,6 +12,8 @@
 - When the H.264/HEVC decoder is busy and turns an access unit away, the
   receiver reads its pictures and sends the access unit again. It dropped
   it before, which spoiled the picture until the next keyframe.
+- The receiver no longer counts a packet that decodes to no picture, such
+  as repeated parameter sets, as a dropped frame.
 
 ## 1.2.0 (2026-12-09)
 
