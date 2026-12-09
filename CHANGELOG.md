@@ -9,6 +9,9 @@
   filter's video for receivers already connected. Changing a setting that
   leaves the sender as it was dropped the filter's receiver count to 0, so
   it stopped rendering until they reconnected.
+- When the H.264/HEVC decoder is busy and turns an access unit away, the
+  receiver reads its pictures and sends the access unit again. It dropped
+  it before, which spoiled the picture until the next keyframe.
 
 ## 1.2.0 (2026-12-09)
 
