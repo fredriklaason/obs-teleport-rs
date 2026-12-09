@@ -52,11 +52,16 @@ pub fn send(sender: &Sender, start: Instant, t0: u64, stop: &AtomicBool) -> Vec<
         if stop.load(Ordering::Acquire) {
             return pushed;
         }
-        let planes = packet(n);
-        let planes: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
         pushed.push(engine::clock::now());
-        sender.push_audio(0, &planes, FRAMES, RATE, t0 + offset_ns(n));
+        push(sender, n, t0 + offset_ns(n));
     }
+}
+
+/// Pushes packet `n` on track 0 with capture time `timestamp_ns`.
+pub fn push(sender: &Sender, n: u64, timestamp_ns: u64) {
+    let planes = packet(n);
+    let planes: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    sender.push_audio(0, &planes, FRAMES, RATE, timestamp_ns);
 }
 
 /// What a received packet holds.

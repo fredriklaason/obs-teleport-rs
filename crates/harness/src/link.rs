@@ -7,11 +7,18 @@
 //! serialises them at line rate. Gigabit Ethernet carries about 940 Mbit/s
 //! of TCP payload, so `--link 940` models it. The receiver's direction
 //! (pings, keyframe requests) is not limited; it is a few bytes a second.
+//!
+//! `--chaos` gives the link [`Faults`]: it then relays whole protocol
+//! messages instead of bytes, so it can cut a connection in the middle of a
+//! video message, stall it, slow it down, follow a restarted sender to its
+//! new port, and run the sender's clock fast or slow by rewriting every
+//! sender timestamp. The stream is in Open mode there, so messages are
+//! readable.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,10 +32,106 @@ pub struct Link {
     accept: Option<JoinHandle<()>>,
 }
 
+/// What `--chaos` does to a link. Shared with the relay threads; every
+/// setter takes effect on the next message.
+pub struct Faults {
+    upstream: Mutex<SocketAddr>,
+    /// Bumped to cut every open connection in its next video message.
+    cut: AtomicU64,
+    /// No sender byte passes before this (`stall`).
+    stalled_until: Mutex<Option<Instant>>,
+    /// Share of the link's rate available, as f64 bits (1.0 normally).
+    rate_share: AtomicU64,
+    /// The sender's clock runs this many parts per million fast (negative:
+    /// slow) from `drift_epoch_ns` on, as f64 bits.
+    drift_ppm: AtomicU64,
+    drift_epoch_ns: u64,
+}
+
+impl Faults {
+    pub fn new(upstream: SocketAddr) -> Arc<Faults> {
+        Arc::new(Faults {
+            upstream: Mutex::new(upstream),
+            cut: AtomicU64::new(0),
+            stalled_until: Mutex::new(None),
+            rate_share: AtomicU64::new(1.0f64.to_bits()),
+            drift_ppm: AtomicU64::new(0.0f64.to_bits()),
+            drift_epoch_ns: engine::clock::now(),
+        })
+    }
+
+    /// New connections go to this sender.
+    pub fn set_upstream(&self, addr: SocketAddr) {
+        *self.upstream.lock().unwrap() = addr;
+    }
+
+    /// Closes every open connection, both sides, partway through its next
+    /// video message.
+    pub fn cut(&self) {
+        self.cut.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn stall(&self, for_: Duration) {
+        *self.stalled_until.lock().unwrap() = Some(Instant::now() + for_);
+    }
+
+    pub fn set_rate_share(&self, share: f64) {
+        self.rate_share.store(share.to_bits(), Ordering::Release);
+    }
+
+    pub fn set_drift_ppm(&self, ppm: f64) {
+        self.drift_ppm.store(ppm.to_bits(), Ordering::Release);
+    }
+
+    /// A sender-clock time as the drifting sender clock reads it.
+    pub fn drifted(&self, t: u64) -> u64 {
+        let ppm = f64::from_bits(self.drift_ppm.load(Ordering::Acquire));
+        let since = t as f64 - self.drift_epoch_ns as f64;
+        (t as f64 + since * ppm * 1e-6).round().max(0.0) as u64
+    }
+
+    fn rate_share(&self) -> f64 {
+        f64::from_bits(self.rate_share.load(Ordering::Acquire))
+    }
+
+    fn wait_while_stalled(&self) {
+        let until = *self.stalled_until.lock().unwrap();
+        if let Some(until) = until {
+            wait_until(until);
+        }
+    }
+
+    /// Rewrites every sender-clock time in `message`.
+    fn drift(&self, message: &mut engine::proto::Message) {
+        use engine::proto::Message;
+        match message {
+            Message::Video(v) => v.timestamp_ns = self.drifted(v.timestamp_ns),
+            Message::VideoPart(p) => p.timestamp_ns = self.drifted(p.timestamp_ns),
+            Message::Audio(a) => a.timestamp_ns = self.drifted(a.timestamp_ns),
+            Message::Pong(p) => {
+                p.t2 = self.drifted(p.t2);
+                p.t3 = self.drifted(p.t3);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Link {
     /// Listens on a free localhost port and relays every connection to
     /// `upstream`, its downstream direction limited to `mbps`.
     pub fn start(upstream: SocketAddr, mbps: f64) -> io::Result<Link> {
+        Link::listen(mbps, None, upstream)
+    }
+
+    /// The same, relaying messages with `faults` applied; the upstream
+    /// address is the one `faults` holds.
+    pub fn with_faults(faults: Arc<Faults>, mbps: f64) -> io::Result<Link> {
+        let upstream = *faults.upstream.lock().unwrap();
+        Link::listen(mbps, Some(faults), upstream)
+    }
+
+    fn listen(mbps: f64, faults: Option<Arc<Faults>>, upstream: SocketAddr) -> io::Result<Link> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -37,11 +140,19 @@ impl Link {
         let accept = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let mut relays = Vec::new();
+                let mut relays: Vec<Relay> = Vec::new();
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((client, _)) => {
-                            if let Ok(relay) = Relay::start(client, upstream, bytes_per_s) {
+                            let upstream = faults
+                                .as_ref()
+                                .map_or(upstream, |f| *f.upstream.lock().unwrap());
+                            // Connections that ended are joined here, so a
+                            // long chaos run does not collect them.
+                            relays.retain(|r| !r.finished());
+                            if let Ok(relay) =
+                                Relay::start(client, upstream, bytes_per_s, faults.clone())
+                            {
                                 relays.push(relay);
                             }
                         }
@@ -83,14 +194,24 @@ struct Relay {
 }
 
 impl Relay {
-    fn start(client: TcpStream, upstream: SocketAddr, bytes_per_s: f64) -> io::Result<Relay> {
+    fn start(
+        client: TcpStream,
+        upstream: SocketAddr,
+        bytes_per_s: f64,
+        faults: Option<Arc<Faults>>,
+    ) -> io::Result<Relay> {
         client.set_nonblocking(false)?;
         let server = TcpStream::connect(upstream)?;
         client.set_nodelay(true)?;
         server.set_nodelay(true)?;
         let down = {
             let (from, to) = (server.try_clone()?, client.try_clone()?);
-            std::thread::spawn(move || forward(from, to, Some(bytes_per_s)))
+            match faults {
+                None => std::thread::spawn(move || forward(from, to, Some(bytes_per_s))),
+                Some(faults) => {
+                    std::thread::spawn(move || forward_messages(from, to, bytes_per_s, &faults))
+                }
+            }
         };
         let up = {
             let (from, to) = (client.try_clone()?, server.try_clone()?);
@@ -101,6 +222,12 @@ impl Relay {
             server,
             threads: vec![down, up],
         })
+    }
+}
+
+impl Relay {
+    fn finished(&self) -> bool {
+        self.threads.iter().all(JoinHandle::is_finished)
     }
 }
 
@@ -141,6 +268,52 @@ fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>) {
         }
     }
     let _ = to.shutdown(Shutdown::Write);
+}
+
+/// Relays whole messages from the sender with `faults` applied, paced at
+/// the link's rate (times its current share).
+fn forward_messages(from: TcpStream, mut to: TcpStream, bytes_per_s: f64, faults: &Faults) {
+    let mut reader = BufReader::with_capacity(256 * 1024, &from);
+    let mut cut_seen = faults.cut.load(Ordering::Acquire);
+    let mut free_at = Instant::now();
+    let mut bytes = Vec::new();
+    while let Ok(Some(mut message)) = engine::proto::read_message(&mut reader) {
+        faults.drift(&mut message);
+        bytes.clear();
+        if engine::proto::encode(&message, &mut bytes).is_err() {
+            break;
+        }
+        faults.wait_while_stalled();
+        let video = matches!(
+            message,
+            engine::proto::Message::Video(_) | engine::proto::Message::VideoPart(_)
+        );
+        let cut = faults.cut.load(Ordering::Acquire);
+        let send = if video && cut != cut_seen {
+            cut_seen = cut;
+            // Half a message, then both sides closed: the receiver reads a
+            // truncated frame, the sender a reset.
+            &bytes[..bytes.len() / 2]
+        } else {
+            &bytes[..]
+        };
+        let rate = bytes_per_s * faults.rate_share();
+        let mut failed = false;
+        for chunk in send.chunks(CHUNK) {
+            free_at =
+                free_at.max(Instant::now()) + Duration::from_secs_f64(chunk.len() as f64 / rate);
+            wait_until(free_at);
+            if to.write_all(chunk).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        if failed || send.len() < bytes.len() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Both);
+    let _ = from.shutdown(Shutdown::Both);
 }
 
 /// Sleeps most of the way, then spins: a sleep alone can overshoot by more

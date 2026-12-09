@@ -1,0 +1,44 @@
+name: soak
+
+# An hour of one scenario through the real sender and receiver over a
+# modelled gigabit link, every night. It reports; it never gates a push.
+# Run it by hand from the Actions tab with workflow_dispatch.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "How long, like 1h or 30m"
+        default: "1h"
+      scenario:
+        description: "Scenario (cargo harness --list)"
+        default: "game-1080p60"
+
+concurrency:
+  group: soak
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      - run: cargo build --release --package harness
+      # game-1080p60, not the 1440p default: a 4-vCPU runner encodes and
+      # decodes 1440p60 JPEG in one process with no headroom, and a soak
+      # that drops frames for want of CPU says nothing about the engine.
+      # --load 0 for the same reason as the CI harness job.
+      - run: >-
+          cargo harness --soak ${{ inputs.duration || '1h' }} --link 940 --load 0 --check
+          --only ${{ inputs.scenario || 'game-1080p60' }} --out soak-report
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-report
+          path: soak-report
