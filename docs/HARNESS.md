@@ -40,7 +40,7 @@ does. It records:
 - how long `push_video` blocks the caller;
 - the engine's own statistics: transit, decode, the sender's encode time,
   Mbit/s;
-- the process's CPU use over the run, as % of one core (Unix only);
+- the process's CPU use over the run, as % of the whole machine, as Task Manager shows it (Unix only);
 - PSNR of three sampled frames against the frame that was sent, plus alpha
   PSNR when the format has alpha.
 

@@ -51,16 +51,17 @@ and does not connect to the original plugin.
 JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
 (18 cores, one kept busy as OBS's rendering would). Latency runs from the
 frame entering the sender to the decoded frame reaching OBS on the
-receiver. CPU is both ends together, in % of one core (the harness report shows % of the whole machine; ×18 here).
+receiver. CPU is both ends together, as Task Manager or Activity Monitor's CPU
+load shows it: % of the whole machine, all 18 cores.
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **1.4 / 2.1 ms** | 322 Mbit/s | 61 % |
-| 1080p60, test card | 1.2 / 1.6 ms | 265 Mbit/s | 47 % |
-| 1080p60, encrypted (Paired) | 1.7 / 2.3 ms | 269 Mbit/s | 52 % |
-| 1440p60, game-like scene | **1.9 / 2.4 ms** | 508 Mbit/s | 95 % |
-| 4K60, game-like scene | **3.6 / 5.4 ms** | 963 Mbit/s | 189 % |
-| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 58 % |
+| 1080p60, game-like scene in a fast pan | **1.4 / 2.1 ms** | 322 Mbit/s | 3.4 % |
+| 1080p60, test card | 1.2 / 1.6 ms | 265 Mbit/s | 2.6 % |
+| 1080p60, encrypted (Paired) | 1.7 / 2.3 ms | 269 Mbit/s | 2.9 % |
+| 1440p60, game-like scene | **1.9 / 2.4 ms** | 508 Mbit/s | 5.3 % |
+| 4K60, game-like scene | **3.6 / 5.4 ms** | 963 Mbit/s | 10.5 % |
+| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
 
 - **Parallel JPEG**: each frame is coded in up to 16 strips at once and
   stitched into one standard JPEG.
