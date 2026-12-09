@@ -211,13 +211,14 @@ fn main() -> ExitCode {
             .unwrap_or_default();
         let passed = outcome.checks.iter().all(|c| c.ok);
         eprintln!(
-            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing; audio {}",
+            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing, {} skipped at start; audio {}",
             s.name,
             if passed { "pass" } else { "FAIL" },
             outcome.fps_received,
             outcome.latency_ms.p50,
             outcome.latency_ms.p95,
             outcome.missing,
+            outcome.skipped_at_start,
             report::audio_summary(&outcome.audio),
         );
         results.push(report::ScenarioReport {

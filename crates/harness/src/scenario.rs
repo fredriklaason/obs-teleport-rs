@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use engine::media::encode::{EncodeConfig, Packet, VideoEncoder};
+use engine::media::video::VideoCodec;
 use engine::media::{FrameRef, PixelFormat};
-use engine::proto::{Codec, ColorInfo, Transfer};
+use engine::proto::{Codec, ColorInfo, Transfer, VideoInfo};
 use engine::{
     AudioFrame, Discovery, FrameSink, PairingCode, Receiver, ReceiverConfig, Sender, SenderConfig,
     Status, Target,
@@ -34,6 +36,29 @@ pub struct Scenario {
     /// A failure the project knows about: still reported as FAIL, but it
     /// does not fail `--check`. Remove it with the fix.
     pub known_issue: Option<&'static str>,
+    /// Send H.264/HEVC from this encoder instead of JPEG.
+    pub encoder: Option<Encoder>,
+}
+
+/// An FFmpeg encoder standing in for OBS's, with the plugin's settings:
+/// constant bitrate, a keyframe a second, no B-frames.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Encoder {
+    /// FFmpeg's name, like `h264_videotoolbox`.
+    pub name: &'static str,
+    pub mbps: u32,
+    /// Encoder-private options.
+    pub options: &'static [(&'static str, &'static str)],
+}
+
+impl Encoder {
+    fn codec(&self) -> (Codec, VideoCodec) {
+        if self.name.starts_with("hevc") {
+            (Codec::Hevc, VideoCodec::Hevc)
+        } else {
+            (Codec::H264, VideoCodec::H264)
+        }
+    }
 }
 
 fn format_name<S: serde::Serializer>(format: &PixelFormat, s: S) -> Result<S::Ok, S::Error> {
@@ -57,7 +82,7 @@ impl Scenario {
 
 /// Every scenario, in report order.
 pub fn all() -> Vec<Scenario> {
-    vec![
+    let mut all = vec![
         Scenario {
             name: "jpeg-1080p60",
             description: "OBS's default output: NV12 1080p60, JPEG quality 90, Open mode.",
@@ -70,6 +95,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "game-1080p60",
@@ -83,6 +109,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "game-4k60",
@@ -96,6 +123,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "jpeg-1080p60-paired",
@@ -109,6 +137,7 @@ pub fn all() -> Vec<Scenario> {
             paired: true,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "jpeg-4k30",
@@ -122,6 +151,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "jpeg-4k60",
@@ -135,6 +165,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "jpeg-overlay-alpha",
@@ -148,6 +179,7 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: None,
             known_issue: None,
+            encoder: None,
         },
         Scenario {
             name: "slow-receiver",
@@ -161,7 +193,60 @@ pub fn all() -> Vec<Scenario> {
             paired: false,
             slow_sink_ms: Some(40),
             known_issue: None,
+            encoder: None,
         },
+    ];
+    if cfg!(target_os = "macos") {
+        all.extend(videotoolbox());
+    }
+    all
+}
+
+/// H.264 and HEVC from Apple's hardware encoder through FFmpeg, at the
+/// plugin's default 100 Mbps. OBS's VideoToolbox encoder uses the same
+/// hardware; FFmpeg's wrapper differs in buffering, so encode delay here is
+/// an estimate of OBS's.
+fn videotoolbox() -> Vec<Scenario> {
+    // FFmpeg's `constant_bit_rate` fails to open on an M-series Mac with
+    // OBS's FFmpeg 7; the bitrate is capped at the target instead.
+    const REALTIME: &[(&str, &str)] = &[("realtime", "1")];
+    let scenario = |name, description, scene, encoder| Scenario {
+        name,
+        description,
+        scene,
+        format: PixelFormat::Nv12,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        quality: 90,
+        paired: false,
+        slow_sink_ms: None,
+        known_issue: None,
+        encoder: Some(Encoder {
+            name: encoder,
+            mbps: 100,
+            options: REALTIME,
+        }),
+    };
+    vec![
+        scenario(
+            "h264-1080p60",
+            "VideoToolbox H.264 capped at 100 Mbps, NV12 1080p60, the card scene.",
+            Scene::Card,
+            "h264_videotoolbox",
+        ),
+        scenario(
+            "h264-game-1080p60",
+            "VideoToolbox H.264 capped at 100 Mbps on the game scene's fast pan.",
+            Scene::Game,
+            "h264_videotoolbox",
+        ),
+        scenario(
+            "hevc-game-1080p60",
+            "VideoToolbox HEVC capped at 100 Mbps on the game scene's fast pan.",
+            Scene::Game,
+            "hevc_videotoolbox",
+        ),
     ]
 }
 
@@ -228,8 +313,15 @@ pub struct Outcome {
     pub out_of_order: u64,
     /// Frames that arrived twice.
     pub repeated: u64,
-    /// Frames sent but never shown.
+    /// Frames sent after the first shown one but never shown: losses while
+    /// streaming.
     pub missing: u64,
+    /// Frames before the first shown one. A receiver that starts late (a
+    /// hardware decoder's first decode builds its session) skips to the
+    /// live picture; that costs start-up time, not smoothness.
+    pub skipped_at_start: u64,
+    /// First frame pushed to first frame shown.
+    pub first_frame_ms: Option<f64>,
     pub sender_dropped: u64,
     pub fps_received: f64,
     /// Push to hand-off to the sink, same process clock.
@@ -423,7 +515,7 @@ fn run_inner(
             port: 0,
             bind: None,
             pairing,
-            codec: Codec::Jpeg,
+            codec: scenario.encoder.map_or(Codec::Jpeg, |e| e.codec().0),
             quality: scenario.quality,
             has_video: true,
             audio_tracks: 1,
@@ -474,6 +566,45 @@ fn run_inner(
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    let mut encoder = scenario
+        .encoder
+        .map(|e| {
+            VideoEncoder::new(&EncodeConfig {
+                codec: e.codec().1,
+                encoder: e.name.into(),
+                width: scenario.width,
+                height: scenario.height,
+                fps: scenario.fps,
+                bitrate_bps: i64::from(e.mbps) * 1_000_000,
+                options: e
+                    .options
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect(),
+            })
+        })
+        .transpose()?;
+    let video_info = encoder.as_ref().map(|e| VideoInfo {
+        width: scenario.width,
+        height: scenario.height,
+        color: color(),
+        transfer: Transfer::Sdr,
+        extradata: e.extradata().to_vec(),
+    });
+    // Capture time of each frame, for the packets the encoder returns later.
+    let mut captured = vec![0u64; total as usize];
+    let push_packets = |packets: Vec<Packet>, captured: &[u64]| {
+        for packet in packets {
+            let at = captured.get(packet.pts as usize).copied().unwrap_or(0);
+            sender.push_packet(
+                video_info.as_ref().expect("encoder"),
+                &packet.data,
+                packet.keyframe,
+                at,
+            );
+        }
+    };
+
     let interval = Duration::from_secs_f64(1.0 / f64::from(scenario.fps));
     let cpu_start = cpu_seconds();
     let start = Instant::now();
@@ -489,8 +620,26 @@ fn run_inner(
             }
             let frame = pattern.frame(index);
             let pushed = Instant::now();
-            sender.push_video(&frame, engine::clock::now(), &color());
+            let now = engine::clock::now();
+            match encoder.as_mut() {
+                // Encoding runs on OBS's encoder thread, not its video thread;
+                // here it is the push time.
+                Some(encoder) => {
+                    captured[index as usize] = now;
+                    match encoder.encode(&frame, index as i64) {
+                        Ok(packets) => push_packets(packets, &captured),
+                        Err(e) => eprintln!("harness: encode failed: {e}"),
+                    }
+                }
+                None => sender.push_video(&frame, now, &color()),
+            }
             push_ms.push(pushed.elapsed().as_secs_f64() * 1e3);
+        }
+        if let Some(encoder) = encoder.as_mut() {
+            match encoder.finish() {
+                Ok(packets) => push_packets(packets, &captured),
+                Err(e) => eprintln!("harness: encoder drain failed: {e}"),
+            }
         }
         audio_stop.store(true, Ordering::Release);
         audio.join().expect("audio thread")
@@ -539,7 +688,13 @@ fn run_inner(
         }
         highest = highest.max(Some(index));
     }
-    outcome.missing = seen.iter().filter(|s| !**s).count() as u64;
+    let first_shown = seen.iter().position(|s| *s).unwrap_or(seen.len());
+    outcome.skipped_at_start = first_shown as u64;
+    outcome.missing = seen[first_shown..].iter().filter(|s| !**s).count() as u64;
+    outcome.first_frame_ms = state
+        .arrivals
+        .first()
+        .map(|a| a.at.duration_since(start).as_secs_f64() * 1e3);
     if let (Some(first), Some(last)) = (state.arrivals.first(), state.arrivals.last()) {
         let span = last.at.duration_since(first.at).as_secs_f64();
         if span > 0.0 {
@@ -676,7 +831,18 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
             }
         ),
     );
-    let delivered = 1.0 - o.missing as f64 / o.sent.max(1) as f64;
+    let delivered = 1.0 - (o.missing + o.skipped_at_start) as f64 / o.sent.max(1) as f64;
+    check(
+        "first picture within 500 ms",
+        o.first_frame_ms.is_some_and(|ms| ms < 500.0),
+        match o.first_frame_ms {
+            Some(ms) => format!(
+                "{ms:.0} ms; {} frame(s) skipped to reach the live picture",
+                o.skipped_at_start
+            ),
+            None => "nothing shown".into(),
+        },
+    );
     if scenario.expects_drops() {
         check(
             "keeps delivering while overloaded",
@@ -693,9 +859,10 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
             "delivers ≥ 95% of frames",
             delivered >= 0.95,
             format!(
-                "{:.1}% ({} missing, {} dropped by the sender)",
+                "{:.1}% ({} missing while streaming, {} skipped at start, {} dropped by the sender)",
                 delivered * 100.0,
                 o.missing,
+                o.skipped_at_start,
                 o.sender_dropped
             ),
         );

@@ -67,14 +67,28 @@ the grain lowers PSNR without visible loss.
 | `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |
 | `jpeg-overlay-alpha` | BGRA with a transparency ramp: the alpha path |
 | `slow-receiver` | A receiver that can show only 25 of 60 fps: it must drop, not queue |
+| `h264-1080p60`, `h264-game-1080p60`, `hevc-game-1080p60` | macOS only: H.264/HEVC from Apple's hardware encoder through FFmpeg, capped at the plugin's default 100 Mbps |
+
+The H.264/HEVC scenarios stand in an FFmpeg encoder for OBS's (the media
+crate's `encode` feature, harness only) with the plugin's settings: a
+keyframe a second, no B-frames, real-time. OBS's own VideoToolbox encoder
+uses the same hardware, so its encode delay is close to, not the same as,
+these numbers. FFmpeg 7's `constant_bit_rate` fails to open on an M-series
+Mac, so the bitrate is capped rather than constant.
 
 ## Checks and baselines
 
 Checks are correctness and stability rules that hold on any machine:
-encryption matches the mode, ≥ 95 % of frames delivered (or, when
+encryption matches the mode, the first picture within 500 ms, ≥ 95 % of frames delivered (or, when
 overloaded, latency stays under a second), no reordering or repeats, every
 stamp readable, PSNR ≥ 35 dB, and latency p95 under 250 ms. `--check` fails on
 them.
+
+Frames before the first one shown are reported as skipped at start, apart
+from frames missing while streaming. The first H.264 decode in a process
+builds Apple's hardware session (about 80 ms cold, 7–30 ms after), and the
+receiver skips the frames queued behind it to reach the live picture; that
+delays the start and is not a loss while streaming.
 
 Every scenario also sends audio the way OBS's mixer does: 48 kHz stereo in
 1024-sample packets on exact timestamps, from its own thread. Packet `n` is a

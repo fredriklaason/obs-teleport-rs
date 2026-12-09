@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 engine = { path = "../engine" }
+# H.264/HEVC scenarios encode with FFmpeg in place of OBS's encoder.
+media = { path = "../media", features = ["encode"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
