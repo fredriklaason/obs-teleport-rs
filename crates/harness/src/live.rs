@@ -32,6 +32,9 @@ const RING: usize = 16_384;
 /// counted lost.
 const LOST_BEHIND_SHOWN: u64 = 120;
 const LOST_BEHIND_PUSHED: u64 = 600;
+/// Frame stamps carry 24 bits, so a run pushes at most this many frames
+/// before an index would be read back as an older one.
+pub const STAMP_FRAMES: u64 = 1 << 24;
 
 /// `8h`, `30m`, `90s` or plain seconds.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
@@ -79,6 +82,23 @@ pub fn rss_bytes() -> Option<u64> {
             )
         };
         (got == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+/// CPU time this process has used, user and system, in seconds. Child
+/// processes (`--load`) are not counted.
+pub fn cpu_seconds() -> Option<f64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // SAFETY: getrusage fills `usage` and has no other preconditions.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
+            return None;
+        }
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
@@ -395,6 +415,9 @@ pub struct Live {
     start: Instant,
     t0: u64,
     interval: Duration,
+    /// Video falls due every `interval` from frame `video_base.1` on,
+    /// which is due at `video_base.0`: the rate can change mid-run.
+    video_base: (Instant, u64),
     next_video: u64,
     next_audio: u64,
     /// Added to every video timestamp: a source whose clock restarted.
@@ -434,6 +457,7 @@ impl Live {
             start: Instant::now(),
             t0,
             interval: Duration::from_secs_f64(1.0 / f64::from(scenario.fps)),
+            video_base: (Instant::now(), 0),
             next_video: 0,
             next_audio: 0,
             video_offset_ns: 0,
@@ -457,6 +481,7 @@ impl Live {
         live.open_encoder()?;
         // Push from now on; the schedule starts here.
         live.start = Instant::now();
+        live.video_base = (live.start, 0);
         live.t0 = engine::clock::now();
         live.sink.state.lock().unwrap().audio_t0 = live.t0;
         Ok(live)
@@ -617,6 +642,18 @@ impl Live {
         engine::clock::now()
     }
 
+    /// Pushes video at `fps` from the next frame on; audio keeps its own
+    /// schedule. Each frame is still stamped with the time it was pushed.
+    pub fn set_video_fps(&mut self, fps: f64) {
+        self.interval = Duration::from_secs_f64(1.0 / fps);
+        self.video_base = (Instant::now(), self.next_video);
+    }
+
+    /// Index of the next video frame due, pushed or skipped.
+    pub fn next_video_index(&self) -> u64 {
+        self.next_video
+    }
+
     /// Time since the schedule started.
     pub fn elapsed(&self) -> Duration {
         self.start.elapsed()
@@ -627,7 +664,8 @@ impl Live {
     /// rendered too late; audio is never skipped.
     pub fn tick(&mut self, until: Instant) {
         loop {
-            let video_due = self.start + self.interval * self.next_video as u32;
+            let (base_at, base_index) = self.video_base;
+            let video_due = base_at + self.interval * (self.next_video - base_index) as u32;
             let audio_due = self.start + Duration::from_nanos(audio::offset_ns(self.next_audio));
             let due = video_due.min(audio_due);
             if due > until {
@@ -717,6 +755,7 @@ impl Live {
                 .as_ref()
                 .and_then(|s| s.receivers().iter().map(|r| r.queued_ms).max()),
             sender_dropped: self.sender.as_ref().map_or(0, Sender::dropped_frames),
+            receiver_dropped: stats.as_ref().map(|s| s.dropped_frames),
             engine_audio_gaps: stats.as_ref().map(|s| s.audio_gaps),
             rss: rss_bytes(),
         }
@@ -733,6 +772,9 @@ pub struct Probe {
     pub receive_ms: Option<f64>,
     pub sender_queue_ms: Option<u32>,
     pub sender_dropped: u64,
+    /// Frames the receiver dropped, plus those its sender reported
+    /// dropping on this connection.
+    pub receiver_dropped: Option<u64>,
     pub engine_audio_gaps: Option<u64>,
     pub rss: Option<u64>,
 }

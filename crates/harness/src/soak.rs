@@ -3,6 +3,10 @@
 //! run keeps what it measured), and pass/fail checks on the whole run.
 //! Nothing per frame is kept for the run: each minute's latencies are
 //! summarised and dropped.
+//!
+//! With `--fast` the run pushes video as fast as a CPU budget allows (see
+//! [`Pace`]) to put hours of frames through the engine in less time.
+//! Audio, clocks and timeouts still run in real time.
 
 use std::io::Write;
 use std::path::Path;
@@ -39,6 +43,25 @@ pub const AV_DRIFT_LIMIT_MS: f64 = 1.0;
 /// beyond their spacing (the scenario check's bound).
 pub const AUDIO_STEP_LIMIT_MS: f64 = 1.0;
 
+/// `--fast` starts at the scenario's rate and moves the rate once a
+/// second: up by this factor while CPU and the sender's queue have room ...
+pub const FAST_STEP_UP: f64 = 1.15;
+/// ... down by this one when the engine drops a frame, the queue grows or
+/// CPU passes the budget ...
+pub const FAST_STEP_DOWN: f64 = 0.7;
+/// ... and holds above this share of the budget.
+pub const FAST_HOLD_SHARE: f64 = 0.85;
+/// The sender's queue may hold this much media before the rate comes down.
+pub const FAST_QUEUE_LIMIT_MS: u32 = 50;
+/// The rate never goes above this.
+pub const FAST_MAX_FPS: f64 = 2_000.0;
+/// A minute's mean CPU may pass the budget by this many points: the rate
+/// reacts within a second, so a minute only sees the overshoots.
+pub const FAST_CPU_SLACK_POINTS: f64 = 5.0;
+/// Frames left unpushed below the 24-bit stamp limit, so no index is read
+/// back as an older one.
+const STAMP_HEADROOM: u64 = 20_000;
+
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const RSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const ROW_INTERVAL: Duration = Duration::from_secs(60);
@@ -70,19 +93,23 @@ pub struct Row {
     pub audio_reordered: u64,
     pub audio_max_step_ms: f64,
     pub av_drift_ms: Option<f64>,
+    /// Video frames pushed per second.
+    pub fps: f64,
+    /// The harness process's CPU use, as a share of all cores.
+    pub cpu_percent: Option<f64>,
 }
 
 const CSV_HEADER: &str = "minute,end_s,latency_p50_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,\
 pushed,shown,lost,reordered,repeated,unreadable,shown_disconnected,sender_dropped,mbit_per_s,rss_mib,\
 sender_queue_peak_ms,receive_ms,clock_offset_ms,clock_offset_max_abs_ms,audio_packets,audio_gaps,\
-engine_audio_gaps,audio_damaged,audio_reordered,audio_max_step_ms,av_drift_ms";
+engine_audio_gaps,audio_damaged,audio_reordered,audio_max_step_ms,av_drift_ms,fps,cpu_percent";
 
 impl Row {
     fn csv(&self) -> String {
         let o = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
         let l = &self.latency_ms;
         format!(
-            "{},{:.1},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{},{},{},{},{},{:.3},{}",
+            "{},{:.1},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{},{},{},{},{},{:.3},{},{:.1},{}",
             self.minute,
             self.end_s,
             l.p50,
@@ -112,6 +139,8 @@ impl Row {
             self.audio_reordered,
             self.audio_max_step_ms,
             o(self.av_drift_ms),
+            self.fps,
+            o(self.cpu_percent),
         )
     }
 }
@@ -130,6 +159,65 @@ pub struct SoakReport {
     pub rows: Vec<Row>,
     pub checks: Vec<Check>,
     pub error: Option<String>,
+    pub fast: Option<FastReport>,
+}
+
+/// What a `--fast` run adds to the report.
+#[derive(Debug, Default, Serialize)]
+pub struct FastReport {
+    pub cpu_budget_percent: f64,
+    /// The frames pushed, as time at the scenario's own rate.
+    pub equivalent_seconds: f64,
+    /// Video frames pushed per second in the fastest minute.
+    pub fps_peak_minute: f64,
+    /// Frames the engine reported dropping (sender and receiver): with
+    /// `--fast`, the most lost frames the run explains.
+    pub engine_dropped: u64,
+    pub stopped_at_frame_limit: bool,
+}
+
+/// `--fast`'s push rate: as many frames a second as the CPU budget allows
+/// without the engine dropping a frame or queueing media.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    pub fps: f64,
+    min_fps: f64,
+    budget_percent: f64,
+}
+
+/// One second of a `--fast` run, as [`Pace`] sees it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Second {
+    pub cpu_percent: f64,
+    pub pushed_fps: f64,
+    pub queue_ms: u32,
+    /// Frames the engine reported dropping this second.
+    pub dropped: u64,
+}
+
+impl Pace {
+    /// Starts at `fps`, the scenario's rate, and never goes below it.
+    pub fn new(fps: f64, budget_percent: f64) -> Pace {
+        Pace {
+            fps,
+            min_fps: fps,
+            budget_percent,
+        }
+    }
+
+    /// The rate for the next second.
+    pub fn next(&mut self, s: Second) -> f64 {
+        if s.dropped > 0 || s.queue_ms > FAST_QUEUE_LIMIT_MS || s.cpu_percent > self.budget_percent
+        {
+            self.fps = (self.fps * FAST_STEP_DOWN).max(self.min_fps);
+        } else if s.cpu_percent <= self.budget_percent * FAST_HOLD_SHARE
+            // The push thread kept up with the current rate.
+            && s.pushed_fps >= self.fps * 0.9
+        {
+            self.fps = (self.fps * FAST_STEP_UP).min(FAST_MAX_FPS);
+        }
+        self.fps
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -154,6 +242,7 @@ pub struct Totals {
     pub audio_unreadable: u64,
     pub audio_reordered: u64,
     pub audio_max_step_ms: f64,
+    pub cpu_max_minute_percent: Option<f64>,
     pub rss_first_mib: Option<f64>,
     pub rss_last_mib: Option<f64>,
     pub rss_max_mib: Option<f64>,
@@ -166,8 +255,10 @@ struct Probes {
     receive_ms: Vec<f64>,
     queue_peak: Option<u32>,
     engine_audio_gaps: Option<u64>,
+    cpu_percent: Vec<f64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     scenario: &Scenario,
     duration: Duration,
@@ -176,6 +267,7 @@ pub fn run(
     out: &Path,
     commit: Option<String>,
     busy_cores: usize,
+    fast_cpu_percent: Option<f64>,
 ) -> SoakReport {
     let mut report = SoakReport {
         mode: "soak",
@@ -189,6 +281,10 @@ pub fn run(
         rows: Vec::new(),
         checks: Vec::new(),
         error: None,
+        fast: fast_cpu_percent.map(|cpu| FastReport {
+            cpu_budget_percent: cpu,
+            ..FastReport::default()
+        }),
     };
     let mut rss_samples = Vec::new();
     if let Err(e) = stream(
@@ -234,6 +330,15 @@ fn stream(
     let mut probes = Probes::default();
     let mut sender_dropped_before = 0;
     let mut minute = 0;
+    let mut row_start_s = 0.0;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from) as f64;
+    let mut cpu_before = live::cpu_seconds().map(|c| (c, begin));
+    let mut pace = report
+        .fast
+        .as_ref()
+        .map(|f| Pace::new(f64::from(scenario.fps), f.cpu_budget_percent));
+    let (mut pushed_before, mut engine_dropped_before) = (0, 0);
+    let mut stopped_at_frame_limit = false;
     loop {
         let next = next_probe.min(next_rss).min(next_row).min(end);
         live.tick(next);
@@ -245,6 +350,30 @@ fn stream(
             probes.receive_ms.extend(p.receive_ms);
             probes.queue_peak = probes.queue_peak.max(p.sender_queue_ms);
             probes.engine_audio_gaps = p.engine_audio_gaps.or(probes.engine_audio_gaps);
+            let cpu_now = live::cpu_seconds().map(|c| (c, now));
+            let second = cpu_before.zip(cpu_now).map(|((c0, t0), (c1, t1))| {
+                let wall = t1.duration_since(t0).as_secs_f64().max(1e-3);
+                (100.0 * (c1 - c0) / wall / cores, wall)
+            });
+            cpu_before = cpu_now;
+            let engine_dropped = p.sender_dropped + p.receiver_dropped.unwrap_or(0);
+            if let Some((cpu_percent, wall)) = second {
+                probes.cpu_percent.push(cpu_percent);
+                if let Some(pace) = &mut pace {
+                    let before = pace.fps;
+                    let fps = pace.next(Second {
+                        cpu_percent,
+                        pushed_fps: (live.pushed_frames - pushed_before) as f64 / wall,
+                        queue_ms: p.sender_queue_ms.unwrap_or(0),
+                        dropped: engine_dropped.saturating_sub(engine_dropped_before),
+                    });
+                    if fps != before {
+                        live.set_video_fps(fps);
+                    }
+                }
+            }
+            pushed_before = live.pushed_frames;
+            engine_dropped_before = engine_dropped;
         }
         if now >= next_rss {
             next_rss += RSS_SAMPLE_INTERVAL;
@@ -252,15 +381,22 @@ fn stream(
                 rss_samples.push((begin.elapsed().as_secs_f64() / 60.0, mib(rss)));
             }
         }
-        let last = now >= end;
+        if live.next_video_index() + STAMP_HEADROOM >= live::STAMP_FRAMES {
+            stopped_at_frame_limit = true;
+        }
+        let last = now >= end || stopped_at_frame_limit;
         if now >= next_row || last {
             next_row += ROW_INTERVAL;
             minute += 1;
             let p = live.probe();
             let window = live.sink.take_window();
+            let end_s = begin.elapsed().as_secs_f64();
+            let fps = window.pushed as f64 / (end_s - row_start_s).max(1e-3);
+            row_start_s = end_s;
             let row = row(
                 minute,
-                begin.elapsed().as_secs_f64(),
+                end_s,
+                fps,
                 window,
                 std::mem::take(&mut probes),
                 p.sender_dropped - sender_dropped_before.min(p.sender_dropped),
@@ -270,10 +406,12 @@ fn stream(
             writeln!(csv, "{}", row.csv()).map_err(|e| e.to_string())?;
             csv.flush().map_err(|e| e.to_string())?;
             eprintln!(
-                "harness: soak minute {minute}: p95 {:.1} ms, {} shown, {} lost, rss {}",
+                "harness: soak minute {minute}: p95 {:.1} ms, {} shown at {:.0} fps, {} lost, cpu {}, rss {}",
                 row.latency_ms.p95,
                 row.shown,
+                row.fps,
                 row.lost,
+                row.cpu_percent.map_or("?".into(), |c| format!("{c:.0} %")),
                 row.rss_mib.map_or("?".into(), |m| format!("{m:.0} MiB")),
             );
             add(&mut report.totals, &row);
@@ -284,12 +422,22 @@ fn stream(
         }
     }
     report.totals.connections = live.sink.connections();
+    if let Some(fast) = &mut report.fast {
+        // The receiver learns of the sender's drops once a second.
+        std::thread::sleep(Duration::from_millis(2_500));
+        let p = live.probe();
+        fast.engine_dropped = p.sender_dropped + p.receiver_dropped.unwrap_or(0);
+        fast.equivalent_seconds = report.totals.pushed as f64 / f64::from(scenario.fps);
+        fast.fps_peak_minute = report.rows.iter().map(|r| r.fps).fold(0.0, f64::max);
+        fast.stopped_at_frame_limit = stopped_at_frame_limit;
+    }
     Ok(())
 }
 
 fn row(
     minute: u64,
     end_s: f64,
+    fps: f64,
     w: Window,
     probes: Probes,
     sender_dropped: u64,
@@ -323,6 +471,8 @@ fn row(
         audio_reordered: w.audio_reordered,
         audio_max_step_ms: w.audio_max_step_ms,
         av_drift_ms: video.zip(audio).map(|(v, a)| v - a),
+        fps,
+        cpu_percent: mean(&probes.cpu_percent),
     }
 }
 
@@ -346,6 +496,11 @@ fn add(t: &mut Totals, r: &Row) {
     t.audio_damaged += r.audio_damaged;
     t.audio_reordered += r.audio_reordered;
     t.audio_max_step_ms = t.audio_max_step_ms.max(r.audio_max_step_ms);
+    t.cpu_max_minute_percent = t
+        .cpu_max_minute_percent
+        .into_iter()
+        .chain(r.cpu_percent)
+        .reduce(f64::max);
     if t.rss_first_mib.is_none() {
         t.rss_first_mib = r.rss_mib;
     }
@@ -400,7 +555,11 @@ fn checks(scenario: &Scenario, r: &SoakReport) -> Vec<Check> {
     if let Some(e) = &r.error {
         check("runs", false, e.clone());
     }
-    let frames_ok = (t.lost == 0 || scenario.expects_drops())
+    // A fast run may push past what the machine can do for a moment; the
+    // engine drops then, and says so. A lost frame it did not report is a
+    // bug.
+    let explained = r.fast.as_ref().map_or(0, |f| f.engine_dropped);
+    let frames_ok = (t.lost <= explained || scenario.expects_drops())
         && t.reordered == 0
         && t.repeated == 0
         && t.unreadable == 0
@@ -408,15 +567,40 @@ fn checks(scenario: &Scenario, r: &SoakReport) -> Vec<Check> {
     check(
         if scenario.expects_drops() {
             "frames in order, once"
+        } else if r.fast.is_some() {
+            "no frame lost unreported, reordered or repeated"
         } else {
             "no frame lost, reordered or repeated"
         },
         frames_ok && t.shown > 0,
         format!(
-            "{} pushed, {} shown, {} lost, {} reordered, {} repeated, {} unreadable, {} connection(s)",
-            t.pushed, t.shown, t.lost, t.reordered, t.repeated, t.unreadable, t.connections
+            "{} pushed, {} shown, {} lost{}, {} reordered, {} repeated, {} unreadable, {} connection(s)",
+            t.pushed,
+            t.shown,
+            t.lost,
+            r.fast.as_ref().map_or(String::new(), |f| format!(
+                " ({} reported dropped by the engine)",
+                f.engine_dropped
+            )),
+            t.reordered,
+            t.repeated,
+            t.unreadable,
+            t.connections
         ),
     );
+    if let Some(f) = &r.fast {
+        let limit = f.cpu_budget_percent + FAST_CPU_SLACK_POINTS;
+        check(
+            "CPU stays within the budget",
+            t.cpu_max_minute_percent.is_some_and(|c| c <= limit),
+            format!(
+                "busiest minute {} (budget {:.0} %, limit {limit:.0} %)",
+                t.cpu_max_minute_percent
+                    .map_or("?".into(), |c| format!("{c:.1} %")),
+                f.cpu_budget_percent
+            ),
+        );
+    }
     if let Some(base) = t.baseline_p95_ms {
         let bound = (base * P95_GROWTH_FACTOR).max(base + P95_GROWTH_FLOOR_MS);
         let (worst_minute, worst) = r
@@ -494,7 +678,11 @@ fn opt(v: Option<f64>) -> String {
 pub fn summary_markdown(r: &SoakReport) -> String {
     let t = &r.totals;
     let mut s = format!(
-        "## Soak: {} for {}\n\n{} · commit {} · {} busy core(s) · link {}\n\n",
+        "## Soak{}: {} for {}\n\n{} · commit {} · {} busy core(s) · link {}\n\n",
+        r.fast.as_ref().map_or(String::new(), |f| format!(
+            " (fast, CPU ≤ {:.0} %)",
+            f.cpu_budget_percent
+        )),
         r.scenario.name,
         crate::report::human_duration(r.seconds),
         std::env::consts::OS,
@@ -526,6 +714,22 @@ pub fn summary_markdown(r: &SoakReport) -> String {
         t.audio_damaged,
         t.av_drift_max_abs_ms,
     );
+    if let Some(f) = &r.fast {
+        s += &format!(
+            "\n{} frames pushed: {} of {} fps video in {}, {:.0} fps in the fastest minute; the engine reported {} dropped{}.\n",
+            t.pushed,
+            crate::report::human_duration(f.equivalent_seconds),
+            r.scenario.fps,
+            crate::report::human_duration(r.rows.last().map_or(r.seconds, |row| row.end_s)),
+            f.fps_peak_minute,
+            f.engine_dropped,
+            if f.stopped_at_frame_limit {
+                "; stopped at the 24-bit frame stamp limit"
+            } else {
+                ""
+            },
+        );
+    }
     s += "\nEvery minute is in `soak.csv`.\n";
     s
 }
@@ -558,5 +762,53 @@ mod tests {
         assert!((slope - 60.0).abs() < 0.01, "{slope}");
         // Too short to judge.
         assert_eq!(rss_slope(&samples[..100]), None);
+    }
+
+    fn second(cpu_percent: f64, pushed_fps: f64) -> Second {
+        Second {
+            cpu_percent,
+            pushed_fps,
+            ..Second::default()
+        }
+    }
+
+    #[test]
+    fn fast_pace_climbs_while_there_is_room_and_settles_under_the_budget() {
+        let mut pace = Pace::new(60.0, 50.0);
+        // CPU in proportion to the rate: 1 % per 10 fps.
+        let mut fps = 60.0;
+        for _ in 0..60 {
+            fps = pace.next(second(fps / 10.0, fps));
+        }
+        assert!((425.0..=500.0).contains(&fps), "{fps}");
+    }
+
+    #[test]
+    fn fast_pace_backs_off_on_a_drop_a_queue_or_cpu_over_budget() {
+        for s in [
+            Second {
+                dropped: 1,
+                ..second(10.0, 400.0)
+            },
+            Second {
+                queue_ms: FAST_QUEUE_LIMIT_MS + 1,
+                ..second(10.0, 400.0)
+            },
+            second(51.0, 400.0),
+        ] {
+            let mut pace = Pace::new(60.0, 50.0);
+            pace.fps = 400.0;
+            assert_eq!(pace.next(s), 400.0 * FAST_STEP_DOWN, "{s:?}");
+        }
+        // Never below the scenario's own rate.
+        let mut pace = Pace::new(60.0, 50.0);
+        assert_eq!(pace.next(second(90.0, 60.0)), 60.0);
+    }
+
+    #[test]
+    fn fast_pace_holds_when_the_push_thread_falls_behind() {
+        let mut pace = Pace::new(60.0, 50.0);
+        pace.fps = 400.0;
+        assert_eq!(pace.next(second(10.0, 300.0)), 400.0);
     }
 }

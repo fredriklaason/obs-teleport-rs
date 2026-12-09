@@ -15,6 +15,10 @@
   stream recovers from each within 3 s and that order, audio and memory
   hold throughout. CI runs a one-minute soak; a nightly workflow runs an
   hour over a modelled gigabit link and does not gate pushes.
+  `cargo harness --soak 2h --fast --cpu 50` pushes video as fast as the
+  harness can while it uses at most half the machine's CPU, so a run puts
+  hours of frames through the engine in less time; any frame lost that
+  the engine did not report dropping fails it.
 
 ## 1.2.1 (2026-12-09)
 
