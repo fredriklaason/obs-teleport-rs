@@ -73,10 +73,17 @@ first sender starts. Allow it on private networks.
 
 ## Use
 
+**Two-PC streaming in two steps.** On the gaming PC, open Tools → Teleport
+RS and tick "Send this OBS's output". On the streaming PC, add a Teleport RS
+source and pick the gaming PC's stream. The defaults (JPEG at quality 90,
+Open, audio track 1) suit a wired home network. Every setting has a tooltip,
+and each settings window has a Help button that opens this page.
+
 **Send.** Pick one:
 
-- Whole output: Tools → Teleport RS → "Teleport Enabled". This dialog also
-  chooses the audio tracks and any extra canvases to send.
+- Whole output: Tools → Teleport RS → "Send this OBS's output". This dialog
+  also chooses the codec, the audio tracks and any extra canvases to send.
+  Nothing is encoded until a receiver connects.
 - One source: add the "Teleport RS" filter to it, or "Teleport RS (Video)" or
   "Teleport RS (Audio)" for one half. These filters work on async sources
   such as cameras and media.
@@ -86,17 +93,18 @@ Each sender has these settings:
 
 | Setting | Meaning |
 |---|---|
-| Identifier | The name receivers see |
-| Codec | JPEG (any receiver, lowest delay, most bandwidth), HEVC or H.264 (hardware, far less bandwidth) |
-| Quality or Bitrate | JPEG quality, or the HEVC/H.264 bitrate in Mbps |
+| Stream Name | The name receivers see; blank uses the computer's name |
+| Codec (whole output only) | JPEG: lowest delay, needs wired gigabit. HEVC or H.264: OBS's hardware encoder, far less bandwidth, for Wi-Fi |
+| JPEG Quality or Bitrate | JPEG quality (90: about 160 Mbit/s at 1080p60), or the HEVC/H.264 bitrate in Mbps |
 | Security | Open (default; no encryption, for trusted networks) or Paired (encrypted, needs the sender's code) |
 | Pairing Code | Paired mode: copy this to the receiver. Clearing the field makes a new code and disconnects every receiver. |
 
 **Receive.** Add a "Teleport RS" source and pick the sender under Stream. In
 Paired mode, paste the sender's pairing code. The source's properties show
 the codec, whether the link is encrypted, and the measured latency. "Audio
-Track" picks which of the sender's tracks to play. "Low latency (unbuffered)"
-skips OBS's jitter buffer.
+Track" picks which of the sender's tracks to play. "Show frames as soon as
+they arrive" skips OBS's buffering: a little sooner, but motion can stutter
+and audio can drift, so leave it off for streaming.
 
 Senders announce themselves over mDNS. If discovery is blocked on your
 network, open "Show Advanced" and enter the sender's address as

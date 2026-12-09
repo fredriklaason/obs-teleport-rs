@@ -269,8 +269,12 @@ impl InputSource for Receiver {
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
         let current = self.sink.source.settings().view().string(STREAM);
-        let list = props.add_list(STREAM, "Stream");
-        let list = list.item("- Disabled -", "");
+        let list = props
+            .add_list(STREAM, "Stream")
+            .long_description(
+                "Teleport RS senders found on your network. Missing one? Check that it is sending and both computers are on the same network, then click Refresh. If discovery is blocked, enter its address under Show Advanced.",
+            )
+            .item(NO_STREAM, "");
         let mut found = false;
         let mut list = list;
         for (label, id) in stream_items() {
@@ -288,7 +292,7 @@ impl InputSource for Receiver {
                 return true;
             };
             list.clear_items();
-            list.add_item("- Disabled -", "");
+            list.add_item(NO_STREAM, "");
             for (label, id) in stream_items() {
                 list.add_item(&label, &id);
             }
@@ -302,17 +306,17 @@ impl InputSource for Receiver {
         props
             .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
             .long_description(
-                "The code shown in the sender's Teleport RS settings. Needed for encrypted (Paired) senders. With a code set, unencrypted senders are refused.",
+                "Only for Paired senders: the code shown in the sender's Teleport RS settings. Leave empty for Open senders; with a code set, unencrypted senders are refused.",
             );
         props
             .add_int(AUDIO_TRACK, "Audio Track", 1, 6, 1)
             .long_description(
-                "The sender's audio track to play. If the sender does not send it, its lowest track plays.",
+                "Which of the sender's audio tracks to play (1 is OBS's default). If the sender does not send it, its lowest track plays.",
             );
         props
-            .add_bool(UNBUFFERED, "Low latency (unbuffered)")
+            .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
             .long_description(
-                "Show each frame as soon as it arrives instead of at its timestamp. Lower latency, less smooth when the network jitters.",
+                "Off (recommended): OBS shows each frame at its capture time, so fast motion stays smooth and audio stays in sync. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters.",
             );
         props
             .add_bool(ADVANCED, "Show Advanced")
@@ -327,12 +331,17 @@ impl InputSource for Receiver {
         props
             .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
             .long_description(
-                "IP address and port to connect to without discovery, like 192.168.1.20:7000. Takes precedence over the stream list. Leave empty to disable.",
+                "The sender's IP address and port, like 192.168.1.20:7000, for networks that block discovery. The port is in the sender's advanced settings. Overrides the Stream list; leave empty to use it.",
             );
-        crate::interface_list(props, INTERFACE, "Connect From", "Any interface")
-            .long_description("Connect from this network interface's address.");
+        crate::interface_list(props, INTERFACE, "Connect From", "Any interface").long_description(
+            "Connect through this network interface, for example Ethernet rather than Wi-Fi.",
+        );
+        crate::help_link(props);
     }
 }
+
+/// The Stream list's first entry: receive nothing.
+const NO_STREAM: &str = "None (not receiving)";
 
 /// (label, sender id) for every sender discovery knows, sorted by label.
 fn stream_items() -> Vec<(String, String)> {

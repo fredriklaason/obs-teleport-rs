@@ -177,6 +177,7 @@ impl ViewFilter for AnySourceFilter {
             .long_description(
                 "Send the source's alpha, for overlays. Costs more bandwidth and CPU; semi-transparent edges may look darker on the receiver.",
             );
+        crate::help_link(props);
     }
 
     fn tick(&self, parent: Option<(SourceRef, u32, u32)>) {

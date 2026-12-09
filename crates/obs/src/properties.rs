@@ -232,6 +232,29 @@ impl<S: 'static> Properties<S> {
         self.property(raw)
     }
 
+    /// A button that opens `url` in the browser (OBS asks first).
+    pub fn add_link(&mut self, name: &CStr, text: &str, url: &str) -> Property<'_, S> {
+        let text = cstring(text);
+        let url = cstring(url);
+        // SAFETY: valid properties and strings (copied by OBS). A URL button
+        // never calls its callback, so none is set.
+        let raw = unsafe {
+            let raw = sys::obs_properties_add_button2(
+                self.raw.as_ptr(),
+                name.as_ptr(),
+                text.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+            );
+            if !raw.is_null() {
+                sys::obs_property_button_set_type(raw, sys::OBS_BUTTON_URL);
+                sys::obs_property_button_set_url(raw, url.as_ptr().cast_mut());
+            }
+            raw
+        };
+        self.property(raw)
+    }
+
     fn property(&mut self, raw: *mut sys::obs_property_t) -> Property<'_, S> {
         Property {
             // A NULL property means the name was already taken; OBS logs it.

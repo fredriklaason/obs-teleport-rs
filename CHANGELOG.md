@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Clearer settings in OBS. The Tools dialog says what it sends and opens
+  with "Send this OBS's output" instead of "Teleport Enabled". Every setting
+  has a tooltip that explains its trade-off: JPEG quality and bandwidth,
+  when to pick HEVC or H.264, when Paired is worth it, and why buffered
+  output suits streaming. Each settings window has a Help button that opens
+  the guide. Saved settings are unchanged.
+
 ## 1.1.0 (2026-12-09)
 
 **Behaviour change: senders now default to Open (unencrypted).** Most
