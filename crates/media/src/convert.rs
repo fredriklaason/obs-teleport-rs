@@ -2,10 +2,10 @@
 //!
 //! libjpeg-turbo compresses planar YUV from separate planes with their own
 //! strides, but it reads every luma row and column up to the next multiple of
-//! the chroma subsampling factor. Planar frames whose size is already a
-//! multiple are passed through without copying; odd-sized luma is copied into
-//! scratch with its last column and row repeated. NV12 and packed 4:2:2 are
-//! split into scratch planes row by row, honouring `linesize`.
+//! the chroma subsampling factor. Planar and NV12 luma whose size is already
+//! a multiple is passed through without copying; odd-sized luma is copied
+//! into scratch with its last column and row repeated. NV12 chroma and packed
+//! 4:2:2 are split into scratch planes row by row, honouring `linesize`.
 
 use turbojpeg::Subsamp;
 
@@ -79,8 +79,8 @@ pub(crate) fn planar<'a>(
     }
 }
 
-/// NV12 split into I420 planes.
-pub(crate) fn nv12<'a>(frame: &FrameRef<'_>, scratch: &'a mut Scratch) -> Yuv<'a> {
+/// NV12 as I420 planes: luma read in place unless odd, chroma split.
+pub(crate) fn nv12<'a>(frame: &FrameRef<'a>, scratch: &'a mut Scratch) -> Yuv<'a> {
     let (y, width, height) = frame.plane(0);
     let (uv, uv_bytes, chroma_rows) = frame.plane(1);
     let chroma_width = uv_bytes / 2;
@@ -88,9 +88,14 @@ pub(crate) fn nv12<'a>(frame: &FrameRef<'_>, scratch: &'a mut Scratch) -> Yuv<'a
     let padded_height = height.next_multiple_of(2);
     let [luma, cb, cr] = &mut scratch.planes;
 
-    let luma = sized(luma, padded_width, padded_height);
-    copy_rows(luma, padded_width, y, width, height);
-    replicate_edges(luma, padded_width, width, height);
+    let (luma, luma_stride) = if padded_width == width && padded_height == height {
+        (y.data, y.linesize)
+    } else {
+        let luma = sized(luma, padded_width, padded_height);
+        copy_rows(luma, padded_width, y, width, height);
+        replicate_edges(luma, padded_width, width, height);
+        (&*luma, padded_width)
+    };
 
     let cb = sized(cb, chroma_width, chroma_rows);
     let cr = sized(cr, chroma_width, chroma_rows);
@@ -107,7 +112,7 @@ pub(crate) fn nv12<'a>(frame: &FrameRef<'_>, scratch: &'a mut Scratch) -> Yuv<'a
 
     Yuv {
         planes: [luma, cb, cr],
-        strides: [padded_width, chroma_width, chroma_width],
+        strides: [luma_stride, chroma_width, chroma_width],
         subsamp: Subsamp::Sub2x2,
     }
 }

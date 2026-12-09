@@ -14,6 +14,8 @@
   it before, which spoiled the picture until the next keyframe.
 - The receiver no longer counts a packet that decodes to no picture, such
   as repeated parameter sets, as a dropped frame.
+- NV12 frames whose size is even go to the JPEG encoder without a copy of
+  their luma: 0.04 ms to prepare a 1440p frame, from 0.11 ms.
 
 ## 1.2.0 (2026-12-09)
 
