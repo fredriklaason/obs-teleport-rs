@@ -4,11 +4,14 @@
 //! appears and spins idle threads before they sleep, which costs latency and
 //! CPU at 60 frames a second. Here a call wakes as many threads as it has
 //! strips, all at once; the caller codes strips too; idle threads block.
+//!
+//! [`Crew::for_each_in_order`] also hands each finished index back to the
+//! caller in order, so a frame's strips can leave while later ones are coded.
 
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// One call's work: `count` indices, each claimed once.
@@ -21,6 +24,9 @@ struct Batch {
     /// Indices finished, and the first panic.
     finished: Mutex<(usize, Option<Box<dyn Any + Send>>)>,
     all_finished: Condvar,
+    /// Which indices have finished, for a caller that takes them in order;
+    /// empty otherwise. Each finish then wakes the caller.
+    done: Vec<AtomicBool>,
 }
 
 // SAFETY: `work` points to a `Sync` closure that outlives every call made
@@ -29,26 +35,60 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
+    fn new(count: usize, work: *const (dyn Fn(usize) + Sync + 'static), ordered: bool) -> Batch {
+        Batch {
+            next: AtomicUsize::new(0),
+            count,
+            work,
+            finished: Mutex::new((0, None)),
+            all_finished: Condvar::new(),
+            done: if ordered {
+                (0..count).map(|_| AtomicBool::new(false)).collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     /// Runs indices until none are left to claim.
     fn help(&self) {
-        loop {
-            let index = self.next.fetch_add(1, Ordering::Relaxed);
-            if index >= self.count {
-                return;
-            }
-            // SAFETY: this index was unclaimed, so the caller is still
-            // waiting and the closure is alive.
-            let work = unsafe { &*self.work };
-            let result = catch_unwind(AssertUnwindSafe(|| work(index)));
-            let mut finished = lock(&self.finished);
-            finished.0 += 1;
-            if let Err(panic) = result {
-                finished.1.get_or_insert(panic);
-            }
-            if finished.0 == self.count {
-                self.all_finished.notify_all();
-            }
+        while self.help_one() {}
+    }
+
+    /// Claims and runs one index; false when none was left.
+    fn help_one(&self) -> bool {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if index >= self.count {
+            return false;
         }
+        // SAFETY: this index was unclaimed, so the caller is still
+        // waiting and the closure is alive.
+        let work = unsafe { &*self.work };
+        let result = catch_unwind(AssertUnwindSafe(|| work(index)));
+        let mut finished = lock(&self.finished);
+        finished.0 += 1;
+        if let Err(panic) = result {
+            finished.1.get_or_insert(panic);
+        }
+        if let Some(done) = self.done.get(index) {
+            done.store(true, Ordering::Release);
+            self.all_finished.notify_all();
+        } else if finished.0 == self.count {
+            self.all_finished.notify_all();
+        }
+        true
+    }
+
+    /// Waits until every index has finished, and returns the first panic.
+    fn wait(&self) -> Option<Box<dyn Any + Send>> {
+        let mut finished = lock(&self.finished);
+        while finished.0 < self.count {
+            finished = self
+                .all_finished
+                .wait(finished)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        finished.1.take()
     }
 
     fn claimed(&self) -> bool {
@@ -123,34 +163,84 @@ impl Crew {
         if count == 0 {
             return;
         }
-        // SAFETY: only the lifetime is erased. This function does not return
+        let batch = self.start(count, work, false);
+        batch.help();
+        if let Some(panic) = batch.wait() {
+            resume_unwind(panic);
+        }
+    }
+
+    /// Like [`for_each`](Self::for_each), and calls `ready(i)` on this thread
+    /// for `i` = 0, 1, 2… as soon as `work(i)` and every index before it have
+    /// finished. Between calls this thread runs indices too, so `ready` can
+    /// wait up to one index's work. Once `work` has panicked, `ready` is not
+    /// called again; the panic is resumed here after every index finishes.
+    pub(crate) fn for_each_in_order(
+        &self,
+        count: usize,
+        work: &(dyn Fn(usize) + Sync),
+        ready: &mut dyn FnMut(usize),
+    ) {
+        if count == 0 {
+            return;
+        }
+        let batch = self.start(count, work, true);
+        // Whatever happens below, `work` must not outlive this call.
+        let finish = Finish(&batch);
+        let mut next = 0;
+        while next < count {
+            if batch.done[next].load(Ordering::Acquire) {
+                if lock(&batch.finished).1.is_some() {
+                    break;
+                }
+                ready(next);
+                next += 1;
+            } else if !batch.help_one() {
+                let finished = lock(&batch.finished);
+                if !batch.done[next].load(Ordering::Acquire) {
+                    drop(
+                        batch
+                            .all_finished
+                            .wait(finished)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+            }
+        }
+        drop(finish);
+        if let Some(panic) = batch.wait() {
+            resume_unwind(panic);
+        }
+    }
+
+    /// Queues a batch and wakes helpers for it.
+    fn start(&self, count: usize, work: &(dyn Fn(usize) + Sync), ordered: bool) -> Arc<Batch> {
+        // SAFETY: only the lifetime is erased. The caller does not return
         // until every index has finished, and no index can be claimed after
         // that (see `Batch::work`).
         let work: &(dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(work) };
-        let batch = Arc::new(Batch {
-            next: AtomicUsize::new(0),
-            count,
-            work,
-            finished: Mutex::new((0, None)),
-            all_finished: Condvar::new(),
-        });
+        let batch = Arc::new(Batch::new(count, work, ordered));
         if count > 1 {
             lock(&self.queue).push_back(batch.clone());
             for _ in 1..count.min(self.helpers() + 1) {
                 self.work_ready.notify_one();
             }
         }
-        batch.help();
-        let mut finished = lock(&batch.finished);
-        while finished.0 < count {
-            finished = batch
-                .all_finished
-                .wait(finished)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        if let Some(panic) = finished.1.take() {
-            drop(finished);
-            resume_unwind(panic);
+        batch
+    }
+}
+
+/// Runs a batch's remaining indices and waits for all of them when dropped,
+/// also while unwinding, so its closure is never used after its caller
+/// returns.
+struct Finish<'a>(&'a Batch);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.help();
+        // Kept for the caller to resume; dropped if it is unwinding already.
+        if let Some(panic) = self.0.wait() {
+            lock(&self.0.finished).1 = Some(panic);
         }
     }
 }
@@ -205,5 +295,48 @@ mod tests {
             after.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(after.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn in_order_hands_each_index_back_in_order_after_its_work() {
+        let crew = Crew::get(3).unwrap();
+        let worked: Vec<AtomicBool> = (0..50).map(|_| AtomicBool::new(false)).collect();
+        let mut seen = Vec::new();
+        crew.for_each_in_order(
+            worked.len(),
+            &|i| {
+                // Later indices finish first.
+                std::thread::sleep(std::time::Duration::from_micros(50 * (50 - i as u64)));
+                worked[i].store(true, Ordering::Relaxed);
+            },
+            &mut |i| {
+                assert!(
+                    worked[i].load(Ordering::Relaxed),
+                    "{i} handed back before its work"
+                );
+                seen.push(i);
+            },
+        );
+        assert_eq!(seen, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn in_order_stops_at_a_panic_and_resumes_it_after_the_rest_finish() {
+        let crew = Crew::get(3).unwrap();
+        let done = AtomicUsize::new(0);
+        let mut seen = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            crew.for_each_in_order(
+                8,
+                &|i| {
+                    assert_ne!(i, 3, "strip 3 fails");
+                    done.fetch_add(1, Ordering::Relaxed);
+                },
+                &mut |i| seen.push(i),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(done.load(Ordering::Relaxed), 7);
+        assert!(seen.len() <= 3 && seen.iter().copied().eq(0..seen.len()));
     }
 }

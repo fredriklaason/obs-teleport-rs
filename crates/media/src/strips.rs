@@ -12,6 +12,15 @@
 //! The decoder [`split`]s such a JPEG at its restart markers back into strip
 //! JPEGs and decodes them in parallel. A JPEG whose restart interval is not a
 //! whole number of MCU rows (or that has none) is decoded whole.
+//!
+//! The stitched JPEG also travels in parts, one strip each, so a strip can
+//! cross the network and decode while later strips are still being coded.
+//! The parts are consecutive byte ranges of the stitched JPEG
+//! ([`append_part`]): part 0 is SOI, the header with the DRI, the SOS and
+//! strip 0's entropy-coded data; part k is the restart marker before strip k
+//! and strip k's data; the last part ends with EOI. A frame of one strip is
+//! one part, the strip's JPEG unchanged. [`Head`] reads the strips from part
+//! 0 and finds each later part's data ([`Head::data`]).
 
 /// Rows of an image a strip covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,20 +59,25 @@ pub(crate) fn plan(
     (strips, interval)
 }
 
-/// Where the parts of a JPEG are.
+/// Where the parts of a JPEG's header are, up to its scan.
 #[derive(Debug)]
-struct Layout {
+struct Header {
     /// Offset of the frame height in the SOF segment.
     height_at: usize,
     width: usize,
     height: usize,
     /// MCU size in pixels.
     mcu: (usize, usize),
-    /// The DRI segment's offset and interval, if any.
-    restart: Option<(usize, u16)>,
+    /// The DRI segment's interval, if any.
+    restart: Option<u16>,
     /// The SOS segment: from its marker to the first entropy-coded byte.
     sos: (usize, usize),
-    /// Offset of the closing EOI marker.
+}
+
+/// A whole JPEG: its header and the offset of its closing EOI marker.
+#[derive(Debug)]
+struct Layout {
+    header: Header,
     eoi: usize,
 }
 
@@ -74,10 +88,10 @@ fn be16(bytes: &[u8], at: usize) -> Option<usize> {
     ])))
 }
 
-/// Walks the markers up to the scan. None for anything this module does not
-/// produce: several scans, no EOI at the end, or a malformed segment.
-fn layout(jpeg: &[u8]) -> Option<Layout> {
-    if jpeg.get(..2)? != [0xFF, 0xD8] || jpeg.get(jpeg.len().checked_sub(2)?..)? != [0xFF, 0xD9] {
+/// Walks the markers from SOI up to the scan; `jpeg` may end anywhere after
+/// the SOS segment. None for a malformed segment or no scan.
+fn header(jpeg: &[u8]) -> Option<Header> {
+    if jpeg.get(..2)? != [0xFF, 0xD8] {
         return None;
     }
     let mut at = 2;
@@ -111,17 +125,16 @@ fn layout(jpeg: &[u8]) -> Option<Layout> {
                 };
                 sof = Some((at + 5, be16(jpeg, at + 7)?, be16(jpeg, at + 5)?, mcu));
             }
-            0xDD => restart = Some((at, be16(jpeg, at + 4)? as u16)),
+            0xDD => restart = Some(be16(jpeg, at + 4)? as u16),
             0xDA => {
                 let (height_at, width, height, mcu) = sof?;
-                return Some(Layout {
+                return Some(Header {
                     height_at,
                     width,
                     height,
                     mcu,
                     restart,
                     sos: (at, end),
-                    eoi: jpeg.len() - 2,
                 });
             }
             _ => {}
@@ -130,58 +143,163 @@ fn layout(jpeg: &[u8]) -> Option<Layout> {
     }
 }
 
-/// Joins strip JPEGs made with identical settings, top to bottom, into one
-/// JPEG of `height` rows with a restart every `interval` MCUs. False, leaving
-/// `out` unspecified, if a part is not a single-scan JPEG.
-pub(crate) fn stitch(parts: &[&[u8]], interval: u16, height: usize, out: &mut Vec<u8>) -> bool {
-    out.clear();
-    let Some(first) = parts.first() else {
+/// A whole single-scan JPEG. None for anything this module does not
+/// produce: several scans, no EOI at the end, or a malformed segment.
+fn layout(jpeg: &[u8]) -> Option<Layout> {
+    if jpeg.get(jpeg.len().checked_sub(2)?..)? != [0xFF, 0xD9] {
+        return None;
+    }
+    let header = header(jpeg)?;
+    let eoi = jpeg.len() - 2;
+    (header.sos.1 <= eoi).then_some(Layout { header, eoi })
+}
+
+/// Appends part `k` of `count` of a stitched JPEG to `out`: `strip` is strip
+/// `k` coded as its own JPEG, with the same settings as the others. Part 0
+/// carries the header, with the frame's `height` and a restart every
+/// `interval` MCUs; part k carries the restart marker before strip k; the
+/// last part ends with EOI. One strip is copied unchanged. False, leaving
+/// `out` unspecified, if `strip` is not a single-scan JPEG.
+pub(crate) fn append_part(
+    out: &mut Vec<u8>,
+    strip: &[u8],
+    k: usize,
+    count: usize,
+    interval: u16,
+    height: usize,
+) -> bool {
+    let Some(Layout { header: h, eoi }) = layout(strip) else {
         return false;
     };
-    let Some(head) = layout(first) else {
-        return false;
-    };
-    let Ok(height) = u16::try_from(height) else {
-        return false;
-    };
-    out.extend_from_slice(&first[..head.sos.0]);
-    out[head.height_at..head.height_at + 2].copy_from_slice(&height.to_be_bytes());
-    out.extend_from_slice(&[0xFF, 0xDD, 0, 4]);
-    out.extend_from_slice(&interval.to_be_bytes());
-    out.extend_from_slice(&first[head.sos.0..head.eoi]);
-    for (i, part) in parts.iter().enumerate().skip(1) {
-        let Some(l) = layout(part) else {
+    if count == 1 {
+        out.extend_from_slice(strip);
+        return true;
+    }
+    if k == 0 {
+        let Ok(height) = u16::try_from(height) else {
             return false;
         };
-        out.extend_from_slice(&[0xFF, 0xD0 + ((i - 1) % 8) as u8]);
-        out.extend_from_slice(&part[l.sos.1..l.eoi]);
+        let start = out.len();
+        out.extend_from_slice(&strip[..h.sos.0]);
+        out[start + h.height_at..start + h.height_at + 2].copy_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[0xFF, 0xDD, 0, 4]);
+        out.extend_from_slice(&interval.to_be_bytes());
+        out.extend_from_slice(&strip[h.sos.0..eoi]);
+    } else {
+        out.extend_from_slice(&[0xFF, 0xD0 + ((k - 1) % 8) as u8]);
+        out.extend_from_slice(&strip[h.sos.1..eoi]);
     }
-    out.extend_from_slice(&[0xFF, 0xD9]);
+    if k + 1 == count {
+        out.extend_from_slice(&[0xFF, 0xD9]);
+    }
     true
+}
+
+/// Joins strip JPEGs made with identical settings, top to bottom, into one
+/// JPEG of `height` rows with a restart every `interval` MCUs: all of its
+/// parts ([`append_part`]) in order. False, leaving `out` unspecified, if a
+/// part is not a single-scan JPEG.
+pub(crate) fn stitch(parts: &[&[u8]], interval: u16, height: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    !parts.is_empty()
+        && parts
+            .iter()
+            .enumerate()
+            .all(|(k, part)| append_part(out, part, k, parts.len(), interval, height))
+}
+
+/// The strips of a stitched JPEG, read from its header: enough to cut it, or
+/// to decode each part as it arrives.
+#[derive(Debug, Clone)]
+pub(crate) struct Head {
+    pub strips: Vec<Strip>,
+    /// End of the header (after the SOS segment).
+    header_end: usize,
+    height_at: usize,
+}
+
+impl Head {
+    /// Reads the strips from the start of a stitched JPEG (its first part
+    /// will do). One strip for a JPEG without restarts. None when the
+    /// restart interval is not a whole number of MCU rows, or for a
+    /// malformed header.
+    pub(crate) fn read(jpeg: &[u8]) -> Option<Head> {
+        let h = header(jpeg)?;
+        let strip_rows = match h.restart {
+            None | Some(0) => h.height,
+            Some(interval) => {
+                let per_row = h.width.div_ceil(h.mcu.0).max(1);
+                let interval = usize::from(interval);
+                if !interval.is_multiple_of(per_row) {
+                    return None;
+                }
+                interval / per_row * h.mcu.1
+            }
+        };
+        if h.height == 0 || strip_rows == 0 {
+            return None;
+        }
+        let strips = (0..h.height)
+            .step_by(strip_rows)
+            .map(|y| Strip {
+                y,
+                rows: strip_rows.min(h.height - y),
+            })
+            .collect();
+        Some(Head {
+            strips,
+            header_end: h.sos.1,
+            height_at: h.height_at,
+        })
+    }
+
+    /// The entropy-coded data in part `k` of the stitched JPEG this head was
+    /// read from, checking the part's framing. None if the part does not
+    /// start or end as part `k` must, or `last` is wrong.
+    pub(crate) fn data<'a>(&self, part: &'a [u8], k: usize, last: bool) -> Option<&'a [u8]> {
+        if last != (k + 1 == self.strips.len()) {
+            return None;
+        }
+        let data = if k == 0 {
+            part.get(self.header_end..)?
+        } else {
+            let marker = [0xFF, 0xD0 + ((k - 1) % 8) as u8];
+            part.strip_prefix(&marker)?
+        };
+        if last {
+            data.strip_suffix(&[0xFF, 0xD9])
+        } else {
+            Some(data)
+        }
+    }
+
+    /// Writes strip `k` as a standalone JPEG into `out`: the header from
+    /// `first` (the stitched JPEG or its first part) with the strip's height,
+    /// then `data`, the strip's entropy-coded data, then EOI.
+    pub(crate) fn write(&self, first: &[u8], k: usize, data: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.header_end + data.len() + 2);
+        out.extend_from_slice(&first[..self.header_end]);
+        let rows = self.strips[k].rows as u16;
+        out[self.height_at..self.height_at + 2].copy_from_slice(&rows.to_be_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+    }
 }
 
 /// Where a stitched JPEG cuts into strips.
 #[derive(Debug)]
 pub(crate) struct Cuts {
-    pub strips: Vec<Strip>,
+    pub head: Head,
     /// Each strip's entropy-coded data in the JPEG.
     data: Vec<(usize, usize)>,
-    /// End of the header (after the SOS segment).
-    header_end: usize,
-    height_at: usize,
 }
 
 impl Cuts {
     /// Writes strip `k` of `jpeg` as a standalone JPEG into `out`.
     pub(crate) fn write(&self, jpeg: &[u8], k: usize, out: &mut Vec<u8>) {
         let (start, end) = self.data[k];
-        out.clear();
-        out.reserve(self.header_end + (end - start) + 2);
-        out.extend_from_slice(&jpeg[..self.header_end]);
-        let rows = self.strips[k].rows as u16;
-        out[self.height_at..self.height_at + 2].copy_from_slice(&rows.to_be_bytes());
-        out.extend_from_slice(&jpeg[start..end]);
-        out.extend_from_slice(&[0xFF, 0xD9]);
+        self.head.write(jpeg, k, &jpeg[start..end], out);
     }
 }
 
@@ -190,20 +308,14 @@ impl Cuts {
 /// decode whole.
 pub(crate) fn split(jpeg: &[u8]) -> Option<Cuts> {
     let l = layout(jpeg)?;
-    let (_, interval) = l.restart?;
-    let per_row = l.width.div_ceil(l.mcu.0).max(1);
-    let interval = usize::from(interval);
-    if interval == 0 || !interval.is_multiple_of(per_row) {
-        return None;
-    }
-    let strip_rows = interval / per_row * l.mcu.1;
-    let count = l.height.div_ceil(strip_rows);
+    let head = Head::read(jpeg)?;
+    let count = head.strips.len();
     if count < 2 {
         return None;
     }
     // Entropy-coded data never holds FF followed by D0..D7 except as a
     // restart marker (data FF bytes are stuffed as FF 00).
-    let (begin, eoi) = (l.sos.1, l.eoi);
+    let (begin, eoi) = (l.header.sos.1, l.eoi);
     let mut data = Vec::with_capacity(count);
     let mut start = begin;
     for at in memchr::memchr_iter(0xFF, &jpeg[begin..eoi]).map(|i| begin + i) {
@@ -220,21 +332,7 @@ pub(crate) fn split(jpeg: &[u8]) -> Option<Cuts> {
     if data.len() != count {
         return None;
     }
-    let strips = (0..count)
-        .map(|k| {
-            let y = k * strip_rows;
-            Strip {
-                y,
-                rows: strip_rows.min(l.height - y),
-            }
-        })
-        .collect();
-    Some(Cuts {
-        strips,
-        data,
-        header_end: l.sos.1,
-        height_at: l.height_at,
-    })
+    Some(Cuts { head, data })
 }
 
 #[cfg(test)]
