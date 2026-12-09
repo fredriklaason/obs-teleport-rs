@@ -385,7 +385,11 @@ fn stream(
                 format!("{current:?} → {format:?}")
             }
             Fault::TimestampRestart => {
-                let jump = rng.range((10.0, 30.0));
+                // The engine's clock starts at 1 s, so early in a run a
+                // jump stops short of zero: OBS never sends timestamps
+                // that saturate there.
+                let headroom = live.now_ns() as f64 / 1e9 - 1.0;
+                let jump = rng.range((10.0, 30.0)).min(headroom);
                 if live.video_offset_ns == 0 {
                     live.video_offset_ns = -(jump * 1e9) as i64;
                     format!("back {jump:.1} s")
