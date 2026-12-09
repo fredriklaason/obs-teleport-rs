@@ -55,7 +55,7 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
         .item("HEVC: hardware encoder, for Wi-Fi or slower links", HEVC)
         .item("H.264: hardware encoder, for Wi-Fi or slower links", H264)
         .long_description(
-            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but 100 to 200 Mbit/s at 1080p60. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
+            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but about 300 Mbit/s at 1080p60 and 500 at 1440p60. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
         )
         .on_modified(|_, props, settings| {
             let codec = codec(settings);
