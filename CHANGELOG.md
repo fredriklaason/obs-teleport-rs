@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `cargo harness`: streams a scrolling test card through the real sender and
+  receiver over localhost in five scenarios. It writes `index.html` (charts
+  and sampled frames with difference heat maps), `report.json` and
+  `summary.md`, checks delivery, order, quality and latency bounds, and
+  compares speed against a baseline report. CI runs it on macOS and Linux
+  and uploads the report. See docs/HARNESS.md.
+- Known issue found by the harness: a receiver that cannot keep up builds
+  seconds of latency instead of dropping frames (`slow-receiver` scenario).
+
 ## 1.0.0 (2026-12-09)
 
 First release. Every phase below is built and tested, and the

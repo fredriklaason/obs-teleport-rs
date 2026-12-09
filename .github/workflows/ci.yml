@@ -57,3 +57,28 @@ jobs:
         with:
           name: obs-teleport-rs-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.lib }}
+
+  # Streams test patterns through the real sender and receiver on localhost.
+  # The report (index.html, report.json, summary.md, frame PNGs) is uploaded
+  # as an artifact; the summary also appears on the run page.
+  harness:
+    name: harness ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install nasm
+      - run: cargo harness --seconds 3 --check --out harness-report
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-report-${{ matrix.os }}
+          path: harness-report

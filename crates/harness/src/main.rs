@@ -1,0 +1,212 @@
+//! `cargo harness`: streams a test card through the real sender and receiver
+//! on localhost in a set of scenarios and writes a report to look at.
+//!
+//! ```text
+//! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
+//!               [--baseline <report.json>] [--check] [--fail-on-regression] [--list]
+//! ```
+//!
+//! - `--check` exits 1 if a correctness check fails (delivery, order, stamps,
+//!   PSNR, latency bounds, encryption).
+//! - `--baseline` compares speed and quality with an earlier `report.json`;
+//!   `--fail-on-regression` exits 1 if a metric got worse than its tolerance.
+//!
+//! Output: `<dir>/index.html`, `report.json`, `summary.md` and frame PNGs.
+//! With `GITHUB_STEP_SUMMARY` set, the summary is appended to the job page.
+
+mod pattern;
+mod report;
+mod scenario;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use engine::Discovery;
+
+struct Args {
+    out: PathBuf,
+    seconds: f64,
+    only: Vec<String>,
+    baseline: Option<PathBuf>,
+    check: bool,
+    fail_on_regression: bool,
+    list: bool,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut args = Args {
+        out: PathBuf::from("harness-report"),
+        seconds: 5.0,
+        only: Vec::new(),
+        baseline: None,
+        check: false,
+        fail_on_regression: false,
+        list: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--out" => args.out = value()?.into(),
+            "--seconds" => {
+                args.seconds = value()?
+                    .parse()
+                    .map_err(|_| "--seconds takes a number".to_string())?;
+            }
+            "--only" => args.only.push(value()?),
+            "--baseline" => args.baseline = Some(value()?.into()),
+            "--check" => args.check = true,
+            "--fail-on-regression" => args.fail_on_regression = true,
+            "--list" => args.list = true,
+            other => {
+                return Err(format!(
+                    "unknown argument {other}; see crates/harness/src/main.rs"
+                ));
+            }
+        }
+    }
+    Ok(args)
+}
+
+fn commit() -> Option<String> {
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let sha = run(&["rev-parse", "--short", "HEAD"])?;
+    let dirty =
+        run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    Some(if dirty { format!("{sha}-dirty") } else { sha })
+}
+
+fn main() -> ExitCode {
+    let args = match parse() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("harness: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let scenarios: Vec<_> = scenario::all()
+        .into_iter()
+        .filter(|s| args.only.is_empty() || args.only.iter().any(|o| o == s.name))
+        .collect();
+    if args.list || scenarios.is_empty() {
+        for s in scenario::all() {
+            println!("{:22} {}", s.name, s.description);
+        }
+        return if args.list {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
+    }
+    let baseline = match &args.baseline {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
+        {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("harness: baseline {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let discovery = match Discovery::new() {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            eprintln!("harness: discovery: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&args.out) {
+        eprintln!("harness: {}: {e}", args.out.display());
+        return ExitCode::from(2);
+    }
+
+    let mut results = Vec::new();
+    for s in &scenarios {
+        eprintln!("harness: {} ({} s)…", s.name, args.seconds);
+        let (outcome, samples) = scenario::run(s, args.seconds, &discovery);
+        let images =
+            report::write_images(&args.out, s, &samples, &outcome.psnr_db).unwrap_or_else(|e| {
+                eprintln!("harness: images for {}: {e}", s.name);
+                Vec::new()
+            });
+        let deltas = baseline
+            .as_ref()
+            .map(|b| report::compare(&outcome, s.name, b))
+            .unwrap_or_default();
+        let passed = outcome.checks.iter().all(|c| c.ok);
+        eprintln!(
+            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing",
+            s.name,
+            if passed { "pass" } else { "FAIL" },
+            outcome.fps_received,
+            outcome.latency_ms.p50,
+            outcome.latency_ms.p95,
+            outcome.missing
+        );
+        results.push(report::ScenarioReport {
+            scenario: s.clone(),
+            passed,
+            outcome,
+            images,
+            baseline: deltas,
+        });
+    }
+
+    let report = report::Report {
+        report_version: report::REPORT_VERSION,
+        created_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        commit: commit(),
+        machine: report::Machine {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        },
+        seconds_per_scenario: args.seconds,
+        baseline: args.baseline.as_ref().map(|p| p.display().to_string()),
+        scenarios: results,
+    };
+    let summary = report::summary_markdown(&report);
+    let written = std::fs::write(
+        args.out.join("report.json"),
+        serde_json::to_string_pretty(&report).unwrap_or_default(),
+    )
+    .and_then(|()| std::fs::write(args.out.join("summary.md"), &summary))
+    .and_then(|()| std::fs::write(args.out.join("index.html"), report::html(&report)));
+    if let Err(e) = written {
+        eprintln!("harness: writing the report: {e}");
+        return ExitCode::from(2);
+    }
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = f.write_all(summary.as_bytes());
+        }
+    }
+    print!("{summary}");
+    eprintln!(
+        "harness: report in {}",
+        args.out.join("index.html").display()
+    );
+
+    let failed = args.check && report.failed_checks() > 0;
+    let regressed = args.fail_on_regression && report.regressions() > 0;
+    if failed || regressed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
