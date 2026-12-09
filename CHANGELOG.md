@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.2 (2026-12-09)
 
 - Harness: two long-run modes (docs/HARNESS.md, "Long runs").
   `cargo harness --soak 8h` streams one scenario for hours and appends a
@@ -19,6 +19,9 @@
   harness can while it uses at most half the machine's CPU, so a run puts
   hours of frames through the engine in less time; any frame lost that
   the engine did not report dropping fails it.
+- Measured: a one-hour fast soak pushed 2.45 million 1080p60 frames (11 h
+  20 min of video) with no frame lost unreported, none reordered, flat
+  memory and sample-exact audio (README, docs/PERFORMANCE.md).
 
 ## 1.2.1 (2026-12-09)
 

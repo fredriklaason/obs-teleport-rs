@@ -33,6 +33,18 @@ unchanged, and **the 10-minute run is met**: 36,000 of 36,000 frames at
 1080p60, none missing, reordered or repeated (p95 2.1 ms, worst frame
 45 ms).
 
+Longer runs (2026-12-09, `game-1080p60`, M-series Mac, commit 1fd7e67):
+
+| Run | Frames | Result |
+|---|---|---|
+| `--soak` in real time, stopped after 15 min | 54,001 | 0 lost, 0 reordered; p95 1.9 ms |
+| `--soak 1h --fast --cpu 50` | 2,448,789 (11 h 20 min at 60 fps), 583–745 fps | 1,647 lost (0.07 %), every one reported dropped by the engine; 0 reordered or repeated; worst minute p95 2.6 ms; memory −0.5 MiB/h; busiest minute 45.5 % CPU; audio 168,753 packets sample-exact |
+
+The fast run's drops come from its own rate control, which raises the
+rate until the engine starts dropping and then backs off; a 60 fps stream
+never gets near that rate. What it shows is that no frame vanished without
+the engine reporting it, and that nothing built up over 11 hours of frames.
+
 ## 1440p60 over gigabit Ethernet
 
 Streamers are moving to 1440p, and a two-PC setup usually joins the PCs

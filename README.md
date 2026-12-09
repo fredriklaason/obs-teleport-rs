@@ -30,7 +30,8 @@ Built for two-PC streaming: play on one computer, stream from the other,
 connected by a network cable instead of a capture card.
 
 - **Fast.** 1080p60 is coded and decoded in under 2 ms, 4K60 in about
-  4 ms, with no frame lost in a 10-minute test. See
+  4 ms. An hour-long stress test pushed 11 hours of 1080p60 frames
+  through without losing one unaccounted for. See
   [Performance](#performance).
 - **No setup.** Senders show up by name on the receiving computer; no IP
   addresses or ports to type.
@@ -241,6 +242,12 @@ load shows it: % of the whole machine, all 18 cores.
   decoding overlap.
 - **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
   arrived, in order, none repeated.
+- **11 hours of frames in one**: a one-hour soak pushed 2.45 million
+  1080p60 frames, up to 745 a second, using under half the CPU. All but
+  0.07 % arrived in order, none repeated; each missing frame was one the
+  engine dropped and reported when the test briefly pushed faster than
+  the machine could keep up. Memory stayed flat and audio stayed
+  sample-exact (`cargo harness --soak 1h --fast`).
 - **Busy machines**: with every core loaded, as under a game, 1080p60
   p95 stays at 10–15 ms and nothing is dropped. On a 4-vCPU Linux CI
   runner, 1080p60 p95 is 5–6 ms.
