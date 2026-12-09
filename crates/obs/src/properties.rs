@@ -411,8 +411,9 @@ impl PropertyView<'_> {
         unsafe { sys::obs_property_set_description(self.raw.as_ptr(), text.as_ptr()) };
     }
 
+    /// Sets the help shown when hovering the property's "?" icon.
     pub fn set_long_description(&self, text: &str) {
-        let text = cstring(text);
+        let text = cstring(&wrapping_tooltip(text));
         // SAFETY: `raw` is valid for the borrow; OBS copies the string.
         unsafe { sys::obs_property_set_long_description(self.raw.as_ptr(), text.as_ptr()) };
     }
@@ -483,4 +484,36 @@ unsafe extern "C" fn clicked<S>(
         // SAFETY: as in `modified`.
         f(unsafe { &*entry.instance }, &mut view)
     })
+}
+
+/// `text` as rich text, so Qt word-wraps the tooltip. Qt shows a plain-text
+/// tooltip as one unwrapped line, and a sentence or two of help is wider
+/// than the screen.
+fn wrapping_tooltip(text: &str) -> String {
+    let mut html = String::with_capacity(text.len() + 16);
+    html.push_str("<qt>");
+    for c in text.chars() {
+        match c {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '\n' => html.push_str("<br>"),
+            c => html.push(c),
+        }
+    }
+    html.push_str("</qt>");
+    html
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::wrapping_tooltip;
+
+    #[test]
+    fn a_tooltip_is_rich_text_with_its_markup_characters_escaped() {
+        assert_eq!(
+            wrapping_tooltip("Paired senders only: <id> & code.\nSee Help."),
+            "<qt>Paired senders only: &lt;id&gt; &amp; code.<br>See Help.</qt>"
+        );
+    }
 }
