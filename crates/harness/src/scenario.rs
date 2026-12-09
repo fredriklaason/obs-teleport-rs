@@ -1,0 +1,591 @@
+//! One scenario: a sender and a receiver on localhost, the test card pushed
+//! at a fixed rate, and what arrived measured against what was sent.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use engine::media::{FrameRef, PixelFormat};
+use engine::proto::{Codec, ColorInfo, Transfer};
+use engine::{
+    AudioFrame, Discovery, FrameSink, PairingCode, Receiver, ReceiverConfig, Sender, SenderConfig,
+    Status, Target,
+};
+use serde::Serialize;
+
+use crate::pattern::{self, Pattern, Rgba};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Scenario {
+    pub name: &'static str,
+    pub description: &'static str,
+    #[serde(serialize_with = "format_name")]
+    pub format: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub quality: u8,
+    pub paired: bool,
+    /// The receiving side takes this long per frame, like a machine that
+    /// cannot decode or show the stream at full rate.
+    pub slow_sink_ms: Option<u64>,
+    /// A failure the project knows about: still reported as FAIL, but it
+    /// does not fail `--check`. Remove it with the fix.
+    pub known_issue: Option<&'static str>,
+}
+
+fn format_name<S: serde::Serializer>(format: &PixelFormat, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&format!("{format:?}"))
+}
+
+impl Scenario {
+    fn expects_drops(&self) -> bool {
+        self.slow_sink_ms.is_some()
+    }
+}
+
+/// Every scenario, in report order.
+pub fn all() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "jpeg-1080p60",
+            description: "OBS's default output: NV12 1080p60, JPEG quality 90, Open mode.",
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
+            name: "jpeg-1080p60-paired",
+            description: "The same, encrypted with a pairing code: the cost of Noise.",
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            quality: 90,
+            paired: true,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
+            name: "jpeg-4k30",
+            description: "I420 3840×2160 at 30 fps: encode and decode throughput.",
+            format: PixelFormat::I420,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
+            name: "jpeg-overlay-alpha",
+            description: "BGRA 720p60 with a transparency ramp: the alpha path for overlays.",
+            format: PixelFormat::Bgra,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
+            name: "slow-receiver",
+            description: "720p60 to a receiver that can show only 25 fps: it must drop frames, not queue them.",
+            format: PixelFormat::I420,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: Some(40),
+            known_issue: Some(
+                "The receiver stops reading when it falls behind and relies on TCP backpressure, but socket buffers hold seconds of video, so the sender never drops and latency grows without bound.",
+            ),
+        },
+    ]
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Percentiles {
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+
+impl Percentiles {
+    fn of(mut values: Vec<f64>) -> Self {
+        if values.is_empty() {
+            return Percentiles::default();
+        }
+        values.sort_by(f64::total_cmp);
+        let at = |q: f64| values[((values.len() - 1) as f64 * q).round() as usize];
+        Percentiles {
+            p50: at(0.5),
+            p95: at(0.95),
+            p99: at(0.99),
+            max: values[values.len() - 1],
+            mean: values.iter().sum::<f64>() / values.len() as f64,
+        }
+    }
+}
+
+/// The engine's own receiver statistics at the end of the run.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EngineStats {
+    pub transit_ms: f64,
+    pub receive_ms: f64,
+    pub decode_ms: f64,
+    pub encode_ms: Option<f64>,
+    pub mbit_per_s: f64,
+    pub rtt_ms: Option<f64>,
+    pub dropped_frames: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// A source frame and what arrived for it.
+pub struct Sample {
+    pub index: u32,
+    pub source: Rgba,
+    pub received: Rgba,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Outcome {
+    pub seconds: f64,
+    pub sent: u64,
+    pub received: u64,
+    /// Frames whose stamp could not be read (damaged in transit).
+    pub unreadable: u64,
+    /// Frames that arrived after a later one.
+    pub out_of_order: u64,
+    /// Frames that arrived twice.
+    pub repeated: u64,
+    /// Frames sent but never shown.
+    pub missing: u64,
+    pub sender_dropped: u64,
+    pub fps_received: f64,
+    /// Push to hand-off to the sink, same process clock.
+    pub latency_ms: Percentiles,
+    /// Time `push_video` blocks the caller (OBS's video thread).
+    pub push_ms: Percentiles,
+    pub engine: Option<EngineStats>,
+    /// CPU time of the whole process over the run, in % of one core.
+    pub cpu_percent: Option<f64>,
+    pub encrypted: Option<bool>,
+    /// PSNR of each sample's colour, and of its alpha when it has any.
+    pub psnr_db: Vec<f64>,
+    pub alpha_psnr_db: Vec<f64>,
+    /// (seconds since the first push, latency ms), at most 1000 points.
+    pub latency_series: Vec<[f64; 2]>,
+    pub checks: Vec<Check>,
+    pub error: Option<String>,
+}
+
+struct Arrival {
+    index: Option<u32>,
+    at: Instant,
+    latency_ms: f64,
+}
+
+#[derive(Default)]
+struct SinkState {
+    arrivals: Vec<Arrival>,
+    /// Indices to keep a copy of; the first frame at or after each.
+    wanted: Vec<u32>,
+    samples: Vec<(u32, Rgba)>,
+    status: Option<Status>,
+}
+
+struct Sink {
+    state: Mutex<SinkState>,
+    changed: Condvar,
+    slow: Option<Duration>,
+}
+
+impl FrameSink for Sink {
+    fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, _: &ColorInfo, _: Transfer) {
+        let now = engine::clock::now();
+        let at = Instant::now();
+        let index = pattern::read_stamp(frame);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.arrivals.push(Arrival {
+                index,
+                at,
+                latency_ms: now.saturating_sub(timestamp_ns) as f64 / 1e6,
+            });
+            if let Some(index) = index
+                && state.wanted.first().is_some_and(|&w| index >= w)
+            {
+                state.wanted.remove(0);
+                if let Some(rgba) = pattern::to_rgba(frame) {
+                    state.samples.push((index, rgba));
+                }
+            }
+        }
+        if let Some(slow) = self.slow {
+            std::thread::sleep(slow);
+        }
+    }
+
+    fn audio(&self, _: &AudioFrame<'_>) {}
+
+    fn clear(&self) {}
+
+    fn status(&self, status: &Status) {
+        self.state.lock().unwrap().status = Some(status.clone());
+        self.changed.notify_all();
+    }
+}
+
+fn color() -> ColorInfo {
+    // BT.709 limited, as OBS sends it; the receiver only passes it on.
+    ColorInfo {
+        matrix: [
+            1.1644, 0.0, 1.7927, -0.9729, 1.1644, -0.2132, -0.5329, 0.3015, 1.1644, 2.1124, 0.0,
+            -1.1334, 0.0, 0.0, 0.0, 1.0,
+        ],
+        range_min: [0.0627, 0.0627, 0.0627],
+        range_max: [0.9216, 0.9412, 0.9412],
+        full_range: false,
+    }
+}
+
+/// CPU seconds this process has used.
+fn cpu_seconds() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage fills the struct we pass.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return None;
+        }
+        let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
+        Some(t(usage.ru_utime) + t(usage.ru_stime))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+pub fn run(
+    scenario: &Scenario,
+    seconds: f64,
+    discovery: &Arc<Discovery>,
+) -> (Outcome, Vec<Sample>) {
+    let mut outcome = Outcome {
+        seconds,
+        ..Outcome::default()
+    };
+    match run_inner(scenario, seconds, discovery, &mut outcome) {
+        Ok(samples) => {
+            outcome.checks = checks(scenario, &outcome);
+            (outcome, samples)
+        }
+        Err(e) => {
+            outcome.checks = vec![Check {
+                name: "runs".into(),
+                ok: false,
+                detail: e.clone(),
+            }];
+            outcome.error = Some(e);
+            (outcome, Vec::new())
+        }
+    }
+}
+
+fn run_inner(
+    scenario: &Scenario,
+    seconds: f64,
+    discovery: &Arc<Discovery>,
+    outcome: &mut Outcome,
+) -> Result<Vec<Sample>, String> {
+    let mut pattern = Pattern::new(scenario.format, scenario.width, scenario.height);
+    let total = (seconds * f64::from(scenario.fps)).round().max(1.0) as u64;
+    let pairing = if scenario.paired {
+        Some(PairingCode::generate().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let sender = Sender::start(
+        SenderConfig {
+            id: format!("harness-{}", scenario.name),
+            name: format!("harness {}", scenario.name),
+            port: 0,
+            bind: None,
+            pairing,
+            codec: Codec::Jpeg,
+            quality: scenario.quality,
+            has_video: true,
+            audio_tracks: 0,
+        },
+        discovery,
+        |_| {},
+    )
+    .map_err(|e| format!("sender: {e}"))?;
+    let sink = Arc::new(Sink {
+        state: Mutex::new(SinkState {
+            wanted: [1, 2, 3].map(|q| (total * q / 4) as u32).to_vec(),
+            ..SinkState::default()
+        }),
+        changed: Condvar::new(),
+        slow: scenario.slow_sink_ms.map(Duration::from_millis),
+    });
+    let receiver = Receiver::start(
+        ReceiverConfig {
+            id: "harness-receiver".into(),
+            name: "harness receiver".into(),
+            target: Target::Manual(format!("127.0.0.1:{}", sender.port())),
+            bind: None,
+            pairing,
+            audio_track: 0,
+        },
+        sink.clone(),
+        discovery.clone(),
+    )
+    .map_err(|e| format!("receiver: {e}"))?;
+
+    // Connected means the handshake and clock sync are done.
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut state = sink.state.lock().unwrap();
+        loop {
+            if let Some(Status::Connected { encrypted, .. }) = &state.status {
+                outcome.encrypted = Some(*encrypted);
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("never connected: {:?}", state.status));
+            }
+            state = sink.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+    while sender.receiver_count() == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let interval = Duration::from_secs_f64(1.0 / f64::from(scenario.fps));
+    let cpu_start = cpu_seconds();
+    let start = Instant::now();
+    let mut push_ms = Vec::with_capacity(total as usize);
+    for index in 0..total {
+        let due = start + interval * index as u32;
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let frame = pattern.frame(index);
+        let pushed = Instant::now();
+        sender.push_video(&frame, engine::clock::now(), &color());
+        push_ms.push(pushed.elapsed().as_secs_f64() * 1e3);
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    // Let the last frames arrive.
+    std::thread::sleep(Duration::from_millis(500));
+    let cpu = cpu_start
+        .zip(cpu_seconds())
+        .map(|(a, b)| 100.0 * (b - a) / (elapsed + 0.5));
+
+    outcome.sender_dropped = sender.dropped_frames();
+    outcome.engine = receiver.stats().map(|s| EngineStats {
+        transit_ms: s.transit_ms,
+        receive_ms: s.receive_ms,
+        decode_ms: s.decode_ms,
+        encode_ms: s.encode_ms,
+        mbit_per_s: s.mbit_per_s,
+        rtt_ms: s.rtt_ms,
+        dropped_frames: s.dropped_frames,
+    });
+    drop(receiver);
+    drop(sender);
+
+    let state = std::mem::take(&mut *sink.state.lock().unwrap());
+    outcome.sent = total;
+    outcome.received = state.arrivals.len() as u64;
+    outcome.cpu_percent = cpu;
+    outcome.push_ms = Percentiles::of(push_ms);
+    outcome.latency_ms = Percentiles::of(state.arrivals.iter().map(|a| a.latency_ms).collect());
+
+    let mut seen = vec![false; total as usize];
+    let mut highest: Option<u32> = None;
+    for arrival in &state.arrivals {
+        let Some(index) = arrival.index else {
+            outcome.unreadable += 1;
+            continue;
+        };
+        match seen.get_mut(index as usize) {
+            Some(true) => outcome.repeated += 1,
+            Some(slot) => *slot = true,
+            None => outcome.unreadable += 1,
+        }
+        if highest.is_some_and(|h| index < h) {
+            outcome.out_of_order += 1;
+        }
+        highest = highest.max(Some(index));
+    }
+    outcome.missing = seen.iter().filter(|s| !**s).count() as u64;
+    if let (Some(first), Some(last)) = (state.arrivals.first(), state.arrivals.last()) {
+        let span = last.at.duration_since(first.at).as_secs_f64();
+        if span > 0.0 {
+            outcome.fps_received = (state.arrivals.len() - 1) as f64 / span;
+        }
+        let step = state.arrivals.len().div_ceil(1000).max(1);
+        outcome.latency_series = state
+            .arrivals
+            .iter()
+            .step_by(step)
+            .map(|a| [a.at.duration_since(start).as_secs_f64(), a.latency_ms])
+            .collect();
+    }
+
+    let samples: Vec<Sample> = state
+        .samples
+        .into_iter()
+        .map(|(index, received)| Sample {
+            index,
+            source: pattern.rgba(u64::from(index)),
+            received,
+        })
+        .collect();
+    for sample in &samples {
+        let (colour, alpha) = psnr(&sample.source, &sample.received);
+        outcome.psnr_db.push(colour);
+        if sample.source.has_alpha() {
+            outcome.alpha_psnr_db.push(alpha);
+        }
+    }
+    Ok(samples)
+}
+
+/// PSNR of RGB and of alpha, in dB (99 for identical).
+pub fn psnr(a: &Rgba, b: &Rgba) -> (f64, f64) {
+    if (a.width, a.height) != (b.width, b.height) {
+        return (0.0, 0.0);
+    }
+    let (mut colour, mut alpha) = (0.0f64, 0.0f64);
+    for (pa, pb) in a
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.data.as_chunks::<4>().0)
+    {
+        for c in 0..3 {
+            colour += (f64::from(pa[c]) - f64::from(pb[c])).powi(2);
+        }
+        alpha += (f64::from(pa[3]) - f64::from(pb[3])).powi(2);
+    }
+    let n = a.data.len() as f64 / 4.0;
+    let db = |mse: f64| {
+        if mse == 0.0 {
+            99.0
+        } else {
+            (10.0 * (255.0f64 * 255.0 / mse).log10()).min(99.0)
+        }
+    };
+    (db(colour / (3.0 * n)), db(alpha / n))
+}
+
+/// Correctness and stability rules every run must meet. Speed is compared
+/// against a baseline instead, because it depends on the machine.
+fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let mut check = |name: &str, ok: bool, detail: String| {
+        checks.push(Check {
+            name: name.into(),
+            ok,
+            detail,
+        });
+    };
+    check(
+        "encryption matches the mode",
+        o.encrypted == Some(scenario.paired),
+        format!(
+            "{} mode, link {}",
+            if scenario.paired { "paired" } else { "open" },
+            match o.encrypted {
+                Some(true) => "encrypted",
+                Some(false) => "unencrypted",
+                None => "never connected",
+            }
+        ),
+    );
+    let delivered = 1.0 - o.missing as f64 / o.sent.max(1) as f64;
+    if scenario.expects_drops() {
+        check(
+            "keeps delivering while overloaded",
+            o.received >= o.sent / 20,
+            format!("{} of {} frames shown", o.received, o.sent),
+        );
+        check(
+            "drops instead of queueing",
+            o.latency_ms.p95 < 1000.0,
+            format!("latency p95 {:.0} ms (limit 1000)", o.latency_ms.p95),
+        );
+    } else {
+        check(
+            "delivers ≥ 95% of frames",
+            delivered >= 0.95,
+            format!(
+                "{:.1}% ({} missing, {} dropped by the sender)",
+                delivered * 100.0,
+                o.missing,
+                o.sender_dropped
+            ),
+        );
+        check(
+            "latency p95 under 250 ms",
+            o.latency_ms.p95 < 250.0,
+            format!("p95 {:.1} ms", o.latency_ms.p95),
+        );
+    }
+    check(
+        "frames arrive in order, once",
+        o.out_of_order == 0 && o.repeated == 0,
+        format!("{} out of order, {} repeated", o.out_of_order, o.repeated),
+    );
+    check(
+        "every frame's stamp is readable",
+        o.unreadable == 0,
+        format!("{} unreadable", o.unreadable),
+    );
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+    check(
+        "colour PSNR ≥ 35 dB",
+        !o.psnr_db.is_empty() && min(&o.psnr_db) >= 35.0,
+        format!(
+            "{:?} dB",
+            o.psnr_db
+                .iter()
+                .map(|d| (d * 10.0).round() / 10.0)
+                .collect::<Vec<_>>()
+        ),
+    );
+    if scenario.format.has_alpha() {
+        check(
+            "alpha PSNR ≥ 35 dB",
+            !o.alpha_psnr_db.is_empty() && min(&o.alpha_psnr_db) >= 35.0,
+            format!(
+                "{:?} dB",
+                o.alpha_psnr_db
+                    .iter()
+                    .map(|d| (d * 10.0).round() / 10.0)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    checks
+}

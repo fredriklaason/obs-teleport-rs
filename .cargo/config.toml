@@ -1,5 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+harness = "run --release --quiet --package harness --"
 
 [env]
 # OBS Studio 32 supports macOS 12 and later.

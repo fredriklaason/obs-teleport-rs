@@ -1,0 +1,89 @@
+# Test harness
+
+`cargo harness` streams a test card through the real `Sender` and `Receiver`
+over localhost and writes a report that people and agents can both read.
+Use it to check that a change keeps the stream correct, and to compare speed
+and quality before and after.
+
+```bash
+cargo harness                                   # every scenario, 5 s each
+cargo harness --only jpeg-4k30 --seconds 10     # one scenario, longer
+cargo harness --list                            # scenario names
+cargo harness --check                           # exit 1 if a correctness check fails
+```
+
+The report goes to `harness-report/` (gitignored):
+
+| File | For |
+|---|---|
+| `index.html` | People: summary table, checks, latency over time and histogram, sampled frames |
+| `summary.md` | A quick read; CI appends it to the run page |
+| `report.json` | Tools and agents: every number, check and image path |
+| `<scenario>/<frame>-*.png` | Sent, received and difference (×8 heat map, black is identical) frames, full view and 1:1 crops |
+
+## What it does
+
+The test card has colour bars, a smooth gradient, 2 px and 8 px
+checkerboards, a zone plate and 3 px red/blue stripes, so blocking, blur,
+ringing and chroma loss show up. It scrolls 8 px per frame. A band at the
+bottom carries the frame index as 32 blocks with a checksum, which survives
+JPEG. The receiving side reads it from every frame to count missing, repeated
+and out-of-order frames without a side channel.
+
+Each scenario starts a sender and a receiver, waits for the handshake, then
+pushes frames at a fixed rate from one thread the way OBS's video thread
+does. It records:
+
+- latency from push to hand-off (same process clock) for every frame;
+- how long `push_video` blocks the caller;
+- the engine's own statistics: transit, decode, the sender's encode time,
+  Mbit/s;
+- the process's CPU use over the run, as % of one core (Unix only);
+- PSNR of three sampled frames against the frame that was sent, plus alpha
+  PSNR when the format has alpha.
+
+| Scenario | What it covers |
+|---|---|
+| `jpeg-1080p60` | OBS's default output, NV12 |
+| `jpeg-1080p60-paired` | The same with Noise encryption |
+| `jpeg-4k30` | I420 4K: encode and decode throughput |
+| `jpeg-overlay-alpha` | BGRA with a transparency ramp: the alpha path |
+| `slow-receiver` | A receiver that can show only 25 of 60 fps: it must drop, not queue |
+
+## Checks and baselines
+
+Checks are correctness and stability rules that hold on any machine:
+encryption matches the mode, ≥ 95 % of frames delivered (or, when
+overloaded, latency stays under a second), no reordering or repeats, every
+stamp readable, PSNR ≥ 35 dB, and latency p95 under 250 ms. `--check` fails on
+them. A scenario can carry a known issue (`Scenario::known_issue`): it is
+still reported as FAIL, with the reason, but does not fail `--check`. Remove
+the marker with the fix.
+
+Speed depends on the machine, so it is compared against a baseline from the
+same machine instead:
+
+```bash
+git stash && cargo harness --out harness-report/before && git stash pop
+cargo harness --baseline harness-report/before/report.json
+```
+
+Each metric gets "better", "worse" or "same". A change counts only when it
+exceeds both a percentage and an absolute floor (for example latency p95:
+25 % and 2 ms), so jitter on small numbers is ignored. Quality is compared in
+dB (0.5 dB). `--fail-on-regression` exits 1 on any "worse".
+
+## For agents
+
+Read `summary.md` first, then `report.json` for details. Look at the PNGs:
+`*-difference.png` shows where the stream loses detail, and the `crop-*`
+files show it at 1:1. When changing the engine or media code, run the
+harness before and after with `--baseline` and report the deltas.
+
+## Limits
+
+- JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
+- Localhost only: no packet loss, jitter or bandwidth limits.
+- Video only; audio is not measured.
+- Timing on shared CI runners is noisy. CI runs `--check` and uploads the
+  report; compare speed locally with a baseline.

@@ -1,0 +1,16 @@
+[package]
+name = "harness"
+description = "Streams test patterns through the real sender and receiver on localhost and writes a visual report (HTML, JSON, PNG) for people and agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine = { path = "../engine" }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

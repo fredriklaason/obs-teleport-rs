@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/obs-sys", "crates/obs", "crates/proto", "crates/media", "crates/engine", "crates/plugin", "xtask"]
+members = ["crates/obs-sys", "crates/obs", "crates/proto", "crates/media", "crates/engine", "crates/plugin", "crates/harness", "xtask"]
 
 [workspace.package]
 version = "1.0.0"

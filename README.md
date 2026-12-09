@@ -96,7 +96,12 @@ cargo xtask smoke             # load the bundle into a headless libobs from the 
 cargo xtask smoke --libobs /path/to/libobs
 cargo xtask smoke --bundle <installed .plugin or plugin folder>
 cargo xtask package           # release package for this OS in dist/
+cargo harness                 # stream test patterns, write harness-report/index.html
 ```
+
+`cargo harness` runs the real sender and receiver over localhost and writes a
+visual report with latency charts, sampled frames and difference images. See
+[docs/HARNESS.md](docs/HARNESS.md).
 
 `cargo xtask smoke` starts libobs with a temporary config folder, loads the
 plugin with `obs_open_module`/`obs_init_module`, checks every source, filter
@@ -118,6 +123,7 @@ source with SIMD).
 | `crates/media` | Pixel layouts, JPEG with alpha, and H.264/HEVC decode through OBS's FFmpeg |
 | `crates/engine` | Discovery, sender and receiver; no OBS dependency |
 | `crates/plugin` | The OBS module (`cdylib`) |
+| `crates/harness` | Visual test harness: test card, scenarios, HTML/JSON report |
 | `xtask` | Bundling, release packages and the headless smoke test |
 
 ## Licence
