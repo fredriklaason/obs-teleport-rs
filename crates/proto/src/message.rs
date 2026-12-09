@@ -11,6 +11,10 @@ pub enum Codec {
     H264,
     /// HEVC Annex-B access units.
     Hevc,
+    /// Not a stream codec but a receiver capability: listed in a receiver's
+    /// `Hello`, it takes JPEG frames as [`VideoPart`]s. Senders before it
+    /// read it as `Unknown` and ignore it.
+    JpegStrips,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -21,6 +25,7 @@ impl Codec {
             1 => Codec::Jpeg,
             2 => Codec::H264,
             3 => Codec::Hevc,
+            4 => Codec::JpegStrips,
             other => Codec::Unknown(other),
         }
     }
@@ -30,17 +35,19 @@ impl Codec {
             Codec::Jpeg => 1,
             Codec::H264 => 2,
             Codec::Hevc => 3,
+            Codec::JpegStrips => 4,
             Codec::Unknown(id) => id,
         }
     }
 
-    /// Name used in mDNS TXT records; `None` for unknown codecs.
+    /// Name used in mDNS TXT records; `None` for unknown codecs and
+    /// receiver capabilities.
     pub(crate) fn name(self) -> Option<&'static str> {
         match self {
             Codec::Jpeg => Some("jpeg"),
             Codec::H264 => Some("h264"),
             Codec::Hevc => Some("hevc"),
-            Codec::Unknown(_) => None,
+            Codec::JpegStrips | Codec::Unknown(_) => None,
         }
     }
 
@@ -154,6 +161,20 @@ pub struct Video {
     pub alpha: Vec<u8>,
 }
 
+/// One strip of a JPEG frame, sent as soon as it is coded, to receivers
+/// that list [`Codec::JpegStrips`]. A frame's parts share its timestamp and
+/// follow each other with no other video between them; in order of `index`
+/// their `data` is exactly the JPEG a [`Video`] would carry. Part 0 holds
+/// the header and the first strip; the part with `last` set ends the frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoPart {
+    /// Capture time on the sender's clock.
+    pub timestamp_ns: u64,
+    pub index: u16,
+    pub last: bool,
+    pub data: Vec<u8>,
+}
+
 /// One block of f32 planar PCM: `channels` planes of `frames` samples each, so
 /// `data.len() == channels * frames * 4`. Both encoding and reading enforce it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +234,7 @@ pub enum Message {
     Hello(Hello),
     StreamInfo(StreamInfo),
     Video(Video),
+    VideoPart(VideoPart),
     Audio(Audio),
     Bye(Bye),
     Ping(Ping),

@@ -15,6 +15,9 @@
 //! - `Video`: timestamp_ns u64, flags u8 (bit 0 keyframe, bit 1 catch-up,
 //!   bit 2 alpha; other bits must be 0), then with alpha: data length u32,
 //!   data, alpha (rest of payload); without: data (rest of payload).
+//! - `VideoPart`: timestamp_ns u64, index u16, flags u8 (bit 0 last; other
+//!   bits must be 0), data (rest of payload). Sent only to receivers that
+//!   list `Codec::JpegStrips`, so peers that predate it never see one.
 //! - `KeyframeRequest`: empty.
 //! - `Audio`: timestamp_ns u64, track u8 (0..6), sample_rate u32,
 //!   channels u16, frames u32,
@@ -30,7 +33,7 @@ use crate::announce::Auth;
 use crate::limits;
 use crate::message::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, SenderStats, StreamInfo,
-    Transfer, Video, VideoInfo,
+    Transfer, Video, VideoInfo, VideoPart,
 };
 
 const HEADER_LEN: usize = 8;
@@ -46,6 +49,7 @@ const TYPE_PING: u16 = 6;
 const TYPE_PONG: u16 = 7;
 const TYPE_SENDER_STATS: u16 = 8;
 const TYPE_KEYFRAME_REQUEST: u16 = 9;
+const TYPE_VIDEO_PART: u16 = 10;
 
 /// Payload cap for a message type (see [`limits`]).
 fn max_payload(message_type: u16) -> u32 {
@@ -57,7 +61,7 @@ fn max_payload(message_type: u16) -> u32 {
         | TYPE_PONG
         | TYPE_SENDER_STATS
         | TYPE_KEYFRAME_REQUEST => limits::CONTROL,
-        TYPE_VIDEO => limits::VIDEO,
+        TYPE_VIDEO | TYPE_VIDEO_PART => limits::VIDEO,
         TYPE_AUDIO => limits::AUDIO,
         _ => limits::UNKNOWN,
     }
@@ -199,6 +203,7 @@ pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>,
                 | TYPE_PONG
                 | TYPE_SENDER_STATS
                 | TYPE_KEYFRAME_REQUEST
+                | TYPE_VIDEO_PART
         ) {
             skip(reader, len)?;
             continue;
@@ -353,6 +358,14 @@ fn encode_payload(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
             out.extend_from_slice(&video.data);
             out.extend_from_slice(&video.alpha);
             Ok(TYPE_VIDEO)
+        }
+        Message::VideoPart(part) => {
+            check_size(11 + part.data.len(), TYPE_VIDEO_PART)?;
+            out.extend_from_slice(&part.timestamp_ns.to_le_bytes());
+            put_u16(out, part.index);
+            put_bool(out, part.last);
+            out.extend_from_slice(&part.data);
+            Ok(TYPE_VIDEO_PART)
         }
         Message::Audio(audio) => {
             if audio.expected_len() != Some(audio.data.len()) {
@@ -524,6 +537,21 @@ fn decode(message_type: u16, payload: Vec<u8>) -> Result<Message, &'static str> 
                 catch_up: flags & 2 != 0,
                 data,
                 alpha,
+            }))
+        }
+        TYPE_VIDEO_PART => {
+            let timestamp_ns = cur.u64()?;
+            let index = cur.u16()?;
+            let flags = cur.u8()?;
+            if flags & !1 != 0 {
+                return Err("unknown video part flags");
+            }
+            let prefix = cur.pos;
+            Ok(Message::VideoPart(VideoPart {
+                timestamp_ns,
+                index,
+                last: flags & 1 != 0,
+                data: without_prefix(payload, prefix),
             }))
         }
         TYPE_AUDIO => {

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- JPEG frames stream in strips. A receiver that supports it gets each frame
+  as about 45 parts (at 1440p), each sent as soon as it is coded and
+  decoded as soon as it arrives, so encoding, the network and decoding
+  overlap instead of following each other. Measured with the harness's
+  game scene on 18 cores: 1440p60 over gigabit Ethernet 10.0 ms p50 /
+  10.4 p95 (was 11.0 / 11.9), over 2.5 GbE 4.5 / 4.8 (was 5.5 / 6.6),
+  1080p60 over gigabit 6.4 / 6.6 (was 7.0 / 7.4), with the same bitrate,
+  CPU and picture. Receivers list the new capability in their Hello and
+  senders send parts only to receivers that do, so 1.1.x senders and
+  receivers connect and work exactly as before, with no protocol version
+  change. Sources with transparency still send whole frames.
 - HEVC and H.264 show the first picture without waiting for a second
   keyframe. Opening a hardware decoder can take a few hundred milliseconds
   (about 230 ms for NVIDIA's on Linux); the receiver dropped the frames

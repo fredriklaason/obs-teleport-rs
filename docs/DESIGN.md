@@ -118,6 +118,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `Hello` | both | protocol version, plugin version, stream id, name, decode capabilities (codecs, profiles, max resolution, HDR) |
 | `StreamInfo` | S→R | chosen codec, codec extradata (SPS/PPS/VPS), width, height, fps, colour space/range/transfer (`media::color`), audio layout per track |
 | `Video` | S→R | capture timestamp (sender clock, ns), keyframe flag, payload (JPEG, or Annex-B access unit) |
+| `VideoPart` | S→R | one strip of a JPEG frame: capture timestamp, part index, last flag, bytes; only to receivers that ask (below) |
 | `Alpha` | S→R | JPEG greyscale alpha plane for the preceding `Video` (later phase) |
 | `Audio` | S→R | capture timestamp, track index, sample format, rate, channels, frames, planar PCM |
 | `Ping` / `Pong` | both | NTP-style t1..t4 for clock sync |
@@ -131,9 +132,22 @@ decode. The sender encodes each requested codec once and fans it out. A JPEG
 encoder runs only while some receiver needs it, which keeps upstream's "capture
 only when connected" behaviour.
 
+**JPEG frames in parts.** A receiver that lists the pseudo-codec
+`JpegStrips` (id 4) in its Hello gets each JPEG frame as `VideoPart`
+messages, one strip each, sent as soon as the strip is coded (§6). In order
+the parts are byte for byte the JPEG a `Video` would carry: part 0 holds the
+header and strip 0, part k the restart marker before strip k and its data,
+the last part ends with EOI (`media::strips`). The sender sends parts only
+to receivers that list the capability and the whole frame to every other
+receiver, so neither side bumps the protocol version: a 1.1.x sender reads
+id 4 as `Unknown(4)` and ignores it, and a 1.1.x receiver never lists it
+and never gets a `VideoPart` (which it would skip as an unknown type
+anyway). Frames in a format that can carry alpha always travel whole.
+
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
 by `proto` tests. Any format change updates the fixtures and the protocol version
-in the same commit.
+in the same commit, except a new message type sent only to peers that ask
+for it with a Hello capability, as `VideoPart` is.
 
 ## 5. Discovery and networking
 
@@ -193,6 +207,19 @@ receiver plays one (its choice, else the lowest sent).
   the strips at once, straight into the frame's planes; a JPEG without them
   decodes whole. Latency per frame drops roughly with the strip count; see
   `docs/PERFORMANCE.md`.
+- To a receiver that takes parts (§4), the frame is cut into about four
+  strips per crew thread (at most 64) and each strip leaves as soon as it
+  and those above it are coded (`Crew::for_each_in_order`), so the first
+  strip is on the wire while the rest are coded. The receiver decodes each
+  strip as its part arrives, on a few decode threads of `media::jpeg`'s own
+  (the crew's threads must never wait on the network), straight into the
+  frame's rows, and shows the frame from the thread that decodes its last
+  strip. Latency becomes the first strip's encode + wire + the last
+  strip's decode instead of the whole frame's encode + wire + decode: at
+  1440p60 over gigabit, 10.0 ms p50 instead of 11.0. Two frames may decode
+  at once; a frame that starts while both do is dropped whole, a part out
+  of order or a frame without its last part gives the frame up, and
+  frames are never shown out of order.
 - Output to OBS stays planar I420/I422/I444 with colour matrix and range, so OBS
   converts on the GPU as upstream does.
 
@@ -295,7 +322,7 @@ out darker on the receiver.
 
 - The sender keeps a bounded queue per receiver, measured in **time** (500 ms of
   media), not packet count. When it is exceeded: JPEG drops video frames and keeps
-  audio. A codec stream drops to the next keyframe and then resends from the GOP
+  audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
   cache. Logged once per episode, not per packet.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`.

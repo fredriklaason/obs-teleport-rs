@@ -223,3 +223,48 @@ fn video_whose_alpha_length_leaves_no_alpha_is_malformed() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_video_part_with_unknown_flags_is_malformed() {
+    // Header (8), timestamp (8), index (2), then the flags.
+    let mut bytes = support::encoded(&support::video_part());
+    bytes[18] = 0b10;
+    let result = read_message(&mut bytes.as_slice());
+    assert!(
+        matches!(result, Err(ReadError::Malformed { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_video_part_over_the_video_limit_is_not_encoded() {
+    let part = Message::VideoPart(proto::VideoPart {
+        timestamp_ns: 1,
+        index: 0,
+        last: false,
+        data: vec![0; limits::VIDEO as usize],
+    });
+    assert!(matches!(
+        encode(&part, &mut Vec::new()),
+        Err(EncodeError::TooLarge { .. })
+    ));
+}
+
+/// The strip capability is codec id 4, which 1.1.x peers know nothing of:
+/// they keep it as `Unknown(4)` (see `Codec::from_id`) and still find the
+/// codecs they do know, so a receiver can list it without bumping the
+/// protocol version.
+#[test]
+fn the_strip_capability_travels_as_codec_id_four_after_the_real_codecs() {
+    let bytes = support::encoded(&support::receiver_hello());
+    let Message::Hello(hello) = support::receiver_hello() else {
+        unreachable!()
+    };
+    // Header (8), protocol (2), three strings, then the codec count and ids.
+    let strings = [&hello.plugin_version, &hello.id, &hello.name]
+        .iter()
+        .map(|s| 2 + s.len())
+        .sum::<usize>();
+    let codecs = 8 + 2 + strings;
+    assert_eq!(&bytes[codecs..codecs + 5], [4, 3, 2, 1, 4]);
+}

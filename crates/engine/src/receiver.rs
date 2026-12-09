@@ -1,9 +1,11 @@
 //! Receiver: finds and connects to one sender, decodes in parallel and hands
 //! frames to OBS in order through a [`FrameSink`] (docs/DESIGN.md §5, §8, §9).
 //!
-//! Threads: one connection thread (connect, handshake, read), a pool of JPEG
-//! decoders and one orderer. All are joined when the [`Receiver`] drops; the
-//! socket is shut down first so no read blocks the join.
+//! Threads: one connection thread (connect, handshake, read), one JPEG and
+//! one H.264/HEVC decode thread. A JPEG frame that arrives in parts decodes
+//! strip by strip as its parts arrive, on `media::jpeg`'s decode threads, and
+//! is shown from the one that finishes it. All are done when the
+//! [`Receiver`] drops; the socket is shut down first so no read blocks.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -13,13 +15,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver as Rx, Sender as Tx, TrySendError, bounded};
+use media::jpeg::{Canceller, PartDecoder, PartedFrame};
 use media::video::{VideoCodec, VideoDecoder};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::Auth;
 use proto::clock::{ClockEstimator, Exchange};
 use proto::pairing::PairingCode;
 use proto::secure::{HandshakeError, Session};
-use proto::{Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Transfer};
+use proto::{
+    Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Transfer, VideoPart,
+};
 
 use crate::clock;
 use crate::discovery::Discovery;
@@ -159,6 +164,8 @@ struct Shared {
     last_behind_ns: AtomicU64,
     /// Sender clock → local clock, per connection.
     clock: Mutex<ClockEstimator>,
+    /// The newest JPEG frame shown, by generation and timestamp.
+    newest_jpeg: Mutex<(u64, u64)>,
     stats: Mutex<Recorder>,
 }
 
@@ -205,15 +212,21 @@ impl Shared {
         self.behind.hit(&self.config.name);
     }
 
-    /// Whether `job` is late enough to skip and a newer frame waits in
-    /// `queue`: the one rule for dropping to catch up, for every codec.
+    /// Whether a frame captured at `timestamp_ns` (sender clock) is late
+    /// enough to skip when a newer one waits: the one rule for dropping to
+    /// catch up, for every codec and for frames in parts.
+    fn late(&self, timestamp_ns: u64) -> bool {
+        self.to_local(timestamp_ns)
+            .is_some_and(|capture| clock::now().saturating_sub(capture) > LATE_NS)
+    }
+
+    /// Whether `job` is [`late`](Self::late) and a newer frame waits in
+    /// `queue`; counts it dropped if so.
     fn skip_late(&self, job: &Job, queue: &Rx<Job>) -> bool {
         if job.catch_up || queue.is_empty() {
             return false;
         }
-        let late = self
-            .to_local(job.timestamp_ns)
-            .is_some_and(|capture| clock::now().saturating_sub(capture) > LATE_NS);
+        let late = self.late(job.timestamp_ns);
         if late {
             self.dropped_behind();
         }
@@ -223,12 +236,12 @@ impl Shared {
     /// Hands a decoded frame to the sink, on the thread that decoded it.
     /// `None` (a failed decode) counts as dropped. Frames from an older
     /// connection and catch-up frames are not shown.
-    fn present(&self, job: &Job, decode_ns: u64, frame: Option<&OwnedFrame>) {
-        if job.catch_up || job.generation != self.generation.load(Ordering::Acquire) {
+    fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&OwnedFrame>) {
+        if meta.catch_up || meta.generation != self.generation.load(Ordering::Acquire) {
             return;
         }
         let shown = frame.and_then(OwnedFrame::as_frame_ref);
-        let (Some(frame), Some(capture)) = (shown, self.to_local(job.timestamp_ns)) else {
+        let (Some(frame), Some(capture)) = (shown, self.to_local(meta.timestamp_ns)) else {
             lock(&self.stats).dropped();
             return;
         };
@@ -241,8 +254,23 @@ impl Shared {
         };
         self.sink.video(&frame, capture, &color, transfer);
         let now = clock::now();
-        lock(&self.stats).presented(now, capture, job.arrived, decode_ns);
+        lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
         self.caught_up(now);
+    }
+
+    /// Whether a decoded JPEG frame is newer than any shown so far, and so
+    /// may be shown; counts it dropped if not. Whole frames and frames in
+    /// parts decode on different threads and could finish out of order;
+    /// frames never go backwards.
+    fn jpeg_in_order(&self, meta: Meta) -> bool {
+        let mut newest = lock(&self.newest_jpeg);
+        if newest.0 == meta.generation && meta.timestamp_ns < newest.1 {
+            drop(newest);
+            lock(&self.stats).dropped();
+            return false;
+        }
+        *newest = (meta.generation, meta.timestamp_ns);
+        true
     }
 
     /// Ends the falling-behind episode once drops have stopped for a while.
@@ -279,6 +307,17 @@ impl Shared {
     }
 }
 
+/// What showing a frame needs to know about it.
+#[derive(Clone, Copy)]
+struct Meta {
+    generation: u64,
+    /// Capture time on the sender's clock.
+    timestamp_ns: u64,
+    /// Local time the frame was read (its last part, for one in parts).
+    arrived: u64,
+    catch_up: bool,
+}
+
 struct Job {
     generation: u64,
     timestamp_ns: u64,
@@ -292,6 +331,17 @@ struct Job {
     data: Vec<u8>,
     /// JPEG only: greyscale alpha, empty for none.
     alpha: Vec<u8>,
+}
+
+impl Job {
+    fn meta(&self) -> Meta {
+        Meta {
+            generation: self.generation,
+            timestamp_ns: self.timestamp_ns,
+            arrived: self.arrived,
+            catch_up: self.catch_up,
+        }
+    }
 }
 
 /// Where `read_media` sends video: JPEG to its decoder, H.264/HEVC to the
@@ -325,6 +375,7 @@ impl Receiver {
             behind: Episode::new("receiver behind, dropping video"),
             last_behind_ns: AtomicU64::new(0),
             clock: Mutex::new(ClockEstimator::new()),
+            newest_jpeg: Mutex::new((0, 0)),
             stats: Mutex::new(Recorder::default()),
         });
 
@@ -380,7 +431,7 @@ impl Drop for Receiver {
     }
 }
 
-fn connection_loop(shared: &Shared, decoders: Decoders) {
+fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
     let mut last_status = None;
     let mut report = |status: Status| {
         if last_status.as_ref() != Some(&status) {
@@ -505,7 +556,7 @@ fn resolve(shared: &Shared) -> Vec<SocketAddr> {
 }
 
 fn session(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     stream: TcpStream,
     addr: SocketAddr,
     generation: u64,
@@ -659,10 +710,23 @@ fn record_pong(shared: &Shared, pong: Pong) {
 }
 
 fn read_media(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     stream: &mut dyn Read,
     generation: u64,
     decoders: &Decoders,
+) -> io::Result<()> {
+    let mut parts = Parts::new(shared, generation);
+    let result = read_messages(shared, stream, generation, decoders, &mut parts);
+    parts.finish(shared);
+    result
+}
+
+fn read_messages(
+    shared: &Arc<Shared>,
+    stream: &mut dyn Read,
+    generation: u64,
+    decoders: &Decoders,
+    parts: &mut Parts,
 ) -> io::Result<()> {
     let mut last_log = clock::now();
     // H.264/HEVC after a drop: later frames reference the dropped one, so
@@ -687,7 +751,7 @@ fn read_media(
                 let decoder = match codec {
                     Codec::Jpeg => &decoders.jpeg,
                     Codec::H264 | Codec::Hevc => &decoders.stream,
-                    Codec::Unknown(_) => continue,
+                    Codec::JpegStrips | Codec::Unknown(_) => continue,
                 };
                 let stream_codec = codec != Codec::Jpeg;
                 if stream_codec && skip_to_keyframe && !video.keyframe {
@@ -736,6 +800,7 @@ fn read_media(
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
+            Message::VideoPart(part) => parts.add(shared, part),
             Message::Audio(audio) => {
                 let available = lock(&shared.stream).audio_tracks;
                 if playing_track(shared.config.audio_track, available) != Some(audio.track) {
@@ -826,25 +891,217 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         match decoded {
             Ok(()) => {
                 shared.decode_errors.clear(&shared.config.name);
-                shared.present(&job, decode_ns, Some(&frame));
+                if shared.jpeg_in_order(job.meta()) {
+                    shared.present(job.meta(), decode_ns, Some(&frame));
+                }
             }
             Err(e) => {
                 shared
                     .decode_errors
                     .hit(&format!("{}: {e}", shared.config.name));
-                shared.present(&job, decode_ns, None);
+                shared.present(job.meta(), decode_ns, None);
             }
         }
     }
 }
 
-/// Codecs this receiver can decode, best first.
+/// Codecs this receiver can decode, best first, then the capability to
+/// take JPEG frames in parts.
 fn decodable() -> Vec<Codec> {
-    match media::video::decoding_available() {
+    let mut codecs = match media::video::decoding_available() {
         Ok(()) => vec![Codec::Hevc, Codec::H264, Codec::Jpeg],
         Err(why) => {
             log::info!("H.264/HEVC unavailable, JPEG only: {why}");
             vec![Codec::Jpeg]
+        }
+    };
+    codecs.push(Codec::JpegStrips);
+    codecs
+}
+
+/// Frame buffers for JPEG frames in parts: one can finish decoding while
+/// the next arrives. A frame that starts while both decode is dropped.
+const PART_FRAMES: usize = 2;
+
+/// JPEG frames arriving in parts, on the connection thread: each part goes
+/// to its strip's decoder at once, and the decode thread that finishes a
+/// frame shows it.
+struct Parts {
+    decoder: Option<PartDecoder>,
+    /// Frame buffers not decoding.
+    free: (Tx<OwnedFrame>, Rx<OwnedFrame>),
+    /// The frame whose parts are arriving.
+    current: Option<Incoming>,
+    /// The last frame whose parts all arrived, by timestamp, while it may
+    /// still be decoding: given up if it is late once the next one has
+    /// arrived too, as a late whole frame is when a newer one waits.
+    previous: Option<(u64, Canceller)>,
+    /// The frame whose bytes are being counted, and its bytes so far.
+    tally: Option<(u64, usize)>,
+    generation: u64,
+}
+
+struct Incoming {
+    timestamp_ns: u64,
+    frame: PartedFrame,
+    /// When its last part arrived, for the stats.
+    arrived: Arc<AtomicU64>,
+}
+
+impl Parts {
+    fn new(shared: &Shared, generation: u64) -> Parts {
+        let decoder = PartDecoder::new()
+            .inspect_err(|e| {
+                log::error!(
+                    "{}: JPEG decoder for parts unavailable: {e}",
+                    shared.config.name
+                )
+            })
+            .ok();
+        let free = bounded(PART_FRAMES);
+        for _ in 0..PART_FRAMES {
+            let _ = free.0.try_send(OwnedFrame::new());
+        }
+        Parts {
+            decoder,
+            free,
+            current: None,
+            previous: None,
+            tally: None,
+            generation,
+        }
+    }
+
+    fn add(&mut self, shared: &Arc<Shared>, part: VideoPart) {
+        let now = clock::now();
+        match &mut self.tally {
+            Some((timestamp_ns, bytes)) if *timestamp_ns == part.timestamp_ns => {
+                *bytes += part.data.len();
+            }
+            tally => *tally = Some((part.timestamp_ns, part.data.len())),
+        }
+        if part.last
+            && let Some((_, bytes)) = self.tally.take()
+        {
+            lock(&shared.stats).arrived(now, bytes);
+        }
+        if part.index == 0 {
+            self.start(shared, part, now);
+            return;
+        }
+        // Its frame was dropped at its first part, already counted.
+        let Some(incoming) = self.current.as_mut() else {
+            return;
+        };
+        if incoming.timestamp_ns != part.timestamp_ns {
+            self.abandon(shared, "a part of another frame arrived before the last");
+            return;
+        }
+        let timestamp_ns = incoming.timestamp_ns;
+        if part.last {
+            incoming.arrived.store(now, Ordering::Relaxed);
+        }
+        if let Err(e) = incoming.frame.add(part.index, part.last, part.data) {
+            self.abandon(shared, &e.to_string());
+            return;
+        }
+        if part.last {
+            let incoming = self.current.take().expect("checked above");
+            self.arrived(shared, timestamp_ns, incoming.frame.canceller());
+        }
+    }
+
+    /// A frame's last part was added: the frame before it, if late and
+    /// still decoding, gives way to it.
+    fn arrived(&mut self, shared: &Shared, timestamp_ns: u64, frame: Canceller) {
+        if let Some((before, canceller)) = self.previous.replace((timestamp_ns, frame))
+            && shared.late(before)
+            && canceller.cancel()
+        {
+            shared.dropped_behind();
+        }
+    }
+
+    fn start(&mut self, shared: &Arc<Shared>, part: VideoPart, now: u64) {
+        if self.current.is_some() {
+            self.abandon(shared, "a frame ended without its last part");
+        }
+        let (Some(decoder), Ok(frame)) = (self.decoder.as_mut(), self.free.1.try_recv()) else {
+            // Both frame buffers are decoding: never wait (docs/DESIGN.md §8).
+            shared.dropped_behind();
+            return;
+        };
+        let meta = Meta {
+            generation: self.generation,
+            timestamp_ns: part.timestamp_ns,
+            arrived: now,
+            catch_up: false,
+        };
+        let arrived = Arc::new(AtomicU64::new(now));
+        let done = {
+            let (shared, free, arrived) = (shared.clone(), self.free.0.clone(), arrived.clone());
+            move |frame: OwnedFrame, result: Result<Duration, media::jpeg::Error>| {
+                let meta = Meta {
+                    arrived: arrived.load(Ordering::Relaxed),
+                    ..meta
+                };
+                match result {
+                    // Counted where it was given up.
+                    Err(media::jpeg::Error::Abandoned) => {}
+                    Err(e) => {
+                        shared
+                            .decode_errors
+                            .hit(&format!("{}: {e}", shared.config.name));
+                        shared.present(meta, 0, None);
+                    }
+                    Ok(decode) => {
+                        shared.decode_errors.clear(&shared.config.name);
+                        if shared.jpeg_in_order(meta) {
+                            shared.present(meta, decode.as_nanos() as u64, Some(&frame));
+                        }
+                    }
+                }
+                let _ = free.try_send(frame);
+            }
+        };
+        let Some(frame) = decoder.start(part.data, part.last, frame, done) else {
+            return;
+        };
+        if part.last {
+            self.arrived(shared, part.timestamp_ns, frame.canceller());
+        } else {
+            self.current = Some(Incoming {
+                timestamp_ns: part.timestamp_ns,
+                frame,
+                arrived,
+            });
+        }
+    }
+
+    /// Gives up the frame whose parts are arriving, and counts it dropped.
+    fn abandon(&mut self, shared: &Shared, why: &str) {
+        if self.current.take().is_some() {
+            lock(&shared.stats).dropped();
+            shared
+                .decode_errors
+                .hit(&format!("{}: incomplete frame: {why}", shared.config.name));
+        }
+    }
+
+    /// Gives up the frame still arriving and waits until no frame is
+    /// decoding, so none is shown after the session ends.
+    fn finish(mut self, shared: &Shared) {
+        self.current = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..PART_FRAMES {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.free.1.recv_timeout(left).is_err() {
+                log::warn!(
+                    "{}: a frame in parts never finished decoding",
+                    shared.config.name
+                );
+                return;
+            }
         }
     }
 }
@@ -974,7 +1231,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         // Later packets reference this one, so it is always decoded; when
         // it is late it is just not shown.
         if !shared.skip_late(&job, jobs) {
-            shared.present(&job, decode_ns, shown.then_some(&picture));
+            shared.present(job.meta(), decode_ns, shown.then_some(&picture));
         }
     }
 }
