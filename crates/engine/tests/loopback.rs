@@ -1327,3 +1327,54 @@ fn a_receiver_shows_whole_frames_from_a_sender_that_sends_no_parts() {
     let events = sink.wait_for("the frame", |e| !Recorder::videos(e).is_empty());
     assert!(Recorder::videos(&events)[0].1.abs_diff(90) <= 2);
 }
+
+#[test]
+fn a_source_whose_timestamps_restart_keeps_being_shown() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, _receiver, _) = hand_sender(&sink);
+    let now = engine::clock::now();
+    // A device reopened: its clock starts again ten seconds behind.
+    let frames = [
+        (60, now + 10_000_000_000),
+        (120, now),
+        (180, now + 17_000_000),
+    ];
+    for (luma, timestamp_ns) in frames {
+        send_parts(&mut stream, timestamp_ns, &frame_parts(luma));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let events = sink.wait_for("three frames", |e| Recorder::videos(e).len() >= 3);
+    let lumas: Vec<u8> = Recorder::videos(&events).iter().map(|v| v.1).collect();
+    assert!(
+        lumas.len() == 3 && lumas[1].abs_diff(120) <= 2 && lumas[2].abs_diff(180) <= 2,
+        "shown: {lumas:?}"
+    );
+}
+
+#[test]
+fn a_frame_whose_first_part_is_framed_wrongly_is_counted_dropped() {
+    if !several_cores() {
+        return;
+    }
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, receiver, _) = hand_sender(&sink);
+    send_parts(&mut stream, engine::clock::now(), &frame_parts(60));
+    sink.wait_for("the first frame", |e| !Recorder::videos(e).is_empty());
+    // The first of several parts, claiming to be the last.
+    let (index, _, data) = frame_parts(90).swap_remove(0);
+    send_parts(&mut stream, engine::clock::now(), &[(index, true, data)]);
+    std::thread::sleep(Duration::from_millis(20));
+    send_parts(&mut stream, engine::clock::now(), &frame_parts(120));
+
+    let events = sink.wait_for("the next frame", |e| Recorder::videos(e).len() >= 2);
+    let lumas: Vec<u8> = Recorder::videos(&events).iter().map(|v| v.1).collect();
+    assert!(
+        lumas.len() == 2 && lumas[1].abs_diff(120) <= 2,
+        "shown: {lumas:?}"
+    );
+    let deadline = Instant::now() + WAIT;
+    while receiver.stats().map_or(0, |s| s.dropped_frames) == 0 {
+        assert!(Instant::now() < deadline, "the bad frame was not counted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -1084,7 +1084,9 @@ impl PartDecoder {
                 return None;
             }
         };
-        let Some(head) = strips::Head::read(&part) else {
+        let Some(head) =
+            strips::Head::read(&part).filter(|head| head.data(&part, 0, last).is_some())
+        else {
             done(frame, Err(Error::BadPart));
             return None;
         };

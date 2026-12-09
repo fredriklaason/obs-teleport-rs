@@ -31,6 +31,9 @@ use crate::discovery::Discovery;
 use crate::stats::{Recorder, Stats};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, lock, sleep_unless};
 
+/// A JPEG frame this much older than the newest shown is a restarted source
+/// clock (a device reopened), not a late frame, and is shown.
+const TIMESTAMP_RESTART_NS: u64 = 1_000_000_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const SEARCH_RETRY: Duration = Duration::from_millis(500);
@@ -258,19 +261,23 @@ impl Shared {
         self.caught_up(now);
     }
 
-    /// Whether a decoded JPEG frame is newer than any shown so far, and so
-    /// may be shown; counts it dropped if not. Whole frames and frames in
-    /// parts decode on different threads and could finish out of order;
-    /// frames never go backwards.
-    fn jpeg_in_order(&self, meta: Meta) -> bool {
+    /// Shows a decoded JPEG frame unless one newer by less than
+    /// [`TIMESTAMP_RESTART_NS`] was shown already; counts it dropped if so.
+    /// Whole frames and frames in parts decode on several threads and can
+    /// finish out of order. The check and the hand-off happen under one
+    /// lock, so frames never go backwards; a larger step back is a source
+    /// whose timestamps restarted, and is shown.
+    fn present_jpeg(&self, meta: Meta, decode_ns: u64, frame: &OwnedFrame) {
         let mut newest = lock(&self.newest_jpeg);
-        if newest.0 == meta.generation && meta.timestamp_ns < newest.1 {
+        let (generation, timestamp_ns) = *newest;
+        let behind = timestamp_ns.saturating_sub(meta.timestamp_ns);
+        if generation == meta.generation && behind > 0 && behind < TIMESTAMP_RESTART_NS {
             drop(newest);
             lock(&self.stats).dropped();
-            return false;
+            return;
         }
         *newest = (meta.generation, meta.timestamp_ns);
-        true
+        self.present(meta, decode_ns, Some(frame));
     }
 
     /// Ends the falling-behind episode once drops have stopped for a while.
@@ -498,6 +505,9 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         }
         // Invalidate frames still in the decoders, then blank the source.
         shared.generation.fetch_add(1, Ordering::AcqRel);
+        // A JPEG frame being shown holds this lock; once it is free, every
+        // later one sees the new generation and is not shown.
+        drop(lock(&shared.newest_jpeg));
         lock(&shared.socket).take();
         shared.sink.clear();
         if shared.stop.load(Ordering::Acquire) {
@@ -891,9 +901,7 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         match decoded {
             Ok(()) => {
                 shared.decode_errors.clear(&shared.config.name);
-                if shared.jpeg_in_order(job.meta()) {
-                    shared.present(job.meta(), decode_ns, Some(&frame));
-                }
+                shared.present_jpeg(job.meta(), decode_ns, &frame);
             }
             Err(e) => {
                 shared
@@ -1045,7 +1053,8 @@ impl Parts {
                     arrived: arrived.load(Ordering::Relaxed),
                     ..meta
                 };
-                match result {
+                // A panic costs the frame, not its buffer (docs/DESIGN.md D7).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match result {
                     // Counted where it was given up.
                     Err(media::jpeg::Error::Abandoned) => {}
                     Err(e) => {
@@ -1056,11 +1065,9 @@ impl Parts {
                     }
                     Ok(decode) => {
                         shared.decode_errors.clear(&shared.config.name);
-                        if shared.jpeg_in_order(meta) {
-                            shared.present(meta, decode.as_nanos() as u64, Some(&frame));
-                        }
+                        shared.present_jpeg(meta, decode.as_nanos() as u64, &frame);
                     }
-                }
+                }));
                 let _ = free.try_send(frame);
             }
         };
