@@ -106,4 +106,6 @@ harness before and after with `--baseline` and report the deltas.
 - The 4K scenarios need more than CI's 3- to 5-vCPU runners, where they
   drop frames, so CI leaves them out on both systems.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the
-  report; compare speed locally with a baseline.
+  report; only the Linux run gates the build, because the macOS VM stalls
+  often enough to miss frames on unchanged code. Compare speed locally with
+  a baseline.

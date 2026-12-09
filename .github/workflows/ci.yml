@@ -1,8 +1,18 @@
 name: ci
 
+# Tags are left to the release workflow, which builds and smoke-tests the
+# packages itself; docs-only changes build nothing.
 on:
   push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE*"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE*"]
+
+# A newer push to the same branch or pull request supersedes an older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,13 +83,20 @@ jobs:
   # Streams test patterns through the real sender and receiver on localhost.
   # The report (index.html, report.json, summary.md, frame PNGs) is uploaded
   # as an artifact; the summary also appears on the run page.
+  # Linux gates the build. macOS reports only: its 3-vCPU VM stalls now and
+  # then and misses a dozen frames on unchanged code (14 of 180 on a
+  # docs-only commit), so a red macOS harness means "look at the report",
+  # not "broken".
   harness:
     name: harness ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.gate }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04]
+        include:
+          - { os: ubuntu-24.04, gate: true }
+          - { os: macos-latest, gate: false }
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools (Linux)
