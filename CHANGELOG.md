@@ -6,6 +6,13 @@
   connected. The status line was the label of a row, which OBS does not
   wrap, so its length pushed every setting into a narrow column on the
   right. The latency explanation moved to the Refresh button's tooltip.
+- A sender restarted under the same name (as OBS does when its codec
+  changes) is listed once in a receiver's Stream list, not twice. The
+  new announcement was checked for a name clash while the old one was
+  still answered, and the mDNS library renamed it "<id> (2)". Senders no
+  longer probe (their names are random UUIDs), and receivers keep one
+  entry per sender, from its newest record, so senders on 1.2.2 or
+  earlier list once too.
 
 ## 1.2.2 (2026-12-09)
 

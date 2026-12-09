@@ -42,16 +42,49 @@ impl Peer {
 /// The process-wide mDNS browser and announcer.
 pub struct Discovery {
     daemon: ServiceDaemon,
-    peers: Arc<Mutex<HashMap<String, Peer>>>,
+    peers: Arc<Mutex<Peers>>,
     stop: Arc<AtomicBool>,
     browser: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Announced records by instance name, newest first per sender id.
+#[derive(Default)]
+struct Peers {
+    resolved: u64,
+    by_name: HashMap<String, (u64, Peer)>,
+}
+
+impl Peers {
+    fn resolved(&mut self, fullname: String, peer: Peer) {
+        self.resolved += 1;
+        self.by_name.insert(fullname, (self.resolved, peer));
+    }
+
+    fn removed(&mut self, fullname: &str) {
+        self.by_name.remove(fullname);
+    }
+
+    /// One peer per sender id, from its most recently resolved record. A
+    /// sender from 1.2.2 or earlier that restarts renames its announcement
+    /// ("<id> (2)") while the old name may still resolve, to the old port or
+    /// the new one, until it expires.
+    fn current(&self) -> Vec<Peer> {
+        let mut newest: HashMap<&str, &(u64, Peer)> = HashMap::new();
+        for record in self.by_name.values() {
+            let id = record.1.announce.id.as_str();
+            if newest.get(id).is_none_or(|kept| kept.0 < record.0) {
+                newest.insert(id, record);
+            }
+        }
+        newest.into_values().map(|(_, peer)| peer.clone()).collect()
+    }
 }
 
 impl Discovery {
     pub fn new() -> io::Result<Discovery> {
         let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
         let events = daemon.browse(SERVICE_TYPE).map_err(io::Error::other)?;
-        let peers = Arc::new(Mutex::new(HashMap::new()));
+        let peers = Arc::new(Mutex::new(Peers::default()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let browser = {
@@ -71,7 +104,7 @@ impl Discovery {
 
     /// Every sender currently announced, sorted by name then id.
     pub fn peers(&self) -> Vec<Peer> {
-        let mut peers: Vec<Peer> = lock(&self.peers).values().cloned().collect();
+        let mut peers = lock(&self.peers).current();
         peers.sort_by(|a, b| {
             (&a.announce.name, &a.announce.id).cmp(&(&b.announce.name, &b.announce.id))
         });
@@ -81,9 +114,9 @@ impl Discovery {
     /// The sender with this id, if announced.
     pub fn find(&self, id: &str) -> Option<Peer> {
         lock(&self.peers)
-            .values()
+            .current()
+            .into_iter()
             .find(|p| p.announce.id == id)
-            .cloned()
     }
 
     /// Announces a sender until the returned guard drops: on every interface,
@@ -106,6 +139,12 @@ impl Discovery {
                 .map_err(io::Error::other)?
                 .enable_addr_auto(),
         };
+        // No probing: the instance name is a UUID, so another host never
+        // claims it. A sender restarted under the same id probes while its
+        // old record is still answered, and mdns-sd would rename the new one
+        // "<id> (2)", which receivers list as a second sender.
+        let mut info = info;
+        info.set_requires_probe(false);
         let fullname = info.get_fullname().to_owned();
         self.daemon.register(info).map_err(io::Error::other)?;
         Ok(Announcer {
@@ -149,7 +188,7 @@ impl Drop for Announcer {
 
 fn browse(
     events: mdns_sd::Receiver<ServiceEvent>,
-    peers: Arc<Mutex<HashMap<String, Peer>>>,
+    peers: Arc<Mutex<Peers>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -170,7 +209,7 @@ fn browse(
                 let mut addresses: Vec<IpAddr> =
                     service.addresses.iter().map(|a| a.to_ip_addr()).collect();
                 addresses.sort();
-                lock(&peers).insert(
+                lock(&peers).resolved(
                     service.fullname.clone(),
                     Peer {
                         announce,
@@ -180,7 +219,7 @@ fn browse(
                 );
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
-                lock(&peers).remove(&fullname);
+                lock(&peers).removed(&fullname);
             }
             _ => {}
         }
@@ -226,4 +265,55 @@ pub fn interfaces() -> Vec<Interface> {
         .collect();
     list.sort_by(|a, b| (&a.name, a.ip).cmp(&(&b.name, b.ip)));
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::announce::Auth;
+
+    fn peer(id: &str, port: u16) -> Peer {
+        Peer {
+            announce: Announce {
+                id: id.into(),
+                name: "Gaming PC".into(),
+                protocol: proto::PROTOCOL_VERSION,
+                auth: Auth::Open,
+                codecs: Vec::new(),
+                has_audio: true,
+                has_video: true,
+                version: "1.2.2".into(),
+            },
+            addresses: vec![[192, 168, 1, 20].into()],
+            port,
+        }
+    }
+
+    fn ports(peers: &Peers) -> Vec<(String, u16)> {
+        let mut list: Vec<_> = peers
+            .current()
+            .into_iter()
+            .map(|p| (p.announce.id, p.port))
+            .collect();
+        list.sort();
+        list
+    }
+
+    #[test]
+    fn an_older_sender_renamed_after_a_restart_is_listed_once_at_its_newest_port() {
+        let mut peers = Peers::default();
+        peers.resolved("a._obsteleport-rs._tcp.local.".into(), peer("a", 7000));
+        peers.resolved("b._obsteleport-rs._tcp.local.".into(), peer("b", 7100));
+        // The restarted sender's record came back renamed, on its new port,
+        // while the old name still resolves to the old one.
+        peers.resolved("a (2)._obsteleport-rs._tcp.local.".into(), peer("a", 7001));
+        assert_eq!(ports(&peers), [("a".into(), 7001), ("b".into(), 7100)]);
+        // The old name then resolves again, to the new port, before the
+        // renamed record expires.
+        peers.resolved("a._obsteleport-rs._tcp.local.".into(), peer("a", 7001));
+        peers.removed("a (2)._obsteleport-rs._tcp.local.");
+        assert_eq!(ports(&peers), [("a".into(), 7001), ("b".into(), 7100)]);
+        peers.removed("a._obsteleport-rs._tcp.local.");
+        assert_eq!(ports(&peers), [("b".into(), 7100)]);
+    }
 }

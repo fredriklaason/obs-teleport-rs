@@ -1448,3 +1448,26 @@ fn a_frame_whose_first_part_is_framed_wrongly_is_counted_dropped() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn a_restarted_sender_is_listed_once_at_its_new_port() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    // OBS restarts a sender under the same id, on a new port, whenever its
+    // codec changes.
+    for _ in 0..2 {
+        let old = sender(&discovery, "restarted");
+        std::thread::sleep(Duration::from_secs(2));
+        drop(old);
+    }
+    let sender = sender(&discovery, "restarted");
+    // Long enough for the announcement to be probed, renamed on a
+    // conflict and resolved again.
+    std::thread::sleep(Duration::from_secs(5));
+    let listed: Vec<u16> = discovery
+        .peers()
+        .iter()
+        .filter(|p| p.announce.name == "restarted")
+        .map(|p| p.port)
+        .collect();
+    assert_eq!(listed, [sender.port()]);
+}
