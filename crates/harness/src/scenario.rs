@@ -112,6 +112,34 @@ pub fn all() -> Vec<Scenario> {
             encoder: None,
         },
         Scenario {
+            name: "jpeg-1440p60",
+            description: "OBS's default output at 1440p: NV12 2560×1440 at 60 fps, JPEG quality 90, Open mode.",
+            scene: Scene::Card,
+            format: PixelFormat::Nv12,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+            encoder: None,
+        },
+        Scenario {
+            name: "game-1440p60",
+            description: "The defaults at 1440p on the game-like scene in a fast pan: NV12 2560×1440 at 60 fps, quality 90, Open mode.",
+            scene: Scene::Game,
+            format: PixelFormat::Nv12,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+            encoder: None,
+        },
+        Scenario {
             name: "game-4k60",
             description: "The game-like scene in I420 3840×2160 at 60 fps.",
             scene: Scene::Game,
@@ -468,12 +496,13 @@ pub fn run(
     scenario: &Scenario,
     seconds: f64,
     discovery: &Arc<Discovery>,
+    link_mbps: Option<f64>,
 ) -> (Outcome, Vec<Sample>) {
     let mut outcome = Outcome {
         seconds,
         ..Outcome::default()
     };
-    match run_inner(scenario, seconds, discovery, &mut outcome) {
+    match run_inner(scenario, seconds, discovery, link_mbps, &mut outcome) {
         Ok(samples) => {
             outcome.checks = checks(scenario, &outcome);
             (outcome, samples)
@@ -494,6 +523,7 @@ fn run_inner(
     scenario: &Scenario,
     seconds: f64,
     discovery: &Arc<Discovery>,
+    link_mbps: Option<f64>,
     outcome: &mut Outcome,
 ) -> Result<Vec<Sample>, String> {
     let mut pattern = Pattern::new(
@@ -524,6 +554,12 @@ fn run_inner(
         |_| {},
     )
     .map_err(|e| format!("sender: {e}"))?;
+    // Declared before the receiver, so it is dropped after it.
+    let link = link_mbps
+        .map(|mbps| crate::link::Link::start(([127, 0, 0, 1], sender.port()).into(), mbps))
+        .transpose()
+        .map_err(|e| format!("link: {e}"))?;
+    let port = link.as_ref().map_or(sender.port(), crate::link::Link::port);
     let sink = Arc::new(Sink {
         state: Mutex::new(SinkState {
             wanted: [1, 2, 3].map(|q| (total * q / 4) as u32).to_vec(),
@@ -536,7 +572,7 @@ fn run_inner(
         ReceiverConfig {
             id: "harness-receiver".into(),
             name: "harness receiver".into(),
-            target: Target::Manual(format!("127.0.0.1:{}", sender.port())),
+            target: Target::Manual(format!("127.0.0.1:{port}")),
             bind: None,
             pairing,
             audio_track: 0,
@@ -645,6 +681,10 @@ fn run_inner(
         audio.join().expect("audio thread")
     });
     let elapsed = start.elapsed().as_secs_f64();
+    // The bitrate covers the last second of arrivals, so read it while the
+    // stream is still running; after the wait below it would count only
+    // half a second of frames.
+    let mbit_per_s = receiver.stats().map(|s| s.mbit_per_s);
     // Let the last frames arrive.
     std::thread::sleep(Duration::from_millis(500));
     let cpu = cpu_start
@@ -657,7 +697,7 @@ fn run_inner(
         receive_ms: s.receive_ms,
         decode_ms: s.decode_ms,
         encode_ms: s.encode_ms,
-        mbit_per_s: s.mbit_per_s,
+        mbit_per_s: mbit_per_s.unwrap_or(s.mbit_per_s),
         rtt_ms: s.rtt_ms,
         dropped_frames: s.dropped_frames,
     });

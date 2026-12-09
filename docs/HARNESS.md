@@ -9,6 +9,7 @@ and quality before and after.
 cargo harness                                   # every scenario, 5 s each
 cargo harness --only jpeg-4k60 --seconds 10     # one scenario, longer
 cargo harness --load 0                          # on an idle machine (see below)
+cargo harness --link 940                        # over gigabit Ethernet (see below)
 cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
 ```
@@ -49,6 +50,14 @@ machine the cores slow down between frames, and a frame cut into strips
 wakes several cold cores: latency and CPU % come out about twice as high
 (on Apple silicon). `--load 0` measures that worst case. Compare reports made
 with the same load; the summary states it.
+
+Over localhost a frame crosses in microseconds, but on a real network its
+bytes take time: a 1440p game frame is about 1 MB, 9 ms on gigabit
+Ethernet. `--link <Mbit/s>` puts a relay between receiver and sender that
+passes the sender's bytes at that payload rate, as a NIC serialises them;
+gigabit Ethernet carries about 940 Mbit/s of TCP payload, 2.5 GbE about
+2350. Latency then includes wire time and audio waiting behind video. The
+relay spins to keep time, so CPU % is higher than without it.
 
 Scenarios show one of two scenes. The test card (bars, gradients, fine
 checkerboards, chroma stripes) makes banding, blocking and chroma loss easy
@@ -125,7 +134,8 @@ harness before and after with `--baseline` and report the deltas.
 ## Limits
 
 - JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
-- Localhost only: no packet loss, jitter or bandwidth limits.
+- Localhost, or a rate-limited relay with `--link`: no packet loss or
+  jitter.
 - Audio is checked through the engine only. `cargo xtask smoke` covers the
   plugin's audio glue in real libobs: a tone goes from an engine sender into
   a Teleport RS source, through OBS to a Teleport RS (Audio) filter on it, and
