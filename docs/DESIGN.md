@@ -180,6 +180,14 @@ receiver plays one (its choice, else the lowest sent).
 - A parallel encode pool (cores/2) keeps output in order. Receiver decode uses the
   same pool. Contexts are reused per worker instead of upstream's
   `tj3Init`/`tj3Destroy` per frame.
+- Each frame is cut into up to 8 horizontal strips of whole MCU rows that
+  encode at once on a small crew of threads (`media::crew`). The strips are
+  stitched into one baseline JPEG with a restart marker between them
+  (`media::strips`), so any JPEG decoder, including 1.0.0 receivers, reads
+  it whole. A receiver cuts such a JPEG at its restart markers and decodes
+  the strips at once, straight into the frame's planes; a JPEG without them
+  decodes whole. Latency per frame drops roughly with the strip count; see
+  `docs/PERFORMANCE.md`.
 - Output to OBS stays planar I420/I422/I444 with colour matrix and range, so OBS
   converts on the GPU as upstream does.
 

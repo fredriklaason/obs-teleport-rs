@@ -31,6 +31,17 @@ pub struct Machine {
     pub os: &'static str,
     pub arch: &'static str,
     pub cpus: usize,
+    /// Cores kept busy while scenarios ran (`--load`).
+    pub busy_cores: usize,
+}
+
+impl Machine {
+    fn describe(&self) -> String {
+        format!(
+            "{} {} · {} CPUs, {} kept busy",
+            self.os, self.arch, self.cpus, self.busy_cores
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -349,11 +360,9 @@ pub fn summary_markdown(report: &Report) -> String {
     let _ = writeln!(md, "# Teleport RS harness: {}\n", report.headline());
     let _ = writeln!(
         md,
-        "Commit {} · {} {} · {} CPUs · {} s per scenario{}\n",
+        "Commit {} · {} · {} s per scenario{}\n",
         report.commit.as_deref().unwrap_or("unknown"),
-        report.machine.os,
-        report.machine.arch,
-        report.machine.cpus,
+        report.machine.describe(),
         report.seconds_per_scenario,
         report
             .baseline
@@ -511,13 +520,11 @@ pub fn html(report: &Report) -> String {
     );
     let _ = write!(
         h,
-        "<h1>Teleport RS harness <span class='{}'>{}</span></h1><p class=muted>Commit {} · {} {} · {} CPUs · {} s per scenario{}. Every frame goes through the real sender and receiver over localhost.</p>",
+        "<h1>Teleport RS harness <span class='{}'>{}</span></h1><p class=muted>Commit {} · {} · {} s per scenario{}. Every frame goes through the real sender and receiver over localhost.</p>",
         if failed == 0 { "ok" } else { "bad" },
         report.headline(),
         esc(report.commit.as_deref().unwrap_or("unknown")),
-        report.machine.os,
-        report.machine.arch,
-        report.machine.cpus,
+        report.machine.describe(),
         report.seconds_per_scenario,
         report
             .baseline

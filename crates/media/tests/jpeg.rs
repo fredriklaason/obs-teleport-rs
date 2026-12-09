@@ -311,3 +311,81 @@ fn alpha_of_another_size_is_refused_and_the_colour_kept() {
         Err(Error::AlphaMismatch)
     );
 }
+
+/// (offset, stride, row bytes, rows) of a plane in a whole-image decode.
+type PlaneSpan = (usize, usize, usize, usize);
+
+/// Restart markers in a JPEG: one between each pair of strips. Entropy-coded
+/// data stuffs its FF bytes, so FF D0..D7 only ever appears as a marker.
+fn restart_markers(jpeg: &[u8]) -> usize {
+    jpeg.windows(2)
+        .filter(|w| w[0] == 0xFF && (0xD0..=0xD7).contains(&w[1]))
+        .count()
+}
+
+/// A frame big enough to be cut into strips is still one standard JPEG: a
+/// plain whole-image libjpeg-turbo decode (what a 1.0.0 receiver does)
+/// gives exactly the samples the strip decoder gives, for every format and
+/// for a last strip that is not whole MCU rows.
+#[test]
+fn a_frame_cut_into_strips_is_one_standard_jpeg() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut encoder = Encoder::new().unwrap();
+    let mut decoder = Decoder::new().unwrap();
+    let mut jpeg = Vec::new();
+    let mut decoded = OwnedFrame::new();
+    for (width, height) in [(640, 360), (641, 361)] {
+        for format in PixelFormat::ALL.into_iter().filter(|f| f.bits() == 8) {
+            let source = gradient(format, width, height, 0);
+            encoder.encode(&source.frame(), QUALITY, &mut jpeg).unwrap();
+            if cores > 1 {
+                assert!(
+                    restart_markers(&jpeg) > 0,
+                    "{format:?}: not cut into strips"
+                );
+            }
+            decoder.decode(&jpeg, &mut decoded).unwrap();
+            let ours = decoded.as_frame_ref().unwrap();
+
+            let mut plain = turbojpeg::Decompressor::new().unwrap();
+            let header = plain.read_header(&jpeg).unwrap();
+            let (w, h) = (width as usize, height as usize);
+            let (whole, planes): (Vec<u8>, Vec<PlaneSpan>) = if ours.format() == PixelFormat::Bgrx {
+                let mut pixels = vec![0; w * 4 * h];
+                let image = turbojpeg::Image {
+                    pixels: &mut pixels[..],
+                    width: w,
+                    pitch: w * 4,
+                    height: h,
+                    format: turbojpeg::PixelFormat::BGRX,
+                };
+                plain.decompress(&jpeg, image).unwrap();
+                (pixels, vec![(0, w * 4, w * 4, h)])
+            } else {
+                let image = turbojpeg::decompress_to_yuv(&jpeg).unwrap();
+                let (sw, sh) = (header.subsamp.width(), header.subsamp.height());
+                let luma_stride = w.next_multiple_of(sw).next_multiple_of(image.align);
+                let luma_rows = h.next_multiple_of(sh);
+                let mut planes = vec![(0, luma_stride, w, h)];
+                if header.subsamp != turbojpeg::Subsamp::Gray {
+                    let stride = w.div_ceil(sw).next_multiple_of(image.align);
+                    let rows = h.div_ceil(sh);
+                    let u = luma_stride * luma_rows;
+                    planes.push((u, stride, w.div_ceil(sw), rows));
+                    planes.push((u + stride * rows, stride, w.div_ceil(sw), rows));
+                }
+                (image.pixels, planes)
+            };
+            for (p, &(offset, stride, row_bytes, rows)) in planes.iter().enumerate() {
+                let mine = &ours.planes()[p];
+                for y in 0..rows {
+                    assert_eq!(
+                        &mine.data[y * mine.linesize..][..row_bytes],
+                        &whole[offset + y * stride..][..row_bytes],
+                        "{format:?} {width}x{height}: plane {p} row {y} differs"
+                    );
+                }
+            }
+        }
+    }
+}

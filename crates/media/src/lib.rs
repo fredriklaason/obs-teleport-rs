@@ -5,10 +5,12 @@
 //! [`OwnedFrame`] owns one; [`jpeg`] compresses and decompresses them.
 
 mod convert;
+mod crew;
 mod ffmpeg;
 pub mod format;
 mod frame;
 pub mod jpeg;
+mod strips;
 pub mod video;
 
 pub use format::PixelFormat;

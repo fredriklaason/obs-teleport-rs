@@ -3,9 +3,14 @@
 //!
 //! ```text
 //! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
-//!               [--baseline <report.json>] [--check] [--fail-on-regression] [--list]
+//!               [--load <cores>] [--baseline <report.json>] [--check]
+//!               [--fail-on-regression] [--list]
 //! ```
 //!
+//! - `--load` keeps that many cores busy in child processes while scenarios
+//!   run (default 1), the way OBS's own rendering does on a streaming
+//!   machine. An idle machine lets its cores slow down between frames, which
+//!   makes every frame wake cold cores; `--load 0` measures that worst case.
 //! - `--check` exits 1 if a correctness check fails (delivery, order, stamps,
 //!   PSNR, latency bounds, encryption).
 //! - `--baseline` compares speed and quality with an earlier `report.json`;
@@ -30,9 +35,57 @@ struct Args {
     seconds: f64,
     only: Vec<String>,
     baseline: Option<PathBuf>,
+    load: usize,
     check: bool,
     fail_on_regression: bool,
     list: bool,
+}
+
+/// Child processes that each keep a core busy, stopped on drop. A child
+/// also exits when its stdin closes, so it never outlives the harness.
+struct Load(Vec<std::process::Child>);
+
+impl Load {
+    fn start(cores: usize) -> Load {
+        use std::process::{Command, Stdio};
+        let Ok(exe) = std::env::current_exe() else {
+            return Load(Vec::new());
+        };
+        Load(
+            (0..cores)
+                .filter_map(|_| {
+                    Command::new(&exe)
+                        .arg("--spin")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .ok()
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The child side of [`Load`]: spin until stdin closes.
+fn spin() -> ! {
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+    let mut n = 0u64;
+    loop {
+        n = std::hint::black_box(n.wrapping_add(1));
+    }
 }
 
 fn parse() -> Result<Args, String> {
@@ -40,6 +93,7 @@ fn parse() -> Result<Args, String> {
         out: PathBuf::from("harness-report"),
         seconds: 5.0,
         only: Vec::new(),
+        load: 1,
         baseline: None,
         check: false,
         fail_on_regression: false,
@@ -56,6 +110,11 @@ fn parse() -> Result<Args, String> {
                     .map_err(|_| "--seconds takes a number".to_string())?;
             }
             "--only" => args.only.push(value()?),
+            "--load" => {
+                args.load = value()?
+                    .parse()
+                    .map_err(|_| "--load takes a number of cores".to_string())?;
+            }
             "--baseline" => args.baseline = Some(value()?.into()),
             "--check" => args.check = true,
             "--fail-on-regression" => args.fail_on_regression = true,
@@ -86,6 +145,9 @@ fn commit() -> Option<String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--spin") {
+        spin();
+    }
     let args = match parse() {
         Ok(args) => args,
         Err(e) => {
@@ -133,6 +195,7 @@ fn main() -> ExitCode {
     }
 
     let mut results = Vec::new();
+    let load = Load::start(args.load);
     for s in &scenarios {
         eprintln!("harness: {} ({} s)…", s.name, args.seconds);
         let (outcome, samples) = scenario::run(s, args.seconds, &discovery);
@@ -164,6 +227,8 @@ fn main() -> ExitCode {
         });
     }
 
+    drop(load);
+
     let report = report::Report {
         report_version: report::REPORT_VERSION,
         created_unix: SystemTime::now()
@@ -174,6 +239,7 @@ fn main() -> ExitCode {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            busy_cores: args.load,
         },
         seconds_per_scenario: args.seconds,
         baseline: args.baseline.as_ref().map(|p| p.display().to_string()),

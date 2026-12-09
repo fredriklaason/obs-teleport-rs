@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- JPEG frames encode and decode in up to 8 strips at once. With one core
+  busy (as on a streaming machine), 1080p60 latency p95 drops from 8.0 ms
+  to 2.4 ms and 4K from about 26 ms to 7 ms. The stream is still one
+  standard JPEG per frame, so 1.0.0 receivers decode it unchanged.
+- `cargo harness --load N` keeps N cores busy while measuring (default 1);
+  new `jpeg-4k60` scenario. docs/PERFORMANCE.md logs the measurements.
+
 ## 1.0.0 (2026-12-09)
 
 First release. Every phase below is built and tested, and the
