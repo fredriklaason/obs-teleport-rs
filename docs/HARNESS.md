@@ -14,6 +14,7 @@ cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
 cargo harness --clip 120                        # also keep 120 received frames in a row
 cargo harness --soak 8h --link 940              # one scenario for hours (see "Long runs")
+cargo harness --soak 2h --fast --cpu 50         # hours of frames in less time, half the CPU
 cargo harness --chaos 20m --seed 7              # faults every few seconds (see "Long runs")
 ```
 
@@ -205,7 +206,9 @@ every finished minute:
 - audio packets, packets missing between received ones (and the engine's
   own gap count), damaged and reordered packets, the largest timestamp
   step, and audio-to-video drift: the minute's mean video offset minus
-  its mean audio offset.
+  its mean audio offset;
+- frames pushed per second, and the harness's CPU use as a share of all
+  cores.
 
 The checks, with their limits as constants at the top of
 `crates/harness/src/soak.rs`:
@@ -226,6 +229,33 @@ the latency and memory checks); `.github/workflows/soak.yml` runs an hour
 every night over `--link 940` and uploads `soak-report`. It never gates a
 push. It runs `game-1080p60`: a 4-vCPU runner has no headroom for 1440p60
 JPEG in one process.
+
+#### `--fast [--cpu <percent>]`
+
+A real-time soak needs a day to push a day of frames. Most faults that
+build up over a stream (a buffer or decoder leaked per frame, a counter
+that wraps, queue bookkeeping, the parts of a frame in strips) depend on
+how many frames have passed, not on how long that took, so `--fast` pushes
+video as fast as the machine allows while the harness process uses at most
+`--cpu` percent of all cores (default 50), leaving the rest to whatever
+else runs.
+
+The rate starts at the scenario's and moves once a second: down by 0.7 ×
+when the engine drops a frame, the sender queues more than 50 ms or CPU
+passes the budget; held above 85 % of the budget or when the push thread
+falls behind; otherwise up by 1.15 ×, to at most 2,000 fps. Each frame is
+stamped with the time it was pushed, as OBS stamps it. Audio, the clock
+estimate, keepalives and memory stay in real time, so faults that depend
+on time still need a real-time soak.
+
+Two checks change. A frame may be lost when the engine reports dropping
+it (a moment of overshoot before the rate backs off); a lost frame the
+engine did not report fails the run, as does a reorder or repeat. And
+CPU gets a check: the busiest minute's mean at most 5 points over the
+budget. The summary gives the frames pushed as time at the scenario's
+rate ("6 h of 60 fps video in 2 h"). The 24-bit frame stamp ends a fast
+run after 16.7 million frames, whatever `--soak` says. `--fast` reads
+CPU time with `getrusage`, so it runs on Linux and macOS.
 
 ### `--chaos <duration> [--seed N]`
 

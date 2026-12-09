@@ -5,12 +5,15 @@
 //! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
 //!               [--load <cores>] [--link <Mbit/s>] [--baseline <report.json>] [--check]
 //!               [--fail-on-regression] [--list]
-//! cargo harness --soak <duration> [--only <scenario>] [--link <Mbit/s>] [--check]
+//! cargo harness --soak <duration> [--fast [--cpu <percent>]] [--only <scenario>]
+//!               [--link <Mbit/s>] [--check]
 //! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
 //! ```
 //!
 //! - `--soak` streams one scenario (default `game-1440p60`) for hours and
-//!   appends a row per minute to `soak.csv` (see `soak.rs`).
+//!   appends a row per minute to `soak.csv` (see `soak.rs`). With `--fast`
+//!   it pushes video as fast as the harness can while using at most
+//!   `--cpu` percent of the machine (default 50).
 //! - `--chaos` streams each scenario (default `game-1080p60`, plus
 //!   `h264-game-1080p60` where VideoToolbox exists) for the duration while
 //!   seeded faults fire (see `chaos.rs`).
@@ -60,6 +63,9 @@ struct Args {
     /// Frames to keep as `<scenario>/clip/*.png`, 0 for none.
     clip: usize,
     soak: Option<Duration>,
+    /// `--fast`'s CPU budget, percent of all cores.
+    fast_cpu: Option<f64>,
+    cpu: Option<f64>,
     chaos: Option<Duration>,
     seed: Option<u64>,
 }
@@ -124,6 +130,8 @@ fn parse() -> Result<Args, String> {
         list: false,
         clip: 0,
         soak: None,
+        fast_cpu: None,
+        cpu: None,
         chaos: None,
         seed: None,
     };
@@ -160,6 +168,17 @@ fn parse() -> Result<Args, String> {
             "--fail-on-regression" => args.fail_on_regression = true,
             "--list" => args.list = true,
             "--soak" => args.soak = Some(live::parse_duration(&value()?)?),
+            "--fast" => args.fast_cpu = Some(DEFAULT_FAST_CPU_PERCENT),
+            "--cpu" => {
+                let cpu: f64 = value()?
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| "--cpu takes a percentage".to_string())?;
+                if !(1.0..=100.0).contains(&cpu) {
+                    return Err("--cpu takes a percentage from 1 to 100".into());
+                }
+                args.cpu = Some(cpu);
+            }
             "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
             "--seed" => {
                 args.seed = Some(
@@ -175,8 +194,26 @@ fn parse() -> Result<Args, String> {
             }
         }
     }
+    if let Some(cpu) = args.cpu {
+        if args.fast_cpu.is_none() {
+            return Err("--cpu is the budget for --fast".into());
+        }
+        args.fast_cpu = Some(cpu);
+    }
+    if args.fast_cpu.is_some() {
+        if args.soak.is_none() {
+            return Err("--fast goes with --soak".into());
+        }
+        if live::cpu_seconds().is_none() {
+            return Err("--fast needs this process's CPU time, read on Linux and macOS".into());
+        }
+    }
     Ok(args)
 }
+
+/// `--fast`'s CPU budget without `--cpu`: half the machine, so the run
+/// leaves the other half to whatever else runs.
+const DEFAULT_FAST_CPU_PERCENT: f64 = 50.0;
 
 fn commit() -> Option<String> {
     let run = |args: &[&str]| {
@@ -297,8 +334,9 @@ fn main() -> ExitCode {
     }
 
     if let Some(duration) = args.soak {
-        // Frame stamps carry 24 bits: 77 hours at 60 fps.
-        if duration > Duration::from_secs(72 * 3600) {
+        // Frame stamps carry 24 bits: 77 hours at 60 fps. A fast run stops
+        // at the limit by itself.
+        if args.fast_cpu.is_none() && duration > Duration::from_secs(72 * 3600) {
             eprintln!("harness: --soak runs at most 72h; the frame stamp has 24 bits");
             return ExitCode::from(2);
         }
@@ -313,6 +351,7 @@ fn main() -> ExitCode {
             &args.out,
             commit(),
             args.load,
+            args.fast_cpu,
         );
         let summary = soak::summary_markdown(&report);
         let failed = report.checks.iter().filter(|c| !c.ok).count();
