@@ -162,3 +162,21 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
 - **Strip count.** On 12 performance cores, 12 and 16 strips beat 8 at the
   same CPU (1080p60 p95 2.2 → 1.8 ms, 4K60 6.5 → 5.2 ms); 16 is no worse
   than 12.
+- **Hardware encoders at 1440p over gigabit** (`--link 940`, game scene,
+  VideoToolbox through FFmpeg on an M5 Pro). Apple's encoder takes 6.7 ms
+  (H.264) and 7.4 ms (HEVC) per 1440p frame, and no option moves it:
+  real-time on or off, one reference frame, power efficiency, profile,
+  CAVLC and slice size all land within 0.2 ms. OBS's own VideoToolbox
+  plugin always turns Apple's real-time flag off and never asks for its
+  low-latency rate control, so the plugin cannot change either. What does
+  move latency is keyframe size on the wire: a 1440p keyframe takes 25 to
+  35 ms on gigabit, so keyframes every second put H.264's p95 at 26.5 ms.
+  Every 4 s: 12.0 ms (10 s: 11.4 ms), with PSNR up 4 dB at the same cap;
+  HEVC 13.1 → 10.2 ms. The plugin keeps 1 s: at 100 Mbps CBR a 4 s group
+  of pictures (about 50 MB) overflows the sender's 32 MB cache for late
+  joiners and recovery, who would then wait up to 4 s for a picture.
+  Lowering the bitrate or forcing a keyframe on a receiver's request would
+  make a longer interval safe. The plugin's settings for the other vendors
+  already pick their lowest-latency modes (checked against OBS's source):
+  NVENC p2 with `ull` tune, no lookahead, multipass or B-frames; AMF speed
+  preset with `usage=ultralowlatency`; QSV ultra-low latency at TU7.

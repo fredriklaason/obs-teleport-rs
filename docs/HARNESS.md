@@ -76,7 +76,8 @@ the grain lowers PSNR without visible loss.
 | `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |
 | `jpeg-overlay-alpha` | BGRA with a transparency ramp: the alpha path |
 | `slow-receiver` | A receiver that can show only 25 of 60 fps: it must drop, not queue |
-| `h264-1080p60`, `h264-game-1080p60`, `hevc-game-1080p60` | macOS only: H.264/HEVC from Apple's hardware encoder through FFmpeg, capped at the plugin's default 100 Mbps |
+| `h264-1080p60`, `h264-game-1080p60`, `hevc-game-1080p60`, `h264-game-1440p60`, `hevc-game-1440p60` | macOS only: H.264/HEVC from Apple's hardware encoder through FFmpeg, capped at the plugin's default 100 Mbps |
+| `h264-nvenc-game-1440p60`, `hevc-nvenc-game-1440p60` | Only where NVIDIA's encoder opens: NVENC at 100 Mbps CBR with the plugin's low-latency settings (preset p2, `ull` tune, zero latency, no lookahead, no multipass, no B-frames) |
 
 The H.264/HEVC scenarios stand in an FFmpeg encoder for OBS's (the media
 crate's `encode` feature, harness only) with the plugin's settings: a
@@ -84,6 +85,32 @@ keyframe a second, no B-frames, real-time. OBS's own VideoToolbox encoder
 uses the same hardware, so its encode delay is close to, not the same as,
 these numbers. FFmpeg 7's `constant_bit_rate` fails to open on an M-series
 Mac, so the bitrate is capped rather than constant.
+
+`TELEPORT_HARNESS_ENCODER_OPTIONS` adds FFmpeg encoder options to every
+H.264/HEVC scenario, after its own, to try settings without rebuilding:
+`TELEPORT_HARNESS_ENCODER_OPTIONS=preset=p1,g=240`. `g` is the keyframe
+interval in frames.
+
+### NVIDIA on Windows
+
+The NVENC scenarios need a PC with an NVIDIA GPU and OBS installed; they
+use OBS's FFmpeg, which has NVENC. In PowerShell:
+
+1. Install the build tools once:
+   `winget install Rustlang.Rustup Kitware.CMake NASM.NASM LLVM.LLVM Git.Git`,
+   plus Visual Studio Build Tools with "Desktop development with C++".
+2. `git clone https://github.com/fredriklaason/obs-teleport-rs` and `cd` into it.
+3. Put OBS's folder first on the path for this window, so the harness loads
+   OBS's FFmpeg: `$env:PATH = "C:\Program Files\obs-studio\bin\64bit;" + $env:PATH`
+4. Run, over a modelled gigabit link:
+   `cargo harness --seconds 10 --link 940 --only game-1440p60 --only h264-nvenc-game-1440p60 --only hevc-nvenc-game-1440p60`
+5. Optionally try the fastest preset:
+   `$env:TELEPORT_HARNESS_ENCODER_OPTIONS = "preset=p1"` and run step 4 again
+   with `--out harness-report-p1`.
+6. Send `harness-report\summary.md` (and `harness-report-p1\summary.md`).
+
+If the NVENC scenarios are missing from the run, the harness did not find
+OBS's FFmpeg or NVENC did not open: check step 3 and the NVIDIA driver.
 
 ## Checks and baselines
 
