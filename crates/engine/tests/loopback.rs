@@ -221,7 +221,7 @@ fn frames_arrive_in_capture_order_with_their_timestamps() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "order");
     let sink = Arc::new(Recorder::default());
-    let _receiver = receiver(&discovery, sender.port(), sink.clone());
+    let receiver = receiver(&discovery, sender.port(), sink.clone());
     wait_connected(&sender, &[&sink]);
 
     // Realistic capture times; the receiver maps them through the clock
@@ -232,15 +232,32 @@ fn frames_arrive_in_capture_order_with_their_timestamps() {
         std::thread::sleep(Duration::from_millis(2));
     }
     // A runner with few cores has a small encoder pool, which drops frames by
-    // design; the ones that arrive must still be in order and intact.
+    // design, and at 500 frames a second a receiver may finish a frame after
+    // the next one and drop it rather than show it late. The ones shown
+    // must still be in order and intact.
     let sent = 40 - sender.dropped_frames() as usize;
     assert!(sent > 0, "every frame was dropped");
-
-    let events = sink.wait_for("the frames not dropped", |e| {
-        Recorder::videos(e).len() >= sent
+    let events = sink.wait_for("most frames not dropped", |e| {
+        Recorder::videos(e).len() * 4 >= sent * 3
     });
-    let videos = Recorder::videos(&events);
-    assert_eq!(videos.len(), sent);
+    // Let the rest arrive, if they will.
+    let mut shown = Recorder::videos(&events).len();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = Recorder::videos(&sink.wait_for("nothing", |_| true)).len();
+        if now == shown || now >= sent {
+            break;
+        }
+        shown = now;
+    }
+    let videos = Recorder::videos(&sink.wait_for("nothing", |_| true));
+    assert!(videos.len() <= sent, "more frames than sent: {videos:?}");
+    let receiver_dropped = receiver.stats().map_or(0, |s| s.dropped_frames) as usize;
+    assert!(
+        videos.len() == sent || receiver_dropped > 0,
+        "{} of {sent} frames shown, none counted dropped",
+        videos.len()
+    );
     assert!(
         videos.windows(2).all(|w| w[0].0 < w[1].0),
         "out of order: {videos:?}"
@@ -1152,16 +1169,20 @@ fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
 
     // Not reading: socket buffers fill (several MB on Linux), then the
     // sender's queue, until it spans more than its limit of media (500 ms,
-    // 30 frames) and the sender drops video. Done within its 2 s write
-    // timeout.
+    // 30 frames) and the sender drops video. That must happen within its
+    // 2 s write timeout, so stop at the first drop: Windows' small socket
+    // buffers would otherwise reach that timeout and disconnect the receiver.
     let start = engine::clock::now();
-    for i in 0..120u32 {
+    let dropped = || sender.receivers().first().map_or(0, |r| r.dropped_frames);
+    for i in 0..240u32 {
         push_noise(&sender, i, start + u64::from(i) * 16_666_667);
         std::thread::sleep(Duration::from_millis(6));
+        if dropped() > 0 {
+            break;
+        }
     }
+    assert!(dropped() > 0, "the receiver never fell behind");
     let arrived = read_video(&mut stream, usize::MAX, Duration::from_millis(500));
-    let dropped = sender.receivers()[0].dropped_frames;
-    assert!(dropped > 0, "the receiver never fell behind");
     assert!(!arrived.is_empty());
     for (timestamp_ns, arrival) in &arrived {
         let Arrival::Parts(parts, _) = arrival else {
