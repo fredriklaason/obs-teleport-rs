@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Any Source with "Keep Transparency" no longer crushes blacks and clips
+  whites. OBS renders the source at 0..255 but labelled it limited range
+  (OBS's default), so the receiver stretched 16..235 to 0..255.
+
 ## 1.2.0 (2026-12-09)
 
 - JPEG frames stream in strips. A receiver that supports it gets each frame
