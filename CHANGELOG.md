@@ -10,9 +10,11 @@
 - Harness: sampled frames are copied as they arrive and compared after the
   run. Converting them in the receiver stalled it for about 17 ms three
   times a run, which showed as latency spikes at 2.5, 5 and 7.5 s.
-- Harness: the middle PSNR sample is a keyframe. NVIDIA's lowest-latency
-  mode at a constant bitrate sends soft keyframes (about 30 dB at 1440p
-  against 51 dB around them), which the check now always catches.
+- Harness: the middle PSNR sample is a keyframe, and the NVENC scenarios
+  use a one-second rate buffer as OBS's NVENC does. With the harness's
+  one-frame buffer each keyframe was capped at a normal frame's size and
+  came out soft (about 30 dB at 1440p against 51 dB around it); the
+  plugin, which uses OBS's encoder, never had that limit.
 
 ## 1.1.3 (2026-12-09)
 
