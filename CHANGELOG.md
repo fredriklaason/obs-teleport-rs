@@ -1,11 +1,7 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-09)
 
-- Network advice: the README has a "Which network?" section (gigabit is
-  plenty for 1080p; at 1440p 2.5 GbE halves the delay; 4K60 JPEG needs
-  it; a direct cable needs no switch). The Codec and JPEG Quality tooltips
-  and the sender's "receiver lagging" log line name 2.5 GbE and HEVC.
 - JPEG frames stream in strips. A receiver that supports it gets each frame
   as about 45 parts (at 1440p), each sent as soon as it is coded and
   decoded as soon as it arrives, so encoding, the network and decoding
@@ -16,7 +12,14 @@
   CPU and picture. Receivers list the new capability in their Hello and
   senders send parts only to receivers that do, so 1.1.x senders and
   receivers connect and work exactly as before, with no protocol version
-  change. Sources with transparency still send whole frames.
+  change. Both ends need 1.2.0 for strips. Sources with transparency
+  still send whole frames.
+- Senders without a Stream Name go by a name people recognize. Before,
+  receivers listed the raw hostname: "Fredriks-MacBook-Pro-2.local" or
+  "DESKTOP-4F7G2K1". Now a Mac shows its computer name as AirDrop does
+  ("Fredrik's MacBook Pro"), Linux its pretty hostname if set, and Windows
+  its device name, with a generated DESKTOP-/LAPTOP- name shown as
+  "<first name>'s PC" or "laptop".
 - HEVC and H.264 show the first picture without waiting for a second
   keyframe. Opening a hardware decoder can take a few hundred milliseconds
   (about 230 ms for NVIDIA's on Linux); the receiver dropped the frames
@@ -24,6 +27,10 @@
   now 2 s. It now waits for the decoder until it has caught up with the
   frames that arrived meanwhile. It also opens the decoder as soon as the
   sender describes the stream, before the first frame arrives.
+- Network advice: the README has a "Which network?" section (gigabit is
+  plenty for 1080p; at 1440p 2.5 GbE halves the delay; 4K60 JPEG needs
+  it; a direct cable needs no switch). The Codec and JPEG Quality tooltips
+  and the sender's "receiver lagging" log line name 2.5 GbE and HEVC.
 - Harness: sampled frames are copied as they arrive and compared after the
   run. Converting them in the receiver stalled it for about 17 ms three
   times a run, which showed as latency spikes at 2.5, 5 and 7.5 s.
