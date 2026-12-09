@@ -50,10 +50,19 @@ wakes several cold cores: latency and CPU % come out about twice as high
 (on Apple silicon). `--load 0` measures that worst case. Compare reports made
 with the same load; the summary states it.
 
+Scenarios show one of two scenes. The test card (bars, gradients, fine
+checkerboards, chroma stripes) makes banding, blocking and chroma loss easy
+to see. The game scene (textured terrain with grain, outlined sprites, thin
+lines, HUD text, in a fast pan off the 8-pixel grid) costs about as much to
+code as a busy game frame; its PSNR limit is 34 dB instead of 35, because
+the grain lowers PSNR without visible loss.
+
 | Scenario | What it covers |
 |---|---|
 | `jpeg-1080p60` | OBS's default output, NV12 |
 | `jpeg-1080p60-paired` | The same with Noise encryption |
+| `game-1080p60` | The shipped defaults (NV12, quality 90, paired) on the game scene: the headline number |
+| `game-4k60` | The game scene in I420 4K at 60 fps |
 | `jpeg-4k30` | I420 4K: encode and decode throughput |
 | `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |
 | `jpeg-overlay-alpha` | BGRA with a transparency ramp: the alpha path |

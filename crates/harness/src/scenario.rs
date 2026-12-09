@@ -12,12 +12,13 @@ use engine::{
 };
 use serde::Serialize;
 
-use crate::pattern::{self, Pattern, Rgba};
+use crate::pattern::{self, Pattern, Rgba, Scene};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Scenario {
     pub name: &'static str,
     pub description: &'static str,
+    pub scene: Scene,
     #[serde(serialize_with = "format_name")]
     pub format: PixelFormat,
     pub width: u32,
@@ -41,6 +42,15 @@ impl Scenario {
     fn expects_drops(&self) -> bool {
         self.slow_sink_ms.is_some()
     }
+
+    /// Lowest colour PSNR that passes. The game scene's per-pixel grain
+    /// costs PSNR without visible loss, so it passes lower.
+    fn min_psnr_db(&self) -> f64 {
+        match self.scene {
+            Scene::Card => 35.0,
+            Scene::Game => 34.0,
+        }
+    }
 }
 
 /// Every scenario, in report order.
@@ -49,6 +59,7 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             name: "jpeg-1080p60",
             description: "OBS's default output: NV12 1080p60, JPEG quality 90, Open mode.",
+            scene: Scene::Card,
             format: PixelFormat::Nv12,
             width: 1920,
             height: 1080,
@@ -59,8 +70,35 @@ pub fn all() -> Vec<Scenario> {
             known_issue: None,
         },
         Scenario {
+            name: "game-1080p60",
+            description: "The defaults on a game-like scene in a fast pan: NV12 1080p60, quality 90, paired.",
+            scene: Scene::Game,
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            quality: 90,
+            paired: true,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
+            name: "game-4k60",
+            description: "The game-like scene in I420 3840×2160 at 60 fps.",
+            scene: Scene::Game,
+            format: PixelFormat::I420,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
             name: "jpeg-1080p60-paired",
             description: "The same, encrypted with a pairing code: the cost of Noise.",
+            scene: Scene::Card,
             format: PixelFormat::Nv12,
             width: 1920,
             height: 1080,
@@ -73,6 +111,7 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             name: "jpeg-4k30",
             description: "I420 3840×2160 at 30 fps: encode and decode throughput.",
+            scene: Scene::Card,
             format: PixelFormat::I420,
             width: 3840,
             height: 2160,
@@ -85,6 +124,7 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             name: "jpeg-4k60",
             description: "I420 3840×2160 at 60 fps: the most a single frame can cost.",
+            scene: Scene::Card,
             format: PixelFormat::I420,
             width: 3840,
             height: 2160,
@@ -97,6 +137,7 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             name: "jpeg-overlay-alpha",
             description: "BGRA 720p60 with a transparency ramp: the alpha path for overlays.",
+            scene: Scene::Card,
             format: PixelFormat::Bgra,
             width: 1280,
             height: 720,
@@ -109,6 +150,7 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             name: "slow-receiver",
             description: "720p60 to a receiver that can show only 25 fps: it must drop frames, not queue them.",
+            scene: Scene::Card,
             format: PixelFormat::I420,
             width: 1280,
             height: 720,
@@ -323,7 +365,12 @@ fn run_inner(
     discovery: &Arc<Discovery>,
     outcome: &mut Outcome,
 ) -> Result<Vec<Sample>, String> {
-    let mut pattern = Pattern::new(scenario.format, scenario.width, scenario.height);
+    let mut pattern = Pattern::new(
+        scenario.scene,
+        scenario.format,
+        scenario.width,
+        scenario.height,
+    );
     let total = (seconds * f64::from(scenario.fps)).round().max(1.0) as u64;
     let pairing = if scenario.paired {
         Some(PairingCode::generate().map_err(|e| e.to_string())?)
@@ -574,8 +621,8 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
     );
     let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
     check(
-        "colour PSNR ≥ 35 dB",
-        !o.psnr_db.is_empty() && min(&o.psnr_db) >= 35.0,
+        &format!("colour PSNR ≥ {} dB", scenario.min_psnr_db()),
+        !o.psnr_db.is_empty() && min(&o.psnr_db) >= scenario.min_psnr_db(),
         format!(
             "{:?} dB",
             o.psnr_db

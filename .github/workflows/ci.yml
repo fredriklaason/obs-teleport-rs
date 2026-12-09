@@ -90,13 +90,15 @@ jobs:
         run: brew install nasm
       # The 4-vCPU Linux runner cannot encode and decode 4K in one process
       # with headroom: it drops frames (latency stays bounded).
-      # macOS runs every scenario.
+      # macOS runs every scenario. Runners have 3 to 5 vCPUs, so the
+      # default busy core (OBS's rendering on a real machine) would take a
+      # third of one: --load 0.
       - if: runner.os == 'macOS'
-        run: cargo harness --seconds 3 --check --out harness-report
+        run: cargo harness --seconds 3 --check --load 0 --out harness-report
       - if: runner.os == 'Linux'
         run: >-
-          cargo harness --seconds 3 --check --out harness-report
-          --only jpeg-1080p60 --only jpeg-1080p60-paired
+          cargo harness --seconds 3 --check --load 0 --out harness-report
+          --only jpeg-1080p60 --only jpeg-1080p60-paired --only game-1080p60
           --only jpeg-overlay-alpha --only slow-receiver
       - if: always()
         uses: actions/upload-artifact@v4
