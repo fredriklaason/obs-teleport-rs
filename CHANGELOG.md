@@ -16,6 +16,9 @@
   show each frame as soon as it is ready, with no threads to restore order:
   two fewer hand-offs per frame. With every core busy (as under a game),
   1080p60 p95 drops from 11–23 ms to 10–15 ms.
+- The sender keeps up to four frames in flight instead of two, so a burst
+  of frames after a stall is sent rather than dropped (a 3-vCPU machine
+  dropped 18 % of 1080p60 frames, now about 2 %).
 - Paired mode encrypts with ring's ChaCha20-Poly1305 (same cipher and
   wire format): 1080p60 paired latency p95 2.8 → 2.2 ms.
 - `cargo harness --load N` keeps N cores busy while measuring (default 1);

@@ -103,7 +103,7 @@ harness before and after with `--baseline` and report the deltas.
 - JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
 - Localhost only: no packet loss, jitter or bandwidth limits.
 - Video only; audio is not measured.
-- The 4K scenarios need more than CI's 4-vCPU Linux runner, where they
-  drop frames, so Linux CI leaves them out.
+- The 4K scenarios need more than CI's 3- to 5-vCPU runners, where they
+  drop frames, so CI leaves them out on both systems.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the
   report; compare speed locally with a baseline.
