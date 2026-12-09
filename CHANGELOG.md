@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Network advice: the README has a "Which network?" section (gigabit is
+  plenty for 1080p; at 1440p 2.5 GbE halves the delay; 4K60 JPEG needs
+  it; a direct cable needs no switch). The Codec and JPEG Quality tooltips
+  and the sender's "receiver lagging" log line name 2.5 GbE and HEVC.
 - JPEG frames stream in strips. A receiver that supports it gets each frame
   as about 45 parts (at 1440p), each sent as soon as it is coded and
   decoded as soon as it arrives, so encoding, the network and decoding

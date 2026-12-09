@@ -44,7 +44,7 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_int_slider(QUALITY, "JPEG Quality", 1, 100, 1)
         .long_description(
-            "Higher is sharper and uses more bandwidth. At 90 (the default), gameplay needs about 300 Mbit/s at 1080p60 and 500 Mbit/s at 1440p60: use wired gigabit Ethernet. 4K60 needs more than gigabit carries. Lower it for Wi-Fi.",
+            "Higher is sharper and uses more bandwidth. At 90 (the default), gameplay needs about 300 Mbit/s at 1080p60 and 500 Mbit/s at 1440p60: use wired gigabit Ethernet. 95 at 1440p60 (about 770 Mbit/s) and 4K60 want 2.5 GbE. Lower it for Wi-Fi.",
         )
         .on_modified(|_, props, settings| {
             let warn = settings.int(QUALITY) > QUALITY_WARN_ABOVE;

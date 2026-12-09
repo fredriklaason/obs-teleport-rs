@@ -151,6 +151,32 @@ Track" picks which of the sender's tracks to play. "Show frames as soon as
 they arrive" skips OBS's buffering: a little sooner, but motion can stutter
 and audio can drift, so leave it off for streaming.
 
+## Which network?
+
+JPEG gives the lowest delay, and above 1080p the network link sets most of
+it: a 1440p frame takes 9 ms to cross gigabit Ethernet and under 4 ms on
+2.5 GbE. Measured end to end with the harness's game scene (p50 / p95):
+
+| Stream | Gigabit Ethernet | 2.5 GbE |
+|---|---|---|
+| 1080p60, JPEG 90 | 6.4 / 6.6 ms, 322 Mbit/s | 3.0 / 3.3 ms |
+| 1440p60, JPEG 90 | 10.0 / 10.4 ms, 508 Mbit/s | **4.5 / 4.9 ms** |
+| 4K60, JPEG 90 | does not fit (963 Mbit/s) | 8.4 / 9.0 ms |
+| 1440p60, HEVC | 9.2 / 10.6 ms, 16 Mbit/s | about the same |
+
+- **1080p**: wired gigabit is plenty.
+- **1440p**: gigabit works; 2.5 GbE halves the delay, or leaves room for
+  JPEG Quality 95 (about 770 Mbit/s, visibly sharper).
+- **4K60 with JPEG**: needs 2.5 GbE, or lower JPEG Quality.
+- **Wi-Fi, powerline or 100 Mbit**: use HEVC or H.264.
+
+2.5 GbE is cheap: many gaming motherboards have it, and a USB or PCIe
+adapter costs about €20–30. You don't need a 2.5 GbE switch. A cable
+straight between the two PCs works; give each end a fixed address on
+that link (for example 10.0.0.1 and 10.0.0.2), keep the normal connection
+for the internet, and pick the direct link under Network Interface on the
+sender (Show Advanced).
+
 ## Troubleshooting
 
 **The stream doesn't appear in the list.** Check that the sender is on
@@ -166,8 +192,12 @@ connections. If you clicked away, allow OBS in Windows Defender Firewall for
 private networks, and make sure the network is set to Private.
 
 **Stutter or dropped frames.** JPEG at quality 90 needs about 300 Mbit/s at
-1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch the codec
-to HEVC or H.264. Leave "Show frames as soon as they arrive" off.
+1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet, and
+4K60 needs 2.5 GbE (see [Which network?](#which-network)). If the
+sender's OBS log says "receiver lagging", the link or the receiving PC
+can't keep up. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch
+the codec to HEVC or H.264. Leave "Show frames as soon as they arrive"
+off.
 
 **"Needs a pairing code" or "rejected the pairing code".** The sender uses
 Paired mode: copy its pairing code into the receiver's Pairing Code field. A

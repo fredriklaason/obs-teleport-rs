@@ -990,7 +990,9 @@ impl Conn {
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
             socket,
-            lagging: Episode::new("receiver lagging, dropping video"),
+            lagging: Episode::new(
+                "receiver lagging, dropping video (if this repeats, the network or the receiving PC is too slow for this stream: lower JPEG Quality or bitrate, use 2.5 GbE for JPEG at 1440p and up, or use HEVC)",
+            ),
             awaiting_keyframe: AtomicBool::new(false),
             last_gop: Mutex::new(None),
             connected_at: clock::now(),

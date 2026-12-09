@@ -65,11 +65,11 @@ const PREFERRED: &[(Codec, &[&str])] = &[
 pub fn properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_list(CODEC, "Codec")
-        .item("JPEG: lowest delay, needs wired gigabit", JPEG)
+        .item("JPEG: lowest delay, needs wired gigabit (2.5 GbE for 4K)", JPEG)
         .item("HEVC: hardware encoder, for Wi-Fi or slower links", HEVC)
         .item("H.264: hardware encoder, for Wi-Fi or slower links", H264)
         .long_description(
-            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but about 300 Mbit/s at 1080p60 and 500 at 1440p60. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
+            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but about 300 Mbit/s at 1080p60 and 500 at 1440p60. At 1440p and up the network sets most of the delay: 2.5 GbE halves it, and 4K60 needs it. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
         )
         .on_modified(|_, props, settings| {
             let codec = codec(settings);
