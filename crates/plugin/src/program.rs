@@ -498,8 +498,16 @@ impl SettingsSource for SettingsDialog {
 
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
+        props.add_info(
+            c"intro",
+            "Sends what OBS outputs (the Program view and the audio tracks below) to OBS on another computer. There, add a Teleport RS source and pick this stream.",
+            InfoKind::Normal,
+        );
         props
-            .add_bool(ENABLED, "Teleport Enabled")
+            .add_bool(ENABLED, "Send this OBS's output")
+            .long_description(
+                "Offers the output on your network. Nothing is encoded or sent until a receiver connects.",
+            )
             .on_modified(|_, props, settings| {
                 if let Some(warning) = props.get(ENABLED_WARNING) {
                     warning.set_visible(settings.bool(ENABLED));
@@ -508,7 +516,7 @@ impl SettingsSource for SettingsDialog {
             });
         props.add_info(
             ENABLED_WARNING,
-            "While Teleport is enabled and a receiver is connected, OBS's output settings cannot be changed.",
+            "While a receiver is connected, OBS's Output settings are locked, as they are while streaming or recording.",
             InfoKind::Warning,
         );
         props.add_info(RECEIVERS, &receivers_text(), InfoKind::Normal);
@@ -518,7 +526,7 @@ impl SettingsSource for SettingsDialog {
             let property = props.add_bool(key, &format!("Send Audio Track {}", i + 1));
             if i == 0 {
                 property.long_description(
-                    "OBS's audio mixes to send. Each receiver plays one; see its Audio Track setting.",
+                    "OBS's audio tracks (Settings → Output → Audio) to send. Track 1 is what OBS streams by default. Each receiver plays one, chosen in its Audio Track setting.",
                 );
             }
         }
@@ -536,5 +544,6 @@ impl SettingsSource for SettingsDialog {
                 &format!("Send Canvas '{}'", canvas.name),
             );
         }
+        crate::help_link(props);
     }
 }

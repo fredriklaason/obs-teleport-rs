@@ -99,6 +99,18 @@ fn module() -> MutexGuard<'static, Module> {
     MODULE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The "Help" button at the end of every settings view: opens the README's
+/// usage section.
+fn help_link<S: 'static>(props: &mut obs::Properties<S>) {
+    props
+        .add_link(
+            c"help",
+            "Help",
+            "https://github.com/fredriklaason/obs-teleport-rs#use",
+        )
+        .long_description("Opens the Teleport RS guide in your browser.");
+}
+
 /// A list property of this machine's interface addresses, value "" for
 /// `any` and the address otherwise.
 fn interface_list<'p, S: 'static>(

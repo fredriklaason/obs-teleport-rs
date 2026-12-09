@@ -37,10 +37,15 @@ const QUALITY_WARN_ABOVE: i64 = 90;
 /// Properties shared by the program sender and the filters.
 pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     props
-        .add_text(IDENTIFIER, "Identifier", TextKind::Default)
-        .long_description("Name of the stream. Uses the hostname if blank.");
+        .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
+        .long_description(
+            "The name receivers see in their Stream list. Leave blank to use this computer's name.",
+        );
     props
-        .add_int_slider(QUALITY, "Quality", 1, 100, 1)
+        .add_int_slider(QUALITY, "JPEG Quality", 1, 100, 1)
+        .long_description(
+            "Higher is sharper and uses more bandwidth. At 90 (the default), 1080p60 gameplay needs about 160 Mbit/s: use wired gigabit Ethernet. Lower it for Wi-Fi.",
+        )
         .on_modified(|_, props, settings| {
             let warn = settings.int(QUALITY) > QUALITY_WARN_ABOVE;
             let Some(warning) = props.get(QUALITY_WARNING) else {
@@ -57,8 +62,11 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     );
     props
         .add_list(SECURITY, "Security")
-        .item("Open (unencrypted, trusted networks only)", OPEN)
-        .item("Paired (encrypted)", PAIRED)
+        .item("Open: no encryption, for your own network", OPEN)
+        .item("Paired: encrypted, receivers need the code", PAIRED)
+        .long_description(
+            "Open suits a home network you trust: any Teleport RS receiver on it can connect. Paired encrypts the stream and admits only receivers with the pairing code; use it on shared networks such as events, dorms or offices.",
+        )
         .on_modified(|_, props, settings| {
             let paired = settings.string(SECURITY) != OPEN;
             if let Some(code) = props.get(PAIRING_CODE) {
@@ -72,7 +80,7 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_text(PAIRING_CODE, "Pairing Code", TextKind::Default)
         .long_description(
-            "Receivers enter this code once. Clear the field for a new code; connected receivers are dropped and need the new one.",
+            "Enter this code once in each receiver's Pairing Code field. Clear the field for a new code; connected receivers are dropped and need the new one.",
         )
         .on_modified(|_, _, settings| {
             let before = settings.string(PAIRING_CODE);
@@ -90,10 +98,12 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
             true
         });
     props
-        .add_int(PORT, "TCP Port", 0, u16::MAX.into(), 1)
-        .long_description("0 picks a free port. A fixed port needs a matching firewall rule.");
-    crate::interface_list(props, INTERFACE, "Interface", "All interfaces").long_description(
-        "Listen and announce only on this network interface, for example to keep the stream off Wi-Fi.",
+        .add_int(PORT, "Port", 0, u16::MAX.into(), 1)
+        .long_description(
+            "TCP port receivers connect to. 0 (the default) picks a free one; receivers find it by themselves. Set a fixed port only for a firewall rule or a Manual Address.",
+        );
+    crate::interface_list(props, INTERFACE, "Network Interface", "All interfaces").long_description(
+        "Send only through this network interface, for example to keep the stream on Ethernet and off Wi-Fi.",
     );
 }
 
@@ -332,6 +342,7 @@ impl Filter for SenderFilter {
         props.defer_update();
         props.add_info(RECEIVERS, &self.sender.receivers_text(), InfoKind::Normal);
         sender_properties(props);
+        crate::help_link(props);
     }
 
     fn video(&self, frame: &VideoFrame<'_>) {

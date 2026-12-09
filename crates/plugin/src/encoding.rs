@@ -51,11 +51,11 @@ const PREFERRED: &[(Codec, &[&str])] = &[
 pub fn properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_list(CODEC, "Codec")
-        .item("JPEG (any receiver, most bandwidth)", JPEG)
-        .item("HEVC (hardware encoder)", HEVC)
-        .item("H.264 (hardware encoder)", H264)
+        .item("JPEG: lowest delay, needs wired gigabit", JPEG)
+        .item("HEVC: hardware encoder, for Wi-Fi or slower links", HEVC)
+        .item("H.264: hardware encoder, for Wi-Fi or slower links", H264)
         .long_description(
-            "HEVC and H.264 use one of OBS's encoders and need far less bandwidth than JPEG. Receivers must run obs-teleport-rs with FFmpeg available.",
+            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but 100 to 200 Mbit/s at 1080p60. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
         )
         .on_modified(|_, props, settings| {
             let codec = codec(settings);
@@ -83,7 +83,9 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
     props.add_list(ENCODER, "Encoder");
     props
         .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 5)
-        .long_description("Constant bitrate. 100 Mbps suits 1080p60 on a wired LAN.");
+        .long_description(
+            "Constant bitrate. 100 Mbps (the default) suits 1080p60 on wired Ethernet; lower it for Wi-Fi.",
+        );
 }
 
 pub fn defaults(settings: DataRef<'_>) {
