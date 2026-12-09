@@ -33,12 +33,18 @@ pub struct Machine {
     pub cpus: usize,
     /// Cores kept busy while scenarios ran (`--load`).
     pub busy_cores: usize,
+    /// The sender's payload rate to the receiver (`--link`); `None` is
+    /// localhost.
+    pub link_mbps: Option<f64>,
 }
 
 impl Machine {
     fn describe(&self) -> String {
+        let link = self
+            .link_mbps
+            .map_or("localhost".to_string(), |m| format!("{m:.0} Mbit/s link"));
         format!(
-            "{} {} · {} CPUs, {} kept busy",
+            "{} {} · {} CPUs, {} kept busy · {link}",
             self.os, self.arch, self.cpus, self.busy_cores
         )
     }
@@ -370,6 +376,8 @@ pub fn compare(current: &Outcome, scenario: &str, baseline: &Value) -> Vec<Delta
 
 // --- Text -------------------------------------------------------------------
 
+/// CPU in the tables is a share of the whole machine (100 % = every core
+/// busy); `cpu_percent` in report.json stays per core (100 % = one core).
 fn opt(v: Option<f64>, digits: usize) -> String {
     v.map_or("–".into(), |v| format!("{v:.digits$}"))
 }
@@ -401,7 +409,7 @@ pub fn summary_markdown(report: &Report) -> String {
             .as_ref()
             .map_or(String::new(), |b| format!(" · baseline {b}"))
     );
-    md += "| Scenario | Checks | fps in | Latency p50 / p95 ms | Encode / decode ms | Mbit/s | CPU % | Min PSNR dB | Missing | Audio |\n";
+    md += "| Scenario | Checks | fps in | Latency p50 / p95 ms | Encode / decode ms | Mbit/s | CPU % of machine | Min PSNR dB | Missing | Audio |\n";
     md += "|---|---|---|---|---|---|---|---|---|---|\n";
     for s in &report.scenarios {
         let o = &s.outcome;
@@ -417,7 +425,10 @@ pub fn summary_markdown(report: &Report) -> String {
             opt(e.and_then(|e| e.encode_ms), 1),
             opt(e.map(|e| e.decode_ms), 1),
             opt(e.map(|e| e.mbit_per_s), 0),
-            opt(o.cpu_percent, 0),
+            opt(
+                o.cpu_percent.map(|c| c / report.machine.cpus.max(1) as f64),
+                1
+            ),
             opt(min_psnr(o), 1),
             o.missing,
             audio_summary(&o.audio),
@@ -564,7 +575,7 @@ pub fn html(report: &Report) -> String {
             .as_ref()
             .map_or(String::new(), |b| format!(" · compared with {}", esc(b))),
     );
-    h += "<table><tr><th>Scenario<th>Checks<th>fps in<th>Latency p50 / p95 ms<th>Encode / decode ms<th>Mbit/s<th>CPU %<th>Min PSNR dB<th>Missing<th>Audio</tr>";
+    h += "<table><tr><th>Scenario<th>Checks<th>fps in<th>Latency p50 / p95 ms<th>Encode / decode ms<th>Mbit/s<th>CPU % of machine<th>Min PSNR dB<th>Missing<th>Audio</tr>";
     for s in &report.scenarios {
         let o = &s.outcome;
         let e = o.engine.as_ref();
@@ -577,7 +588,10 @@ pub fn html(report: &Report) -> String {
             opt(e.and_then(|e| e.encode_ms), 1),
             opt(e.map(|e| e.decode_ms), 1),
             opt(e.map(|e| e.mbit_per_s), 0),
-            opt(o.cpu_percent, 0),
+            opt(
+                o.cpu_percent.map(|c| c / report.machine.cpus.max(1) as f64),
+                1
+            ),
             opt(min_psnr(o), 1),
             o.missing,
             esc(&audio_summary(&o.audio)),

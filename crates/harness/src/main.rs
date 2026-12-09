@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
-//!               [--load <cores>] [--baseline <report.json>] [--check]
+//!               [--load <cores>] [--link <Mbit/s>] [--baseline <report.json>] [--check]
 //!               [--fail-on-regression] [--list]
 //! ```
 //!
@@ -11,6 +11,10 @@
 //!   run (default 1), the way OBS's own rendering does on a streaming
 //!   machine. An idle machine lets its cores slow down between frames, which
 //!   makes every frame wake cold cores; `--load 0` measures that worst case.
+//! - `--link` sends the sender's bytes through a relay limited to that
+//!   payload rate, as a real network would (`--link 940` for gigabit
+//!   Ethernet, 2350 for 2.5 GbE). Without it the stream crosses localhost,
+//!   which takes no measurable time.
 //! - `--check` exits 1 if a correctness check fails (delivery, order, stamps,
 //!   PSNR, latency bounds, encryption).
 //! - `--baseline` compares speed and quality with an earlier `report.json`;
@@ -20,6 +24,7 @@
 //! With `GITHUB_STEP_SUMMARY` set, the summary is appended to the job page.
 
 mod audio;
+mod link;
 mod pattern;
 mod report;
 mod scenario;
@@ -37,6 +42,7 @@ struct Args {
     only: Vec<String>,
     baseline: Option<PathBuf>,
     load: usize,
+    link_mbps: Option<f64>,
     check: bool,
     fail_on_regression: bool,
     list: bool,
@@ -95,6 +101,7 @@ fn parse() -> Result<Args, String> {
         seconds: 5.0,
         only: Vec::new(),
         load: 1,
+        link_mbps: None,
         baseline: None,
         check: false,
         fail_on_regression: false,
@@ -115,6 +122,13 @@ fn parse() -> Result<Args, String> {
                 args.load = value()?
                     .parse()
                     .map_err(|_| "--load takes a number of cores".to_string())?;
+            }
+            "--link" => {
+                args.link_mbps = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--link takes a rate in Mbit/s".to_string())?,
+                );
             }
             "--baseline" => args.baseline = Some(value()?.into()),
             "--check" => args.check = true,
@@ -199,7 +213,7 @@ fn main() -> ExitCode {
     let load = Load::start(args.load);
     for s in &scenarios {
         eprintln!("harness: {} ({} s)…", s.name, args.seconds);
-        let (outcome, samples) = scenario::run(s, args.seconds, &discovery);
+        let (outcome, samples) = scenario::run(s, args.seconds, &discovery, args.link_mbps);
         let images =
             report::write_images(&args.out, s, &samples, &outcome.psnr_db).unwrap_or_else(|e| {
                 eprintln!("harness: images for {}: {e}", s.name);
@@ -243,6 +257,7 @@ fn main() -> ExitCode {
             arch: std::env::consts::ARCH,
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
             busy_cores: args.load,
+            link_mbps: args.link_mbps,
         },
         seconds_per_scenario: args.seconds,
         baseline: args.baseline.as_ref().map(|p| p.display().to_string()),
