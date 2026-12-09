@@ -12,6 +12,7 @@ cargo harness --load 0                          # on an idle machine (see below)
 cargo harness --link 940                        # over gigabit Ethernet (see below)
 cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
+cargo harness --clip 120                        # also keep 120 received frames in a row
 ```
 
 The report goes to `harness-report/` (gitignored):
@@ -22,6 +23,21 @@ The report goes to `harness-report/` (gitignored):
 | `summary.md` | A quick read; CI appends it to the run page |
 | `report.json` | Tools and agents: every number, check and image path |
 | `<scenario>/<frame>-*.png` | Sent, received and difference (×8 heat map, black is identical) frames, full view and 1:1 crops |
+| `<scenario>/clip/*.png` | With `--clip <frames>`: that many frames in a row as received, from a quarter of the way in, scaled like the full views. Copying them costs the receiver time, so compare latency only from runs without it |
+
+The README's picture comes from this harness. To make it again:
+
+```bash
+cargo harness --only game-1080p60 --only game-1440p60 --seconds 8 --clip 120 --out /tmp/teleport-media
+ffmpeg -framerate 60 -i /tmp/teleport-media/game-1080p60/clip/%06d.png \
+  -vf "fps=30,crop=960:504:0:0,scale=720:-2:flags=area" \
+  -c:v libwebp_anim -quality 60 -compression_level 6 -loop 0 assets/readme/game-1080p60.webp
+for k in source received difference; do
+  cp /tmp/teleport-media/game-1440p60/000240-crop-$k.png assets/readme/game-1440p60-$k.png
+done
+```
+
+The crop drops the frame-index band at the bottom.
 
 ## What it does
 

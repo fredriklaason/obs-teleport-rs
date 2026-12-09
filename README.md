@@ -46,6 +46,23 @@ silicon and Intel) and Linux (x86_64, aarch64). Both computers need Teleport
 RS. It is a Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport)
 and does not connect to the original plugin.
 
+## Picture
+
+The test harness's game-like scene at 1080p60, as the receiver got it
+over the default JPEG at quality 90:
+
+<p align="center">
+  <img src="assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">
+</p>
+
+The animation is scaled down and recompressed for this page. At full size,
+a 1440p frame as sent and as received, 1:1, and their difference ×8
+(black is identical); 36.5 dB PSNR:
+
+| Sent | Received | Difference ×8 |
+|---|---|---|
+| ![Sent 1440p crop](assets/readme/game-1440p60-source.png) | ![Received 1440p crop](assets/readme/game-1440p60-received.png) | ![Difference ×8](assets/readme/game-1440p60-difference.png) |
+
 ## Performance
 
 JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
