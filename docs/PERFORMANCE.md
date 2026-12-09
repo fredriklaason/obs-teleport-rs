@@ -32,6 +32,35 @@ unchanged, and **the 10-minute run is met**: 36,000 of 36,000 frames at
 1080p60, none missing, reordered or repeated (p95 2.1 ms, worst frame
 45 ms).
 
+## 1440p60 over gigabit Ethernet
+
+Streamers are moving to 1440p, and a two-PC setup usually joins the PCs
+with gigabit Ethernet. There the wire, not the CPU, sets the latency: a
+1440p game frame at quality 90 is about 1.06 MB, 9 ms at 940 Mbit/s of
+payload. So this goal is measured over `--link 940`, on the game scene,
+with one core kept busy.
+
+| Target | Start (2026-12-09) | Goal |
+|---|---|---|
+| game-1440p60 latency p95 over gigabit | 11.9 ms (JPEG), 14.3 ms (VideoToolbox HEVC) | ≤ 4 ms |
+| Picture | 36.5 dB min PSNR (JPEG), 39.4 dB (HEVC) | ≥ 36 dB |
+| CPU, both ends | 95 % of one core (JPEG) | ≤ 60 % |
+| 10 minutes of 1440p60 over the link | not measured | 0 lost, 0 reordered |
+
+Where the 11.0 ms p50 of JPEG goes: encode 0.8, wire about 9.0, decode
+0.8, the rest queues and hand-offs. It sends 508 Mbit/s, 54 % of the link.
+VideoToolbox HEVC sends 26 Mbit/s and spends nearly all of its 9.7 ms in
+the encoder. Two roads:
+
+- **JPEG**: overlap encode, wire and decode by sending each strip as it is
+  encoded and decoding strips as they arrive (saves about 1.6 ms; needs a
+  protocol capability), and cut bytes. Quality 85 cuts 23 % for 1.7 dB;
+  the arithmetic coder cuts 36 % at equal PSNR but costs about 7× the CPU.
+  Reaching 4 ms needs about 60 % fewer bytes at equal quality.
+- **Hardware HEVC/H.264**: the wire is nearly free, so the encoder's own
+  delay is the target. Apple's is 9 ms at 1440p through FFmpeg; NVIDIA's
+  low-latency presets, which most gaming PCs have, are unmeasured.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
