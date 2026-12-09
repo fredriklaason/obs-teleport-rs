@@ -1,12 +1,32 @@
-# Teleport RS
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="Teleport RS logo">
+</p>
 
-**Send video and audio from one OBS to another over your local network,
-with about 2 ms of processing delay.** Built for two-PC streaming: play on one
-computer, stream from the other, connected by a network cable instead of a
-capture card.
+<h1 align="center">Teleport RS</h1>
 
-[Download](https://github.com/fredriklaason/obs-teleport-rs/releases/latest)
-· [Quick start](#quick-start) · [Troubleshooting](#troubleshooting)
+<p align="center">
+  <strong>Send video and audio from one OBS to another over your local network,<br>
+  with about 2&nbsp;ms of processing delay.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/fredriklaason/obs-teleport-rs/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fredriklaason/obs-teleport-rs?style=flat-square&color=6D4CFF"></a>
+  <a href="https://github.com/fredriklaason/obs-teleport-rs/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/fredriklaason/obs-teleport-rs/ci.yml?branch=main&style=flat-square&label=CI"></a>
+  <a href="https://github.com/fredriklaason/obs-teleport-rs/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/fredriklaason/obs-teleport-rs/total?style=flat-square&color=14C8E8"></a>
+  <img alt="OBS 32 or newer" src="https://img.shields.io/badge/OBS-32%2B-302E31?style=flat-square&logo=obsstudio&logoColor=white">
+  <img alt="Windows, macOS, Linux" src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-supported-2ea44f?style=flat-square">
+  <a href="LICENSE"><img alt="Licence: GPL-2.0-or-later" src="https://img.shields.io/badge/licence-GPL--2.0--or--later-blue?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/fredriklaason/obs-teleport-rs/releases/latest"><strong>Download</strong></a>
+  &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
+  &nbsp;·&nbsp; <a href="#performance">Performance</a>
+  &nbsp;·&nbsp; <a href="#troubleshooting">Troubleshooting</a>
+</p>
+
+Built for two-PC streaming: play on one computer, stream from the other,
+connected by a network cable instead of a capture card.
 
 - **Fast.** 1080p60 is coded and decoded in under 2 ms, 4K60 in about
   4 ms, with no frame lost in a 10-minute test. See

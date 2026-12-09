@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Teleport RS">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6D4CFF"/>
+      <stop offset="1" stop-color="#14C8E8"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <g transform="translate(0 6)">
+  <!-- sending screen: solid, with a play mark -->
+  <rect x="28" y="84" width="80" height="56" rx="9" fill="#fff"/>
+  <path d="M60 98 L82 112 L60 126 Z" fill="#6D4CFF"/>
+  <rect x="58" y="146" width="20" height="8" rx="3" fill="#fff"/>
+  <rect x="46" y="154" width="44" height="7" rx="3.5" fill="#fff"/>
+  <!-- the beam -->
+  <g fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M116 100 L126 112 L116 124" opacity="0.45"/>
+    <path d="M130 100 L140 112 L130 124" opacity="0.75"/>
+  </g>
+  <!-- receiving screen: outline, the frame arriving -->
+  <rect x="152" y="87.5" width="76" height="49" rx="7" fill="none" stroke="#fff" stroke-width="7"/>
+  <path d="M182 101 L200 112 L182 123 Z" fill="#fff"/>
+  <rect x="180" y="146" width="20" height="8" rx="3" fill="#fff"/>
+  <rect x="168" y="154" width="44" height="7" rx="3.5" fill="#fff"/>
+  </g>
+</svg>
