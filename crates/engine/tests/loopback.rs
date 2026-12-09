@@ -788,6 +788,55 @@ fn hevc_packets_arrive_decoded_in_order() {
     assert_eq!(lumas, (0..10).collect::<Vec<_>>());
 }
 
+/// The HEVC parameter sets (VPS, SPS, PPS) of an Annex-B access unit, as an
+/// access unit of their own: it decodes to no picture.
+fn hevc_parameter_sets(access_unit: &[u8]) -> Vec<u8> {
+    let mut starts = Vec::new();
+    for i in 0..access_unit.len().saturating_sub(3) {
+        if access_unit[i..i + 3] == [0, 0, 1] {
+            starts.push(i + 3);
+        }
+    }
+    let mut out = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(n + 1)
+            .map_or(access_unit.len(), |&next| next - 3);
+        let nal = &access_unit[start..end];
+        if (32..=34).contains(&((nal[0] >> 1) & 0x3f)) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+    }
+    assert!(!out.is_empty(), "the keyframe carries parameter sets");
+    out
+}
+
+#[test]
+fn a_packet_without_a_picture_is_not_counted_dropped() {
+    if !hevc_available() {
+        return;
+    }
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = hevc_sender(&discovery, "no-picture");
+    let sink = Arc::new(Recorder::default());
+    let receiver = receiver(&discovery, sender.port(), sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let packets = fixture_packets("hevc.packets");
+    let (key, first) = &packets[0];
+    sender.push_packet(&hevc_info(), first, *key, engine::clock::now());
+    sink.wait_for("the first frame", |e| !Recorder::videos(e).is_empty());
+    // Parameter sets repeated mid-stream, as some encoders send them.
+    let parameter_sets = hevc_parameter_sets(first);
+    sender.push_packet(&hevc_info(), &parameter_sets, false, engine::clock::now());
+    for (n, (key, packet)) in packets.iter().enumerate().skip(1) {
+        sender.push_packet(&hevc_info(), packet, *key, engine::clock::now());
+        sink.wait_for("the frame", |e| Recorder::videos(e).len() > n);
+    }
+    let dropped = receiver.stats().map_or(0, |s| s.dropped_frames);
+    assert_eq!(dropped, 0, "every picture was shown");
+}
+
 #[test]
 fn a_late_joiner_decodes_the_cached_group_and_shows_only_live_frames() {
     if !hevc_available() {

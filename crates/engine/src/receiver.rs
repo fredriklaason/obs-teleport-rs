@@ -1207,8 +1207,13 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     let mut picture = OwnedFrame::new();
     for job in jobs.iter() {
         let mut shown = false;
+        // Decoded, but the decoder holds the picture back for now (opening,
+        // or a packet with no picture): neither shown nor dropped.
+        let mut held = false;
         let mut decode_ns = 0;
-        if job.generation == shared.generation.load(Ordering::Acquire) {
+        // Jobs from an older connection are neither shown nor counted.
+        let current = job.generation == shared.generation.load(Ordering::Acquire);
+        if current {
             let reusable = open.as_ref().is_some_and(|o| {
                 o.generation == job.generation
                     && o.codec == job.codec
@@ -1261,6 +1266,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                         shared.decode_errors.clear(&shared.config.name);
                         ask.decoded();
                         shown = out;
+                        held = !out;
                     }
                     Ok(Err(e)) => {
                         shared
@@ -1284,7 +1290,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         }
         // Later packets reference this one, so it is always decoded; when
         // it is late it is just not shown.
-        if !shared.skip_late(&job, jobs) {
+        if current && !held && !shared.skip_late(&job, jobs) {
             shared.present(job.meta(), decode_ns, shown.then_some(&picture));
         }
     }
