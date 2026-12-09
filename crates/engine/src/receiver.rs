@@ -338,9 +338,19 @@ struct Job {
     data: Vec<u8>,
     /// JPEG only: greyscale alpha, empty for none.
     alpha: Vec<u8>,
+    work: Work,
+}
+
+/// What a [`Job`] asks of its decoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Frame,
     /// H.264/HEVC only, no picture: open the decoder for this stream now,
     /// so the first keyframe does not wait for it.
-    warm_up: bool,
+    WarmUp,
+    /// H.264/HEVC only, no picture: the connection ended, so release the
+    /// decoder and its hardware surfaces until the next stream.
+    Close,
 }
 
 impl Job {
@@ -513,6 +523,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         drop(lock(&shared.newest_jpeg));
         lock(&shared.socket).take();
         shared.sink.clear();
+        close_decoder(shared, &decoders);
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
@@ -789,7 +800,7 @@ fn read_messages(
                     catch_up: video.catch_up,
                     data: video.data,
                     alpha: video.alpha,
-                    warm_up: false,
+                    work: Work::Frame,
                 };
                 // Never wait for busy decoders: drop here and keep reading, so
                 // video does not pile up in socket buffers and the sender's
@@ -1174,15 +1185,32 @@ struct OpenDecoder {
 /// its first packet: a hardware decoder can take a few hundred milliseconds
 /// to open (about 230 ms for NVDEC through VA-API).
 fn warm_up_decoder(shared: &Shared, decoders: &Decoders, generation: u64) {
+    // A full queue means the decoder is already busy with this stream.
+    if let Some(job) = stream_control(shared, generation, Work::WarmUp) {
+        let _ = decoders.stream.try_send(job);
+    }
+}
+
+/// Releases the H.264/HEVC decoder of a connection that ended. Without this
+/// an idle receiver keeps it, and a hardware decoder's GPU surfaces, until
+/// the next H.264/HEVC stream.
+fn close_decoder(shared: &Shared, decoders: &Decoders) {
+    let generation = shared.generation.load(Ordering::Acquire);
+    // Waits behind the ended stream's queued packets, which the decoder
+    // skips; it is gone only if the receiver is stopping.
+    if let Some(job) = stream_control(shared, generation, Work::Close) {
+        let _ = decoders.stream.send(job);
+    }
+}
+
+/// A job without a picture for the H.264/HEVC decoder; `None` when the
+/// stream is not H.264/HEVC.
+fn stream_control(shared: &Shared, generation: u64, work: Work) -> Option<Job> {
     let (codec, extradata) = {
         let stream = lock(&shared.stream);
         (stream.codec, stream.extradata.clone())
     };
-    if !matches!(codec, Codec::H264 | Codec::Hevc) {
-        return;
-    }
-    // A full queue means the decoder is already busy with this stream.
-    let _ = decoders.stream.try_send(Job {
+    matches!(codec, Codec::H264 | Codec::Hevc).then(|| Job {
         generation,
         timestamp_ns: 0,
         arrived: clock::now(),
@@ -1192,8 +1220,8 @@ fn warm_up_decoder(shared: &Shared, decoders: &Decoders, generation: u64) {
         catch_up: true,
         data: Vec::new(),
         alpha: Vec::new(),
-        warm_up: true,
-    });
+        work,
+    })
 }
 
 fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
@@ -1206,6 +1234,12 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     // The sink copies what it is shown, so one frame is reused.
     let mut picture = OwnedFrame::new();
     for job in jobs.iter() {
+        if job.work == Work::Close {
+            open = None;
+            failed_open = None;
+            awaiting_keyframe = true;
+            continue;
+        }
         let mut shown = false;
         // Decoded, but the decoder holds the picture back for now (opening,
         // or a packet with no picture): neither shown nor dropped.
@@ -1219,7 +1253,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                     && o.codec == job.codec
                     && o.extradata == job.extradata
             });
-            if job.warm_up {
+            if job.work == Work::WarmUp {
                 if !reusable {
                     // Close the old decoder before opening the next.
                     drop(open.take());

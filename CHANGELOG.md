@@ -16,6 +16,9 @@
   as repeated parameter sets, as a dropped frame.
 - NV12 frames whose size is even go to the JPEG encoder without a copy of
   their luma: 0.04 ms to prepare a 1440p frame, from 0.11 ms.
+- A receiver releases its H.264/HEVC decoder when the connection ends.
+  It kept it, with a hardware decoder's GPU memory, until the next
+  H.264/HEVC stream.
 
 ## 1.2.0 (2026-12-09)
 
