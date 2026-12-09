@@ -490,6 +490,11 @@ struct SinkState {
     /// Copied as they arrive and converted after the run, so sampling does
     /// not stall the receiver.
     samples: Vec<(u32, OwnedFrame)>,
+    /// `--clip`: consecutive frames kept from `clip_from` on, up to
+    /// `clip_len`, copied the same way.
+    clip_from: u32,
+    clip_len: usize,
+    clip: Vec<OwnedFrame>,
     status: Option<Status>,
 }
 
@@ -518,6 +523,14 @@ impl FrameSink for Sink {
                 let mut copy = OwnedFrame::new();
                 copy.copy_from(frame);
                 state.samples.push((index, copy));
+            }
+            if let Some(index) = index
+                && index >= state.clip_from
+                && state.clip.len() < state.clip_len
+            {
+                let mut copy = OwnedFrame::new();
+                copy.copy_from(frame);
+                state.clip.push(copy);
             }
         }
         if let Some(slow) = self.slow {
@@ -585,20 +598,23 @@ fn cpu_seconds() -> Option<f64> {
     None
 }
 
+/// Runs `scenario`; returns its outcome, the sampled frames and the first
+/// `clip` frames received from a quarter of the way in, as they arrived.
 pub fn run(
     scenario: &Scenario,
     seconds: f64,
     discovery: &Arc<Discovery>,
     link_mbps: Option<f64>,
-) -> (Outcome, Vec<Sample>) {
+    clip: usize,
+) -> (Outcome, Vec<Sample>, Vec<Rgba>) {
     let mut outcome = Outcome {
         seconds,
         ..Outcome::default()
     };
-    match run_inner(scenario, seconds, discovery, link_mbps, &mut outcome) {
-        Ok(samples) => {
+    match run_inner(scenario, seconds, discovery, link_mbps, clip, &mut outcome) {
+        Ok((samples, clip)) => {
             outcome.checks = checks(scenario, &outcome);
-            (outcome, samples)
+            (outcome, samples, clip)
         }
         Err(e) => {
             outcome.checks = vec![Check {
@@ -607,7 +623,7 @@ pub fn run(
                 detail: e.clone(),
             }];
             outcome.error = Some(e);
-            (outcome, Vec::new())
+            (outcome, Vec::new(), Vec::new())
         }
     }
 }
@@ -617,8 +633,9 @@ fn run_inner(
     seconds: f64,
     discovery: &Arc<Discovery>,
     link_mbps: Option<f64>,
+    clip: usize,
     outcome: &mut Outcome,
-) -> Result<Vec<Sample>, String> {
+) -> Result<(Vec<Sample>, Vec<Rgba>), String> {
     let mut pattern = Pattern::new(
         scenario.scene,
         scenario.format,
@@ -656,6 +673,8 @@ fn run_inner(
     let sink = Arc::new(Sink {
         state: Mutex::new(SinkState {
             wanted: sample_indices(total, scenario.fps),
+            clip_from: (total / 4) as u32,
+            clip_len: clip,
             ..SinkState::default()
         }),
         changed: Condvar::new(),
@@ -863,7 +882,12 @@ fn run_inner(
             outcome.alpha_psnr_db.push(alpha);
         }
     }
-    Ok(samples)
+    let clip = state
+        .clip
+        .iter()
+        .filter_map(|copy| pattern::to_rgba(&copy.as_frame_ref()?))
+        .collect();
+    Ok((samples, clip))
 }
 
 /// `pushed[n]` is when packet `n` was pushed.

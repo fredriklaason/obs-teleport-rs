@@ -219,6 +219,23 @@ fn crop(img: &Rgba) -> Rgba {
     }
 }
 
+/// Writes `--clip` frames as `<scenario>/clip/000000.png` onwards, shrunk
+/// like the sampled frames, replacing an earlier clip.
+pub fn write_clip(out: &Path, scenario: &Scenario, clip: &[Rgba]) -> Result<(), String> {
+    let dir = out.join(scenario.name).join("clip");
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    if clip.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (n, frame) in clip.iter().enumerate() {
+        write_png(&dir.join(format!("{n:06}.png")), &shrink(frame))?;
+    }
+    Ok(())
+}
+
 pub fn write_images(
     out: &Path,
     scenario: &Scenario,

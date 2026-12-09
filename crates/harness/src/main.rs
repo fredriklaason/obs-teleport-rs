@@ -46,6 +46,8 @@ struct Args {
     check: bool,
     fail_on_regression: bool,
     list: bool,
+    /// Frames to keep as `<scenario>/clip/*.png`, 0 for none.
+    clip: usize,
 }
 
 /// Child processes that each keep a core busy, stopped on drop. A child
@@ -106,6 +108,7 @@ fn parse() -> Result<Args, String> {
         check: false,
         fail_on_regression: false,
         list: false,
+        clip: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -131,6 +134,11 @@ fn parse() -> Result<Args, String> {
                 );
             }
             "--baseline" => args.baseline = Some(value()?.into()),
+            "--clip" => {
+                args.clip = value()?
+                    .parse()
+                    .map_err(|_| "--clip takes a number of frames".to_string())?;
+            }
             "--check" => args.check = true,
             "--fail-on-regression" => args.fail_on_regression = true,
             "--list" => args.list = true,
@@ -213,7 +221,11 @@ fn main() -> ExitCode {
     let load = Load::start(args.load);
     for s in &scenarios {
         eprintln!("harness: {} ({} s)…", s.name, args.seconds);
-        let (outcome, samples) = scenario::run(s, args.seconds, &discovery, args.link_mbps);
+        let (outcome, samples, clip) =
+            scenario::run(s, args.seconds, &discovery, args.link_mbps, args.clip);
+        if let Err(e) = report::write_clip(&args.out, s, &clip) {
+            eprintln!("harness: clip for {}: {e}", s.name);
+        }
         let images =
             report::write_images(&args.out, s, &samples, &outcome.psnr_db).unwrap_or_else(|e| {
                 eprintln!("harness: images for {}: {e}", s.name);
