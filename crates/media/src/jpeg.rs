@@ -22,7 +22,7 @@ use crate::convert::{self, Scratch, Yuv};
 use crate::crew::Crew;
 use crate::format::{MAX_DIMENSION, PixelFormat};
 use crate::frame::{FrameRef, MAX_PLANES, OwnedFrame, PlaneLayout};
-use crate::strips::{self, Split, Strip};
+use crate::strips::{self, Cuts, Strip};
 
 /// Row alignment of decoded planes.
 const DECODE_ALIGN: usize = 32;
@@ -101,9 +101,10 @@ impl From<turbojpeg::Error> for Error {
     }
 }
 
-/// Most strips a frame is cut into. More cores than this gain little
-/// latency for the wake-ups they cost.
-const MAX_STRIPS: usize = 8;
+/// Most strips a frame is cut into. Measured on 12 performance cores, 12
+/// and 16 strips both beat 8 at the same CPU; strips are claimed one at a
+/// time, so a slow core never holds more than one.
+const MAX_STRIPS: usize = 16;
 
 /// The threads that code strips, or None on a one-core machine (frames are
 /// then coded whole).
@@ -442,7 +443,6 @@ pub struct Decoder {
     /// Reads and checks headers.
     decompressor: Decompressor,
     lanes: Vec<DecodeLane>,
-    split: Split,
     /// Decoded alpha for packed BGRA output.
     alpha: Vec<u8>,
 }
@@ -453,6 +453,8 @@ struct DecodeLane {
     packed: Decompressor,
     /// Into separate planes.
     planes: PlanesDecompressor,
+    /// This lane's strip as a standalone JPEG.
+    jpeg: Vec<u8>,
 }
 
 impl DecodeLane {
@@ -460,6 +462,7 @@ impl DecodeLane {
         Ok(DecodeLane {
             packed: Decompressor::new()?,
             planes: PlanesDecompressor::new()?,
+            jpeg: Vec::new(),
         })
     }
 }
@@ -541,14 +544,24 @@ impl fmt::Debug for Decoder {
     }
 }
 
-/// The JPEGs to decode and the rows each covers: the strips of a stitched
-/// JPEG when the pool runs, else the whole image.
-fn pieces<'a>(jpeg: &'a [u8], height: usize, split: &'a mut Split) -> (Vec<Strip>, Vec<&'a [u8]>) {
-    if crew().is_some() && strips::split(jpeg, split) {
-        let jpegs = split.jpegs.iter().map(Vec::as_slice).collect();
-        return (split.strips.clone(), jpegs);
+/// The rows each piece of `jpeg` covers, and where it cuts: its strips
+/// when it was stitched and the crew runs, else the whole image.
+fn pieces(jpeg: &[u8], height: usize) -> (Vec<Strip>, Option<Cuts>) {
+    match crew().and_then(|_| strips::split(jpeg)) {
+        Some(cuts) => (cuts.strips.clone(), Some(cuts)),
+        None => (vec![Strip { y: 0, rows: height }], None),
     }
-    (vec![Strip { y: 0, rows: height }], vec![jpeg])
+}
+
+/// Piece `k` of `jpeg`: the whole JPEG, or strip `k` written into `buffer`.
+fn piece<'a>(jpeg: &'a [u8], cuts: Option<&Cuts>, k: usize, buffer: &'a mut Vec<u8>) -> &'a [u8] {
+    match cuts {
+        Some(cuts) => {
+            cuts.write(jpeg, k, buffer);
+            buffer
+        }
+        None => jpeg,
+    }
 }
 
 /// Cuts `region` into one run of rows per strip: `rows_of(strip)` rows
@@ -588,16 +601,15 @@ fn run_lanes<T: Send>(
 /// Decodes `jpeg` into interleaved `pixels` (`format`, rows `pitch` apart).
 fn decode_rows(
     lanes: &mut Vec<DecodeLane>,
-    split: &mut Split,
     jpeg: &[u8],
     pixels: &mut [u8],
     (width, height, pitch): (usize, usize, usize),
     format: turbojpeg::PixelFormat,
 ) -> Result<(), Error> {
-    let (strips, jpegs) = pieces(jpeg, height, split);
+    let (strips, cuts) = pieces(jpeg, height);
     let runs = cut(pixels, pitch, &strips, |s| s.rows);
-    let work: Vec<_> = strips.into_iter().zip(runs).zip(jpegs).collect();
-    run_lanes(lanes, work, |lane, ((strip, run), jpeg)| {
+    let work: Vec<_> = strips.into_iter().zip(runs).enumerate().collect();
+    run_lanes(lanes, work, |lane, (k, (strip, run))| {
         let image = Image {
             pixels: run,
             width,
@@ -605,7 +617,8 @@ fn decode_rows(
             height: strip.rows,
             format,
         };
-        lane.packed.decompress(jpeg, image)?;
+        let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
+        lane.packed.decompress(data, image)?;
         Ok(())
     })
 }
@@ -613,7 +626,6 @@ fn decode_rows(
 /// Decodes `jpeg` into the planes of `pixels` laid out by [`yuv_layout`].
 fn decode_planes(
     lanes: &mut Vec<DecodeLane>,
-    split: &mut Split,
     jpeg: &[u8],
     pixels: &mut [u8],
     height: usize,
@@ -625,7 +637,7 @@ fn decode_planes(
     } else {
         (3, subsamp.height())
     };
-    let (strips, jpegs) = pieces(jpeg, height, split);
+    let (strips, cuts) = pieces(jpeg, height);
     // Planes lie back to back: cut the buffer at each plane's offset.
     let mut regions = Vec::with_capacity(planes);
     let mut rest = pixels;
@@ -644,11 +656,12 @@ fn decode_planes(
         }
     }
     let strides = [layout[0].linesize, layout[1].linesize, layout[2].linesize];
-    let work: Vec<_> = strips.into_iter().zip(runs).zip(jpegs).collect();
-    run_lanes(lanes, work, |lane, ((strip, mut planes), jpeg)| {
+    let work: Vec<_> = strips.into_iter().zip(runs).enumerate().collect();
+    run_lanes(lanes, work, |lane, (k, (strip, mut planes))| {
         let luma = strip.rows.next_multiple_of(chroma_down);
         let rows = [luma, luma / chroma_down, luma / chroma_down];
-        lane.planes.decode(jpeg, &mut planes, strides, rows)
+        let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
+        lane.planes.decode(data, &mut planes, strides, rows)
     })
 }
 
@@ -657,7 +670,6 @@ impl Decoder {
         Ok(Decoder {
             decompressor: Decompressor::new()?,
             lanes: Vec::new(),
-            split: Split::default(),
             alpha: Vec::new(),
         })
     }
@@ -711,22 +723,10 @@ impl Decoder {
         }
         let (w, h) = (width as usize, height as usize);
         let mut layout = out.layout();
-        let Decoder {
-            lanes,
-            split,
-            alpha,
-            ..
-        } = self;
+        let Decoder { lanes, alpha, .. } = self;
         if format == PixelFormat::Bgrx {
             alpha.resize(w * h, 0);
-            decode_rows(
-                lanes,
-                split,
-                jpeg,
-                alpha,
-                (w, h, w),
-                turbojpeg::PixelFormat::GRAY,
-            )?;
+            decode_rows(lanes, jpeg, alpha, (w, h, w), turbojpeg::PixelFormat::GRAY)?;
             let pitch = layout[0].linesize;
             let pixels = out.prepare(with_alpha, width, height, layout, 0);
             for y in 0..h {
@@ -758,7 +758,6 @@ impl Decoder {
         let pixels = out.prepare(with_alpha, width, height, layout, offset + pitch * h);
         decode_rows(
             lanes,
-            split,
             jpeg,
             &mut pixels[offset..offset + pitch * h],
             (w, h, pitch),
@@ -797,7 +796,7 @@ impl Decoder {
         };
         // Both dimensions are at most MAX_DIMENSION, so they fit in u32.
         let (frame_width, frame_height) = (width as u32, height as u32);
-        let Decoder { lanes, split, .. } = self;
+        let Decoder { lanes, .. } = self;
 
         if format == PixelFormat::Bgrx {
             let pitch = (width * 4).next_multiple_of(DECODE_ALIGN);
@@ -809,7 +808,6 @@ impl Decoder {
             let pixels = out.prepare(format, frame_width, frame_height, layout, pitch * height);
             return decode_rows(
                 lanes,
-                split,
                 jpeg,
                 pixels,
                 (width, height, pitch),
@@ -821,7 +819,7 @@ impl Decoder {
         let len = turbojpeg::yuv_pixels_len(width, DECODE_ALIGN, height, subsamp)?;
         let layout = yuv_layout(width, height, subsamp);
         let pixels = out.prepare(format, frame_width, frame_height, layout, len);
-        decode_planes(lanes, split, jpeg, pixels, height, subsamp, &layout)
+        decode_planes(lanes, jpeg, pixels, height, subsamp, &layout)
     }
 }
 

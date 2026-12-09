@@ -730,6 +730,7 @@ version = "1.0.0"
 dependencies = [
  "bindgen",
  "libloading 0.8.9",
+ "memchr",
  "turbojpeg",
 ]
 

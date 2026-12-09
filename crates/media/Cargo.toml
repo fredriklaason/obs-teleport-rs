@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 libloading = "0.8"
+memchr = "2"
 # Static libjpeg-turbo built from source (needs cmake; nasm on x86_64), never a system copy.
 turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "require-simd"] }
 

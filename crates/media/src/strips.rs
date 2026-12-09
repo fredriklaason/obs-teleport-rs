@@ -160,68 +160,81 @@ pub(crate) fn stitch(parts: &[&[u8]], interval: u16, height: usize, out: &mut Ve
     true
 }
 
-/// A stitched JPEG cut back into strip JPEGs.
-#[derive(Debug, Default)]
-pub(crate) struct Split {
+/// Where a stitched JPEG cuts into strips.
+#[derive(Debug)]
+pub(crate) struct Cuts {
     pub strips: Vec<Strip>,
-    /// One standalone JPEG per strip.
-    pub jpegs: Vec<Vec<u8>>,
+    /// Each strip's entropy-coded data in the JPEG.
+    data: Vec<(usize, usize)>,
+    /// End of the header (after the SOS segment).
+    header_end: usize,
+    height_at: usize,
 }
 
-/// Cuts `jpeg` at its restart markers into one JPEG per strip, when its
-/// restart interval is a whole number of MCU rows and the markers match.
-/// False for a JPEG to decode whole.
-pub(crate) fn split(jpeg: &[u8], out: &mut Split) -> bool {
-    out.strips.clear();
-    let Some(l) = layout(jpeg) else {
-        return false;
-    };
-    let Some((_, interval)) = l.restart else {
-        return false;
-    };
+impl Cuts {
+    /// Writes strip `k` of `jpeg` as a standalone JPEG into `out`.
+    pub(crate) fn write(&self, jpeg: &[u8], k: usize, out: &mut Vec<u8>) {
+        let (start, end) = self.data[k];
+        out.clear();
+        out.reserve(self.header_end + (end - start) + 2);
+        out.extend_from_slice(&jpeg[..self.header_end]);
+        let rows = self.strips[k].rows as u16;
+        out[self.height_at..self.height_at + 2].copy_from_slice(&rows.to_be_bytes());
+        out.extend_from_slice(&jpeg[start..end]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+    }
+}
+
+/// Finds where `jpeg` cuts into strips, when its restart interval is a whole
+/// number of MCU rows and its restart markers match. None for a JPEG to
+/// decode whole.
+pub(crate) fn split(jpeg: &[u8]) -> Option<Cuts> {
+    let l = layout(jpeg)?;
+    let (_, interval) = l.restart?;
     let per_row = l.width.div_ceil(l.mcu.0).max(1);
     let interval = usize::from(interval);
     if interval == 0 || !interval.is_multiple_of(per_row) {
-        return false;
+        return None;
     }
     let strip_rows = interval / per_row * l.mcu.1;
     let count = l.height.div_ceil(strip_rows);
     if count < 2 {
-        return false;
+        return None;
     }
     // Entropy-coded data never holds FF followed by D0..D7 except as a
     // restart marker (data FF bytes are stuffed as FF 00).
-    let data = &jpeg[l.sos.1..l.eoi];
-    let mut bounds = vec![0];
-    let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == 0xFF && (0xD0..=0xD7).contains(&data[i + 1]) {
-            if data[i + 1] != 0xD0 + ((bounds.len() - 1) % 8) as u8 {
-                return false;
+    let (begin, eoi) = (l.sos.1, l.eoi);
+    let mut data = Vec::with_capacity(count);
+    let mut start = begin;
+    for at in memchr::memchr_iter(0xFF, &jpeg[begin..eoi]).map(|i| begin + i) {
+        let Some(&next) = jpeg.get(at + 1) else { break };
+        if (0xD0..=0xD7).contains(&next) {
+            if next != 0xD0 + (data.len() % 8) as u8 {
+                return None;
             }
-            bounds.push(i + 2);
-            i += 2;
-        } else {
-            i += 1;
+            data.push((start, at));
+            start = at + 2;
         }
     }
-    if bounds.len() != count {
-        return false;
+    data.push((start, eoi));
+    if data.len() != count {
+        return None;
     }
-    bounds.push(data.len() + 2);
-    out.jpegs.resize_with(count, Vec::new);
-    for (k, jpeg_out) in out.jpegs.iter_mut().enumerate() {
-        let y = k * strip_rows;
-        let rows = strip_rows.min(l.height - y);
-        out.strips.push(Strip { y, rows });
-        jpeg_out.clear();
-        jpeg_out.extend_from_slice(&jpeg[..l.sos.1]);
-        jpeg_out[l.height_at..l.height_at + 2].copy_from_slice(&(rows as u16).to_be_bytes());
-        // Each segment but the last ends with the next restart marker.
-        jpeg_out.extend_from_slice(&data[bounds[k]..bounds[k + 1] - 2]);
-        jpeg_out.extend_from_slice(&[0xFF, 0xD9]);
-    }
-    true
+    let strips = (0..count)
+        .map(|k| {
+            let y = k * strip_rows;
+            Strip {
+                y,
+                rows: strip_rows.min(l.height - y),
+            }
+        })
+        .collect();
+    Some(Cuts {
+        strips,
+        data,
+        header_end: l.sos.1,
+        height_at: l.height_at,
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_jpeg_without_restarts_is_decoded_whole() {
-        assert!(!split(&[0xFF, 0xD8, 0xFF, 0xD9], &mut Split::default()));
-        assert!(!split(b"not a jpeg", &mut Split::default()));
+        assert!(split(&[0xFF, 0xD8, 0xFF, 0xD9]).is_none());
+        assert!(split(b"not a jpeg").is_none());
     }
 }
