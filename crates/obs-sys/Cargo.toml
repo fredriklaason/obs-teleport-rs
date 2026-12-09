@@ -1,0 +1,11 @@
+[package]
+name = "obs-sys"
+description = "Raw bindings to libobs, generated from the vendored OBS 32.0.0 headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "obs"
+
+[build-dependencies]
+bindgen = "0.73"

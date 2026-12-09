@@ -1,0 +1,22 @@
+# Releasing
+
+1. Move the `## Unreleased` entries in `CHANGELOG.md` under a
+   `## <version> (<date>)` heading and set `version` in the root
+   `Cargo.toml` to the same number. The protocol version is separate and
+   changes only with the wire format.
+2. Run the checks: `cargo fmt --all --check`, `cargo clippy --workspace
+   --all-targets -- -D warnings`, `cargo test --workspace` and
+   `cargo xtask smoke`.
+3. Commit, then tag and push: `git tag v<version> && git push origin
+   v<version>`.
+4. The `release` workflow builds the five packages, installs each one,
+   smokes the installed plugin in OBS's libobs on macOS, Windows x64 and
+   Linux x86_64, uninstalls, and drafts a GitHub release with the packages,
+   `SHA256SUMS` and the CHANGELOG section as notes.
+5. Try the draft's packages in OBS on at least one system, then publish the
+   draft.
+
+To test packaging without a tag, run the workflow by hand (Actions →
+release → Run workflow); it stops before drafting a release.
+
+Signing is not set up; see [SIGNING.md](SIGNING.md).

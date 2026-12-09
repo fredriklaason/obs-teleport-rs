@@ -1,0 +1,23 @@
+//! Sender and receiver engines (docs/DESIGN.md §5–§8). Talks to OBS only through the
+//! [`FrameSink`] trait and plain data, and logs through the `log` facade;
+//! never imports the `obs` crate.
+
+pub mod clock;
+pub mod discovery;
+pub mod receiver;
+pub mod sender;
+pub mod stats;
+mod util;
+
+pub use discovery::{Announcer, Discovery, Interface, Peer, interfaces};
+pub use receiver::{
+    AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target, playing_track,
+};
+pub use sender::{ReceiverInfo, Sender, SenderConfig};
+pub use stats::Stats;
+
+/// Re-exported so the plugin builds frames and colour data without its own
+/// dependency on these crates' versions.
+pub use media;
+pub use proto;
+pub use proto::pairing::PairingCode;

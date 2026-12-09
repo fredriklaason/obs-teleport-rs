@@ -1,0 +1,81 @@
+//! Safe layer over libobs.
+//!
+//! Rules this crate owns (docs/DESIGN.md §9):
+//! - Panics never unwind into OBS: every trampoline runs inside [`guard`].
+//! - An OBS callback context is a `Box<T>` created in `create` and dropped in
+//!   `destroy`; callbacks only ever see `&T`, so `T` does its own locking.
+//! - Registered types carry their display name as OBS `type_data` and filter
+//!   kinds as const generics, so there is no global state beyond the module
+//!   pointer OBS hands us.
+
+mod data;
+mod encoder;
+mod filter;
+mod frame;
+pub mod frontend;
+mod guard;
+mod log;
+mod module;
+mod output;
+mod properties;
+mod signal;
+mod source;
+mod view;
+
+use std::ffi::{CStr, CString, c_char};
+
+pub use data::{Data, DataRef};
+pub use encoder::{
+    EncodedOutput, EncoderHandle, EncoderType, Packet, RawAudioTap, main_video_trc,
+    register_encoded_output, video_encoder_types,
+};
+pub use filter::{Filter, FilterKind, ViewFilter, register_filter, register_view_filter};
+pub use frame::{
+    AudioFormat, AudioFrame, AudioInfo, ColorParams, VideoFormat, VideoFrame, VideoOutputInfo,
+};
+pub use guard::guard;
+pub use log::{Level, log};
+pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
+pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
+pub use properties::{InfoKind, Properties, PropertiesView, Property, PropertyView, TextKind};
+pub use signal::GlobalSignal;
+pub use source::{
+    InputSource, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut, register_input,
+    register_settings_source,
+};
+pub use view::{CanvasHandle, CanvasInfo, RawVideoTap, VideoRef, View, extra_canvases};
+
+#[doc(hidden)]
+pub use obs_sys as sys;
+
+/// Runtime OBS version as `(major, minor, patch)`.
+pub fn version_parts(v: u32) -> (u32, u32, u32) {
+    (v >> 24, (v >> 16) & 0xff, v & 0xffff)
+}
+
+/// OBS's monotonic clock in nanoseconds (`os_gettime_ns`), the domain of every
+/// OBS frame and audio timestamp.
+pub fn os_gettime_ns() -> u64 {
+    // SAFETY: no preconditions.
+    unsafe { sys::os_gettime_ns() }
+}
+
+/// `s` as a C string for OBS, dropping interior NULs.
+pub(crate) fn cstring(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|e| {
+        let mut bytes = e.into_vec();
+        bytes.retain(|&b| b != 0);
+        CString::new(bytes).expect("NULs removed")
+    })
+}
+
+/// Copies a string OBS returned; "" for NULL.
+pub(crate) fn string_from_ptr(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: OBS returns NUL-terminated strings that outlive this call.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}

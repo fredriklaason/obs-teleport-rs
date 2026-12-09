@@ -1,0 +1,127 @@
+//! The clock estimator against a simulated remote clock with skew, drift and
+//! asymmetric network jitter.
+
+use proto::clock::{ClockEstimator, Exchange, MAX_SLEW_PER_SECOND};
+
+const MS: u64 = 1_000_000;
+
+/// A remote clock `skew` ns ahead of ours, drifting by `drift_ppm`.
+struct Remote {
+    skew: i64,
+    drift_ppm: f64,
+}
+
+impl Remote {
+    fn at(&self, local: u64) -> u64 {
+        (local as f64 + self.skew as f64 + local as f64 * self.drift_ppm * 1e-6) as u64
+    }
+    fn offset(&self, local: u64) -> i64 {
+        self.at(local) as i64 - local as i64
+    }
+}
+
+/// Deterministic pseudo-random delays in 0..max_ns.
+struct Jitter(u64);
+
+impl Jitter {
+    fn next(&mut self, max_ns: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % max_ns
+    }
+}
+
+/// Runs `seconds` of pings every 500 ms and returns the worst error after
+/// `settle_s` and the largest change of handed-out offset per second of local
+/// time.
+fn simulate(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (f64, f64) {
+    let mut clock = ClockEstimator::new();
+    let mut jitter = Jitter(7);
+    let start = 10_000 * MS;
+    let mut worst_error = 0.0f64;
+    let mut worst_step = 0.0f64;
+    let mut last: Option<(i64, u64)> = None;
+    for i in 0..seconds * 2 {
+        let t1 = start + i * 500 * MS;
+        // Base one-way delay 0.3 ms plus asymmetric jitter.
+        let there = 300_000 + jitter.next(jitter_ms * MS);
+        let back = 300_000 + jitter.next(jitter_ms * MS);
+        let t2 = remote.at(t1 + there);
+        let t3 = t2 + 50_000;
+        let t4 = t1 + there + 50_000 + back;
+        clock.add(Exchange { t1, t2, t3, t4 });
+
+        let offset = clock.offset_at(t4).expect("an estimate after one exchange");
+        if let Some((last_offset, last_t4)) = last {
+            let seconds = (t4 - last_t4) as f64 / 1e9;
+            worst_step = worst_step.max((offset - last_offset).abs() as f64 / seconds);
+        }
+        last = Some((offset, t4));
+        if t4 >= start + settle_s * 1_000 * MS {
+            let error = (offset - remote.offset(t4)).abs() as f64;
+            worst_error = worst_error.max(error);
+        }
+    }
+    (worst_error, worst_step)
+}
+
+#[test]
+fn a_fixed_skew_is_found_within_a_millisecond() {
+    let remote = Remote {
+        skew: 5_000_000_000,
+        drift_ppm: 0.0,
+    };
+    let (error, _) = simulate(&remote, 3, 20, 1);
+    assert!(error < MS as f64, "error {error} ns");
+}
+
+#[test]
+fn drift_and_jitter_stay_within_a_millisecond() {
+    let remote = Remote {
+        skew: -2_000_000_000,
+        drift_ppm: 80.0,
+    };
+    // LAN jitter of a few milliseconds; quartz drift of tens of ppm.
+    let (error, _) = simulate(&remote, 2, 120, 10);
+    assert!(error < MS as f64, "error {error} ns");
+}
+
+#[test]
+fn the_offset_never_moves_faster_than_the_slew_limit() {
+    let remote = Remote {
+        skew: 1_000_000_000,
+        drift_ppm: 80.0,
+    };
+    let (_, step) = simulate(&remote, 20, 60, 0);
+    // Rounding to whole nanoseconds adds at most 2 ns per interval.
+    let limit = 1e9 * MAX_SLEW_PER_SECOND + 4.0;
+    assert!(step <= limit, "step {step} ns over limit {limit}");
+}
+
+#[test]
+fn inconsistent_exchanges_are_ignored() {
+    let mut clock = ClockEstimator::new();
+    clock.add(Exchange {
+        t1: 100,
+        t2: 50,
+        t3: 500,
+        t4: 200,
+    });
+    assert_eq!(clock.offset_at(300), None);
+}
+
+#[test]
+fn remote_timestamps_map_onto_the_local_clock() {
+    let mut clock = ClockEstimator::new();
+    // Remote is 1 s ahead; symmetric 1 ms each way.
+    clock.add(Exchange {
+        t1: 10 * MS,
+        t2: 1_011 * MS,
+        t3: 1_011 * MS,
+        t4: 12 * MS,
+    });
+    assert_eq!(clock.to_local(1_500 * MS, 12 * MS), Some(500 * MS));
+    assert_eq!(clock.rtt_ns(), Some(2 * MS));
+}

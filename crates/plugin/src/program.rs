@@ -1,0 +1,540 @@
+//! Tools → Teleport RS: senders for the main canvas (program) and for any
+//! extra canvas the user ticks, such as a vertical one (docs/DESIGN.md §6).
+//!
+//! Each sent canvas is a [`Route`]: one sender, a raw output for JPEG, an
+//! encoded output for H.264/HEVC, and raw taps on the chosen audio mixes. An
+//! output captures only while its route has a receiver; while it captures,
+//! OBS locks its output settings (the dialog's warning says so).
+
+use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+
+use engine::SenderConfig;
+use engine::proto::{Codec, VideoInfo};
+use obs::{
+    CanvasHandle, DataRef, EncodedOutput, InfoKind, Level, OutputHandle, OutputRef, Packet,
+    Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat, VideoFrame,
+    VideoRef,
+};
+
+use crate::bridge;
+use crate::encoding::{self, Encoding};
+use crate::sender::{self, Slot};
+
+pub const RAW_OUTPUT_ID: &CStr = c"obs-teleport-rs-output";
+pub const ENCODED_OUTPUT_ID: &CStr = c"obs-teleport-rs-encoded-output";
+pub const SETTINGS_ID: &CStr = c"obs-teleport-rs-settings";
+
+const ENABLED: &CStr = c"enabled";
+const ENABLED_WARNING: &CStr = c"enabled-warning";
+const RECEIVERS: &CStr = c"receivers";
+const TRACKS: [&CStr; 6] = [
+    c"track-1", c"track-2", c"track-3", c"track-4", c"track-5", c"track-6",
+];
+const CANVASES: &CStr = c"canvases";
+/// Route key and output name of the main canvas.
+const PROGRAM: &str = "program";
+
+/// Settings key of the "send this canvas" box.
+fn canvas_key(uuid: &str) -> CString {
+    CString::new(format!("canvas-{uuid}")).unwrap_or_default()
+}
+
+/// The mixes ticked in the settings, as `SenderConfig::audio_tracks` bits.
+fn audio_tracks(settings: DataRef<'_>) -> u8 {
+    TRACKS
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| settings.bool(key))
+        .fold(0, |bits, (i, _)| bits | 1 << i)
+}
+
+/// What a route owns in OBS. Released by [`Route::close`] on the apply
+/// thread, never by an output callback that holds the last `Arc<Route>`:
+/// destroying an output waits for its end thread, which may wait for the
+/// callback.
+struct Parts {
+    // Held for their drop, which destroys the outputs.
+    _raw: OutputHandle,
+    _encoded: OutputHandle,
+    /// Declared last so it drops last: an output's end thread still uses
+    /// the canvas's video until `obs_output_destroy` has joined it.
+    canvas: Option<CanvasHandle>,
+}
+
+/// One sent canvas.
+struct Route {
+    key: String,
+    parts: Mutex<Option<Parts>>,
+    /// The outputs in `parts`, valid until `close`.
+    raw: OutputRef,
+    encoded: OutputRef,
+    /// Whether we asked each output to capture. OBS's `active` stays true
+    /// until a stop's end thread finishes, so it cannot tell a restart is
+    /// needed.
+    raw_capturing: Arc<AtomicBool>,
+    encoded_capturing: Arc<AtomicBool>,
+    sender: Slot,
+    /// What the encoded output encodes with on its next start.
+    encoding: Mutex<Option<Encoding>>,
+    /// The encoded stream's description, from its last start.
+    stream: Mutex<Option<VideoInfo>>,
+    audio: Mutex<Vec<RawAudioTap>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Route {
+    fn new(key: &str, canvas: Option<CanvasHandle>) -> Option<Arc<Route>> {
+        let name = CString::new(key).ok()?;
+        let raw = OutputHandle::create(RAW_OUTPUT_ID, &name)?;
+        let encoded = OutputHandle::create(ENCODED_OUTPUT_ID, &name)?;
+        Some(Arc::new(Route {
+            key: key.to_owned(),
+            raw: raw.output(),
+            encoded: encoded.output(),
+            parts: Mutex::new(Some(Parts {
+                _raw: raw,
+                _encoded: encoded,
+                canvas,
+            })),
+            raw_capturing: Arc::new(AtomicBool::new(false)),
+            encoded_capturing: Arc::new(AtomicBool::new(false)),
+            sender: Slot::new(),
+            encoding: Mutex::new(None),
+            stream: Mutex::new(None),
+            audio: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// The canvas's current video, or OBS's main video; `None` once closed.
+    /// Read it before each start: a video reset replaces it.
+    fn video(&self) -> Option<VideoRef> {
+        match lock(&self.parts).as_ref()?.canvas.as_ref() {
+            Some(canvas) => canvas.video(),
+            None => VideoRef::main(),
+        }
+    }
+
+    /// Starts, restarts or stops the sender; `None` stops.
+    fn apply(self: &Arc<Self>, config: Option<SenderConfig>, encoding: Option<Encoding>) {
+        let codec = config.as_ref().map_or(Codec::Jpeg, |c| c.codec);
+        // A new encoder or bitrate needs the output restarted: drop the
+        // receivers, which reconnect to the restarted sender.
+        let changed = {
+            let mut current = lock(&self.encoding);
+            let changed = *current != encoding;
+            *current = encoding;
+            changed
+        };
+        if changed {
+            self.stop();
+        }
+        let ((output, capturing), (idle, idle_capturing)) = if codec == Codec::Jpeg {
+            (
+                (self.raw, self.raw_capturing.clone()),
+                (self.encoded, &self.encoded_capturing),
+            )
+        } else {
+            (
+                (self.encoded, self.encoded_capturing.clone()),
+                (self.raw, &self.raw_capturing),
+            )
+        };
+        capture(&self.key, idle, idle_capturing, false);
+        let key = self.key.clone();
+        let callback_capturing = capturing.clone();
+        let stopped = self.sender.set(config, move |receivers| {
+            capture(&key, output, &callback_capturing, receivers > 0);
+        });
+        // The old sender's receivers are gone and its callback is silent; the
+        // new sender starts capture again when a receiver connects.
+        if stopped {
+            capture(&self.key, output, &capturing, false);
+        }
+    }
+
+    fn stop(&self) {
+        self.sender.set(None, |_| {});
+        capture(&self.key, self.raw, &self.raw_capturing, false);
+        capture(&self.key, self.encoded, &self.encoded_capturing, false);
+    }
+
+    /// Stops and releases the outputs, then the canvas, on this thread.
+    /// After this the route only drops plain memory, wherever its last
+    /// `Arc` goes.
+    fn close(&self) {
+        self.stop();
+        let parts = lock(&self.parts).take();
+        drop(parts);
+        // The outputs are gone, so no stop callback will remove the taps.
+        self.stop_audio();
+    }
+
+    /// Taps every mix the sender sends.
+    fn start_audio(self: &Arc<Self>) {
+        let tracks = self.sender.config().map_or(0, |c| c.audio_tracks);
+        let mut taps = Vec::new();
+        for mix in 0..TRACKS.len() {
+            if tracks & (1 << mix) == 0 {
+                continue;
+            }
+            let route = Arc::downgrade(self);
+            if let Some(tap) = RawAudioTap::new(mix, move |audio| {
+                if let Some(route) = route.upgrade() {
+                    route
+                        .sender
+                        .with(|s| sender::push_audio(s, mix as u8, audio));
+                }
+            }) {
+                taps.push(tap);
+            }
+        }
+        let old = std::mem::replace(&mut *lock(&self.audio), taps);
+        drop(old);
+    }
+
+    fn stop_audio(&self) {
+        // Dropped outside the lock: removing a tap waits for its callback.
+        let taps = std::mem::take(&mut *lock(&self.audio));
+        drop(taps);
+    }
+}
+
+/// Starts or stops `output`'s capture. `capturing` records our request, so a
+/// receiver that arrives while a stop is still finishing restarts capture:
+/// `obs_output_start` waits for the stop.
+fn capture(key: &str, output: OutputRef, capturing: &AtomicBool, on: bool) {
+    if on {
+        if !capturing.swap(true, Ordering::AcqRel) && !output.start() {
+            capturing.store(false, Ordering::Release);
+            obs::log!(Level::Warning, "{key}: output could not start");
+        }
+    } else {
+        capturing.store(false, Ordering::Release);
+        output.stop();
+    }
+}
+
+/// Every route, program first. Outputs find theirs by name.
+static ROUTES: Mutex<Vec<Arc<Route>>> = Mutex::new(Vec::new());
+
+fn route(output: OutputRef) -> Option<Arc<Route>> {
+    let name = output.name();
+    lock(&ROUTES).iter().find(|r| r.key == name).cloned()
+}
+
+/// Serializes `apply`: the dialog calls it on the UI thread, canvas signals
+/// on the canvas-watch thread.
+static APPLY: Mutex<()> = Mutex::new(());
+
+/// Starts, restarts or stops every route for these settings: the program,
+/// and each extra canvas that is ticked and exists.
+pub fn apply(settings: DataRef<'_>) {
+    let _serial = lock(&APPLY);
+    let enabled = settings.bool(ENABLED);
+    let codec = encoding::codec(settings);
+    let tracks = audio_tracks(settings);
+    let base = enabled
+        .then(|| sender::sender_config(settings, codec, true, tracks))
+        .flatten();
+    let encoding = encoding::encoding(settings);
+
+    let mut wanted: Vec<(String, Option<CanvasHandle>, Option<SenderConfig>)> =
+        vec![(PROGRAM.to_owned(), None, base.clone())];
+    for canvas in obs::extra_canvases() {
+        if !settings.bool(&canvas_key(&canvas.uuid)) {
+            continue;
+        }
+        let config = base.clone().map(|mut c| {
+            c.id = format!("{}-{}", c.id, canvas.uuid);
+            c.name = format!("{} ({})", c.name, canvas.name);
+            // A fixed port belongs to the program sender.
+            c.port = 0;
+            c
+        });
+        wanted.push((
+            canvas.uuid.clone(),
+            CanvasHandle::by_uuid(&canvas.uuid),
+            config,
+        ));
+    }
+
+    // Stop routes no longer wanted, outside the routes lock.
+    let removed: Vec<Arc<Route>> = {
+        let mut routes = lock(&ROUTES);
+        let (keep, removed) = std::mem::take(&mut *routes)
+            .into_iter()
+            .partition(|r| wanted.iter().any(|(key, ..)| *key == r.key));
+        *routes = keep;
+        removed
+    };
+    for route in removed {
+        route.close();
+    }
+
+    for (key, canvas, config) in wanted {
+        let existing = lock(&ROUTES).iter().find(|r| r.key == key).cloned();
+        let route = match existing {
+            Some(route) => route,
+            None => {
+                if key != PROGRAM && canvas.is_none() {
+                    continue;
+                }
+                let Some(route) = Route::new(&key, canvas) else {
+                    obs::log!(Level::Error, "{key}: could not create the outputs");
+                    continue;
+                };
+                lock(&ROUTES).push(route.clone());
+                route
+            }
+        };
+        let encoding = encoding.clone().filter(|_| config.is_some());
+        route.apply(config, encoding);
+    }
+}
+
+/// Stops every route and releases the outputs. Call at `EXIT` or unload.
+pub fn shutdown() {
+    let routes = std::mem::take(&mut *lock(&ROUTES));
+    for route in &routes {
+        route.close();
+    }
+    drop(routes);
+}
+
+/// The receivers of every route, for the dialog.
+fn receivers_text() -> String {
+    let routes = lock(&ROUTES).clone();
+    let texts: Vec<String> = routes.iter().map(|r| r.sender.receivers_text()).collect();
+    if texts.is_empty() {
+        "Not sending.".into()
+    } else {
+        texts.join("\n")
+    }
+}
+
+/// Raw frames for JPEG. Video only: audio comes from the route's taps.
+pub struct RawCanvasOutput {
+    output: OutputRef,
+    route: OnceLock<Weak<Route>>,
+}
+
+impl RawCanvasOutput {
+    fn route(&self) -> Option<Arc<Route>> {
+        self.route
+            .get_or_init(|| {
+                route(self.output)
+                    .as_ref()
+                    .map_or_else(Weak::new, Arc::downgrade)
+            })
+            .upgrade()
+    }
+}
+
+impl RawOutput for RawCanvasOutput {
+    const ID: &'static CStr = RAW_OUTPUT_ID;
+    const NAME: &'static CStr = c"Teleport RS";
+    const AUDIO: bool = false;
+
+    fn create(_settings: DataRef<'_>, output: OutputRef) -> Self {
+        RawCanvasOutput {
+            output,
+            route: OnceLock::new(),
+        }
+    }
+
+    fn start(&self) -> bool {
+        let Some(route) = self.route() else {
+            return false;
+        };
+        // On every start: a video reset (resolution change, canvas reset)
+        // frees the video this output was given before.
+        let Some(video) = route.video() else {
+            return false;
+        };
+        self.output.set_video(video);
+        if !self.output.can_begin_data_capture() {
+            return false;
+        }
+        // Set on every start, at the current size: OBS keeps a conversion's
+        // size, and the output size may have changed since the last capture.
+        // Formats the JPEG path cannot read (10-bit, alpha) become I420.
+        let format = self
+            .output
+            .native_video_format()
+            .filter(|format| bridge::pixel_format(*format).is_some())
+            .unwrap_or(VideoFormat::I420);
+        self.output.set_video_conversion(format);
+        route.start_audio();
+        if self.output.begin_data_capture() {
+            return true;
+        }
+        route.stop_audio();
+        false
+    }
+
+    fn stop(&self, _ts: u64) {
+        self.output.end_data_capture();
+        if let Some(route) = self.route() {
+            route.stop_audio();
+        }
+    }
+
+    fn raw_video(&self, frame: &VideoFrame<'_>) {
+        if let Some(route) = self.route() {
+            route.sender.with(|s| sender::push_video(s, frame));
+        }
+    }
+}
+
+/// H.264/HEVC from an OBS encoder on the route's video.
+pub struct EncodedCanvasOutput {
+    output: OutputRef,
+    route: OnceLock<Weak<Route>>,
+}
+
+impl EncodedCanvasOutput {
+    fn route(&self) -> Option<Arc<Route>> {
+        self.route
+            .get_or_init(|| {
+                route(self.output)
+                    .as_ref()
+                    .map_or_else(Weak::new, Arc::downgrade)
+            })
+            .upgrade()
+    }
+}
+
+impl EncodedOutput for EncodedCanvasOutput {
+    const ID: &'static CStr = ENCODED_OUTPUT_ID;
+    const NAME: &'static CStr = c"Teleport RS (encoded)";
+
+    fn create(output: OutputRef) -> Self {
+        EncodedCanvasOutput {
+            output,
+            route: OnceLock::new(),
+        }
+    }
+
+    fn start(&self) -> bool {
+        let Some(route) = self.route() else {
+            return false;
+        };
+        let Some(encoding) = lock(&route.encoding).clone() else {
+            return false;
+        };
+        let Some(video) = route.video() else {
+            return false;
+        };
+        let Some(info) = encoding::start_encoder(self.output, &encoding, video) else {
+            return false;
+        };
+        *lock(&route.stream) = Some(info);
+        route.start_audio();
+        if self.output.begin_data_capture() {
+            return true;
+        }
+        route.stop_audio();
+        false
+    }
+
+    fn stop(&self, _ts: u64) {
+        self.output.end_data_capture();
+        if let Some(route) = self.route() {
+            route.stop_audio();
+        }
+    }
+
+    fn encoded_packet(&self, packet: &Packet<'_>) {
+        let Some(route) = self.route() else {
+            return;
+        };
+        // The encoder's parameter sets may appear only with its first
+        // keyframe (VideoToolbox, NVENC): read them until we have them.
+        let video = {
+            let mut stream = lock(&route.stream);
+            let Some(info) = stream.as_mut() else {
+                return;
+            };
+            if packet.keyframe
+                && info.extradata.is_empty()
+                && let Some(extradata) = self.output.video_extra_data()
+            {
+                info.extradata = extradata;
+            }
+            info.clone()
+        };
+        route.sender.with(|s| {
+            s.push_packet(&video, packet.data, packet.keyframe, packet.timestamp_ns);
+        });
+    }
+}
+
+/// Holds the program sender's settings for Tools → Teleport RS.
+pub struct SettingsDialog;
+
+impl SettingsSource for SettingsDialog {
+    const ID: &'static CStr = SETTINGS_ID;
+    const NAME: &'static CStr = c"Teleport RS";
+
+    fn create(_settings: DataRef<'_>, _source: SourceRef) -> Self {
+        SettingsDialog
+    }
+
+    fn update(&self, settings: DataRef<'_>) {
+        apply(settings);
+    }
+
+    fn defaults(settings: DataRef<'_>) {
+        settings.set_default_bool(ENABLED, false);
+        sender::sender_defaults(settings);
+        encoding::defaults(settings);
+        settings.set_default_bool(TRACKS[0], true);
+    }
+
+    fn properties(&self, props: &mut Properties<Self>) {
+        props.defer_update();
+        props
+            .add_bool(ENABLED, "Teleport Enabled")
+            .on_modified(|_, props, settings| {
+                if let Some(warning) = props.get(ENABLED_WARNING) {
+                    warning.set_visible(settings.bool(ENABLED));
+                }
+                true
+            });
+        props.add_info(
+            ENABLED_WARNING,
+            "While Teleport is enabled and a receiver is connected, OBS's output settings cannot be changed.",
+            InfoKind::Warning,
+        );
+        props.add_info(RECEIVERS, &receivers_text(), InfoKind::Normal);
+        sender::sender_properties(props);
+        encoding::properties(props);
+        for (i, key) in TRACKS.iter().enumerate() {
+            let property = props.add_bool(key, &format!("Send Audio Track {}", i + 1));
+            if i == 0 {
+                property.long_description(
+                    "OBS's audio mixes to send. Each receiver plays one; see its Audio Track setting.",
+                );
+            }
+        }
+        let canvases = obs::extra_canvases();
+        if !canvases.is_empty() {
+            props.add_info(
+                CANVASES,
+                "Other canvases are sent as their own streams, named after the canvas:",
+                InfoKind::Normal,
+            );
+        }
+        for canvas in canvases {
+            props.add_bool(
+                &canvas_key(&canvas.uuid),
+                &format!("Send Canvas '{}'", canvas.name),
+            );
+        }
+    }
+}

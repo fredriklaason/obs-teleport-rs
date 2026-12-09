@@ -1,0 +1,12 @@
+[package]
+name = "proto"
+description = "obs-teleport-rs wire protocol v2: framing, messages, limits, announce records. No OBS, no codecs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake2 = "0.11"
+getrandom = "0.4"
+snow = "0.10"

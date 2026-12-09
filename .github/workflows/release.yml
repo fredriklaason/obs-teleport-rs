@@ -1,0 +1,173 @@
+name: release
+
+# Builds every package, installs each one the way a user would, loads the
+# installed plugin into OBS's libobs where the runner can install OBS, and on
+# a v* tag attaches the packages to a draft GitHub release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-universal, os: macos-latest, target: "", smoke: true }
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, smoke: true }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, smoke: false }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, smoke: true }
+          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, smoke: false }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install nasm
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm nsis --no-progress -y
+          Add-Content $env:GITHUB_PATH "C:\Program Files\NASM"
+      - if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo xtask package --target ${{ matrix.target }}
+          else
+            cargo xtask package
+          fi
+          ls -l dist
+
+      # Install as a user would, into a throwaway home on macOS and Linux.
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpack" "$RUNNER_TEMP/home"
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/unpack"
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP"/unpack/*/install.command
+          bundle="$RUNNER_TEMP/home/Library/Application Support/obs-studio/plugins/obs-teleport-rs.plugin"
+          lipo -info "$bundle/Contents/MacOS/obs-teleport-rs" | grep -q "x86_64 arm64"
+          codesign --verify --strict "$bundle"
+          echo "PLUGIN_BUNDLE=$bundle" >> "$GITHUB_ENV"
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpack" "$RUNNER_TEMP/home"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/unpack"
+          # The runner sets XDG_CONFIG_HOME; point it into the throwaway home.
+          HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config" \
+            "$RUNNER_TEMP"/unpack/*/install.sh
+          folder="$RUNNER_TEMP/home/.config/obs-studio/plugins/obs-teleport-rs"
+          test -f "$folder/bin/64bit/obs-teleport-rs.so"
+          echo "PLUGIN_BUNDLE=$folder" >> "$GITHUB_ENV"
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem dist\*-installer.exe | Select-Object -First 1
+          Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait
+          $folder = "$env:ProgramData\obs-studio\plugins\obs-teleport-rs"
+          if (-not (Test-Path "$folder\bin\64bit\obs-teleport-rs.dll")) { throw "installer did not place the DLL" }
+          if (-not (Test-Path "$folder\uninstall.exe")) { throw "installer did not write the uninstaller" }
+          "PLUGIN_BUNDLE=$folder" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Load the installed plugin into the real libobs.
+      - name: Install OBS (macOS)
+        if: matrix.smoke && runner.os == 'macOS'
+        run: brew install --cask obs
+      - name: Install OBS (Linux)
+        if: matrix.smoke && runner.os == 'Linux'
+        run: |
+          # Launchpad's API times out now and then.
+          for i in 1 2 3 4 5; do
+            sudo add-apt-repository -y ppa:obsproject/obs-studio && break
+            sleep 20
+          done
+          sudo apt-get update
+          # libobs on Linux will not start without an X display.
+          sudo apt-get install -y obs-studio xvfb
+      - name: Install OBS (Windows)
+        if: matrix.smoke && runner.os == 'Windows'
+        run: choco install obs-studio --no-progress -y
+      - name: Smoke the installed plugin
+        if: matrix.smoke
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a cargo xtask smoke --bundle "$PLUGIN_BUNDLE"
+          else
+            cargo xtask smoke --bundle "$PLUGIN_BUNDLE"
+          fi
+
+      - name: Uninstall (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP"/unpack/*/uninstall.command
+          test ! -e "$PLUGIN_BUNDLE"
+      - name: Uninstall (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config" \
+            "$RUNNER_TEMP"/unpack/*/install.sh --uninstall
+          test ! -e "$PLUGIN_BUNDLE"
+      - name: Uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The NSIS uninstaller copies itself to %TEMP% and returns at once.
+          Start-Process -FilePath "$env:PLUGIN_BUNDLE\uninstall.exe" -ArgumentList "/S" -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path "$env:PLUGIN_BUNDLE\bin"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$env:PLUGIN_BUNDLE\bin") { throw "uninstaller left the plugin" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*-installer.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The CHANGELOG section for this version, without its heading.
+          awk -v v="$version" '
+            $0 ~ "^## " v "( |$)" { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no '## $version' section"; exit 1; }
+          (cd packages && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Teleport RS $version" --notes-file notes.md packages/*

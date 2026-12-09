@@ -1,0 +1,373 @@
+//! Receiver source: shows a stream from another OBS.
+
+use std::ffi::CStr;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use engine::media::FrameRef;
+use engine::proto::{Codec, ColorInfo, Transfer};
+use engine::{AudioFrame, FrameSink, ReceiverConfig, Status, Target};
+use obs::{DataRef, InfoKind, InputSource, Level, Properties, SourceRef, TextKind, sys};
+
+use crate::bridge;
+use crate::lifecycle::Lifecycle;
+
+const STREAM: &CStr = c"stream";
+const REFRESH: &CStr = c"refresh";
+const STATUS: &CStr = c"status";
+const ADVANCED: &CStr = c"advanced";
+const MANUAL_ADDRESS: &CStr = c"manual-address";
+const UNBUFFERED: &CStr = c"unbuffered";
+const INTERFACE: &CStr = c"interface";
+const PAIRING_CODE: &CStr = c"pairing-code";
+/// OBS audio track to play, 1–6.
+const AUDIO_TRACK: &CStr = c"audio-track";
+/// Stable receiver id, generated once and kept in the settings.
+const RECEIVER_ID: &CStr = c"receiver-id";
+/// The sender id and address last connected to, tried when discovery has not
+/// (yet) found that sender, for example across a subnet.
+const REMEMBERED_ID: &CStr = c"remembered-id";
+const REMEMBERED_ADDRESS: &CStr = c"remembered-address";
+
+pub struct Receiver {
+    // Dropped first: finishes queued swaps, so the engine stops on the thread
+    // that destroys the source.
+    lifecycle: Lifecycle,
+    sink: Arc<Sink>,
+    id: String,
+    running: Arc<Mutex<Option<Running>>>,
+}
+
+struct Running {
+    choice: Choice,
+    receiver: engine::Receiver,
+}
+
+/// What the user picked; a change restarts the receiver.
+#[derive(Clone, PartialEq)]
+struct Choice {
+    stream: String,
+    manual: String,
+    interface: String,
+    pairing: String,
+    audio_track: u8,
+}
+
+/// Where the engine delivers media: straight into the OBS source.
+struct Sink {
+    source: SourceRef,
+    status: Mutex<Option<Status>>,
+    /// Address of the current connection, for `save`.
+    connected: Mutex<Option<SocketAddr>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl FrameSink for Sink {
+    fn video(
+        &self,
+        frame: &FrameRef<'_>,
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
+    }
+
+    fn audio(&self, audio: &AudioFrame<'_>) {
+        bridge::output_audio(
+            self.source,
+            audio.data,
+            audio.channels,
+            audio.frames,
+            audio.sample_rate,
+            audio.timestamp_ns,
+        );
+    }
+
+    fn clear(&self) {
+        self.source.clear();
+    }
+
+    fn status(&self, status: &Status) {
+        *lock(&self.connected) = match status {
+            Status::Connected { addr, .. } => Some(*addr),
+            _ => None,
+        };
+        *lock(&self.status) = Some(status.clone());
+    }
+}
+
+fn describe(status: Option<&Status>) -> String {
+    match status {
+        None => "Not receiving.".into(),
+        Some(Status::Searching) => "Looking for the sender…".into(),
+        Some(Status::Connecting(addr)) => format!("Connecting to {addr}…"),
+        Some(Status::Connected {
+            addr,
+            sender,
+            codec,
+            encrypted,
+        }) => {
+            let how = if *encrypted {
+                "encrypted"
+            } else {
+                "unencrypted"
+            };
+            format!(
+                "Receiving '{sender}' from {addr} ({}, {how}).",
+                codec_name(codec)
+            )
+        }
+        Some(Status::PairingRequired {
+            sender,
+            rejected: false,
+        }) => format!(
+            "'{sender}' needs a pairing code. Enter the code shown in its Teleport RS settings."
+        ),
+        Some(Status::PairingRequired {
+            sender,
+            rejected: true,
+        }) => format!(
+            "'{sender}' rejected the pairing code. Check it against its Teleport RS settings."
+        ),
+        Some(Status::Disconnected(reason)) => format!("Disconnected: {reason}. Retrying."),
+    }
+}
+
+impl Receiver {
+    /// Status plus latency and rates, for the properties' status line.
+    fn status_text(&self) -> String {
+        let mut text = describe(lock(&self.sink.status).as_ref());
+        let stats = lock(&self.running)
+            .as_ref()
+            .and_then(|running| running.receiver.stats());
+        if let Some(stats) = stats {
+            text += "\n";
+            text += &stats.summary();
+        }
+        text
+    }
+}
+
+impl Receiver {
+    /// Reads the settings here (OBS's thread) and swaps the engine on the
+    /// lifecycle thread: async video sources get `update` on the graphics
+    /// thread, and stopping a connecting receiver can take a second.
+    fn apply(&self, settings: DataRef<'_>) {
+        let choice = Choice {
+            stream: settings.string(STREAM),
+            manual: settings.string(MANUAL_ADDRESS).trim().to_owned(),
+            interface: settings.string(INTERFACE),
+            pairing: settings.string(PAIRING_CODE).trim().to_owned(),
+            audio_track: settings.int(AUDIO_TRACK).clamp(1, 6) as u8 - 1,
+        };
+        let pairing = engine::PairingCode::parse(&choice.pairing);
+        let invalid_code = !choice.pairing.is_empty() && pairing.is_none();
+        let target = match (&choice.stream, &choice.manual) {
+            (_, manual) if !manual.is_empty() => Some(Target::Manual(manual.clone())),
+            (id, _) if !id.is_empty() => Some(Target::Discovered {
+                id: id.clone(),
+                remembered: (settings.string(REMEMBERED_ID) == *id)
+                    .then(|| settings.string(REMEMBERED_ADDRESS).parse().ok())
+                    .flatten(),
+            }),
+            _ => None,
+        };
+        let config = target.map(|target| ReceiverConfig {
+            id: self.id.clone(),
+            name: self.sink.source.name(),
+            target,
+            bind: choice.interface.parse().ok(),
+            pairing,
+            audio_track: choice.audio_track,
+        });
+        let (running, sink) = (self.running.clone(), self.sink.clone());
+        self.lifecycle.run(move || {
+            let mut running = lock(&running);
+            if running.as_ref().map(|r| &r.choice) == Some(&choice) {
+                return;
+            }
+            // Stop the old receiver (joins its threads) before starting the new.
+            drop(running.take());
+            *lock(&sink.status) = None;
+            if invalid_code {
+                *lock(&sink.status) = Some(Status::Disconnected(
+                    "the pairing code should be 26 letters A–Z and digits 2–7".into(),
+                ));
+                return;
+            }
+            let Some(config) = config else { return };
+            let Some(discovery) = crate::discovery() else {
+                obs::log!(Level::Error, "discovery is unavailable; cannot receive");
+                return;
+            };
+            match engine::Receiver::start(config, sink, discovery) {
+                Ok(receiver) => *running = Some(Running { choice, receiver }),
+                Err(e) => obs::log!(Level::Error, "could not start receiver: {e}"),
+            }
+        });
+    }
+}
+
+impl InputSource for Receiver {
+    const ID: &'static CStr = c"obs-teleport-rs-source";
+    const NAME: &'static CStr = c"Teleport RS";
+    const OUTPUT_FLAGS: u32 =
+        sys::OBS_SOURCE_ASYNC_VIDEO | sys::OBS_SOURCE_AUDIO | sys::OBS_SOURCE_DO_NOT_DUPLICATE;
+
+    fn create(settings: DataRef<'_>, source: SourceRef) -> Self {
+        let mut id = settings.string(RECEIVER_ID);
+        if id.is_empty() {
+            id = uuid::Uuid::new_v4().to_string();
+            settings.set_string(RECEIVER_ID, &id);
+        }
+        let receiver = Receiver {
+            lifecycle: Lifecycle::new(),
+            sink: Arc::new(Sink {
+                source,
+                status: Mutex::new(None),
+                connected: Mutex::new(None),
+            }),
+            id,
+            running: Arc::new(Mutex::new(None)),
+        };
+        source.set_async_unbuffered(settings.bool(UNBUFFERED));
+        receiver.apply(settings);
+        receiver
+    }
+
+    fn update(&self, settings: DataRef<'_>) {
+        self.sink
+            .source
+            .set_async_unbuffered(settings.bool(UNBUFFERED));
+        self.apply(settings);
+    }
+
+    fn save(&self, settings: DataRef<'_>) {
+        let stream = settings.string(STREAM);
+        if let Some(addr) = *lock(&self.sink.connected)
+            && !stream.is_empty()
+        {
+            settings.set_string(REMEMBERED_ID, &stream);
+            settings.set_string(REMEMBERED_ADDRESS, &addr.to_string());
+        }
+    }
+
+    fn defaults(settings: DataRef<'_>) {
+        settings.set_default_string(STREAM, "");
+        settings.set_default_bool(ADVANCED, false);
+        settings.set_default_string(MANUAL_ADDRESS, "");
+        settings.set_default_bool(UNBUFFERED, false);
+        settings.set_default_string(INTERFACE, "");
+        settings.set_default_string(PAIRING_CODE, "");
+        settings.set_default_int(AUDIO_TRACK, 1);
+    }
+
+    fn properties(&self, props: &mut Properties<Self>) {
+        props.defer_update();
+        let current = self.sink.source.settings().view().string(STREAM);
+        let list = props.add_list(STREAM, "Stream");
+        let list = list.item("- Disabled -", "");
+        let mut found = false;
+        let mut list = list;
+        for (label, id) in stream_items() {
+            found |= id == current;
+            list = list.item(&label, &id);
+        }
+        if !current.is_empty() && !found {
+            list.item("(not found yet)", &current);
+        }
+        props.add_button(REFRESH, "Refresh", |receiver, props| {
+            if let Some(status) = props.get(STATUS) {
+                status.set_description(&receiver.status_text());
+            }
+            let Some(list) = props.get(STREAM) else {
+                return true;
+            };
+            list.clear_items();
+            list.add_item("- Disabled -", "");
+            for (label, id) in stream_items() {
+                list.add_item(&label, &id);
+            }
+            true
+        });
+        props
+            .add_info(STATUS, &self.status_text(), InfoKind::Normal)
+            .long_description(
+                "Latency is capture on the sender to hand-off to OBS here; OBS's own compositing is not included. Refresh updates it.",
+            );
+        props
+            .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
+            .long_description(
+                "The code shown in the sender's Teleport RS settings. Needed for encrypted (Paired) senders. With a code set, unencrypted senders are refused.",
+            );
+        props
+            .add_int(AUDIO_TRACK, "Audio Track", 1, 6, 1)
+            .long_description(
+                "The sender's audio track to play. If the sender does not send it, its lowest track plays.",
+            );
+        props
+            .add_bool(UNBUFFERED, "Low latency (unbuffered)")
+            .long_description(
+                "Show each frame as soon as it arrives instead of at its timestamp. Lower latency, less smooth when the network jitters.",
+            );
+        props
+            .add_bool(ADVANCED, "Show Advanced")
+            .on_modified(|_, props, settings| {
+                for name in [MANUAL_ADDRESS, INTERFACE] {
+                    if let Some(property) = props.get(name) {
+                        property.set_visible(settings.bool(ADVANCED));
+                    }
+                }
+                true
+            });
+        props
+            .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
+            .long_description(
+                "IP address and port to connect to without discovery, like 192.168.1.20:7000. Takes precedence over the stream list. Leave empty to disable.",
+            );
+        crate::interface_list(props, INTERFACE, "Connect From", "Any interface")
+            .long_description("Connect from this network interface's address.");
+    }
+}
+
+/// (label, sender id) for every sender discovery knows, sorted by label.
+fn stream_items() -> Vec<(String, String)> {
+    let Some(discovery) = crate::discovery() else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, String)> = discovery
+        .peers()
+        .into_iter()
+        .map(|peer| {
+            let what = match (peer.announce.has_video, peer.announce.has_audio) {
+                (true, false) => " (video)",
+                (false, true) => " (audio)",
+                _ => "",
+            };
+            let addr = peer
+                .socket_addrs()
+                .first()
+                .map(|a| format!(" — {a}"))
+                .unwrap_or_default();
+            (
+                format!("{}{what}{addr}", peer.announce.name),
+                peer.announce.id,
+            )
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+fn codec_name(codec: &Codec) -> &'static str {
+    match codec {
+        Codec::Jpeg => "JPEG",
+        Codec::H264 => "H.264",
+        Codec::Hevc => "HEVC",
+        Codec::Unknown(_) => "unknown codec",
+    }
+}

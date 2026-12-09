@@ -1,0 +1,10 @@
+[package]
+name = "obs"
+description = "Safe layer over libobs for obs-teleport-rs: sources, filters, raw outputs, properties, frontend, logging and the FFI panic guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+obs-sys.workspace = true
