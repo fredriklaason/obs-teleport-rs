@@ -19,6 +19,9 @@
 - A receiver releases its H.264/HEVC decoder when the connection ends.
   It kept it, with a hardware decoder's GPU memory, until the next
   H.264/HEVC stream.
+- Starting and stopping a canvas's capture no longer interleave. A
+  receiver connecting while a setting changed could leave the output
+  running with no receivers.
 
 ## 1.2.0 (2026-12-09)
 
