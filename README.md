@@ -77,6 +77,38 @@ That's it. The defaults (JPEG at quality 90, no encryption, audio track 1)
 suit a wired home network. Every setting has a tooltip, and each settings
 window has a Help button that opens this page.
 
+## Two-PC streaming without a capture card
+
+Keep OBS on the gaming PC as you use it today, with your scenes, hotkeys,
+game capture and scene switching, and let the streaming PC do the stream
+encode and the recording.
+
+| PC | Does |
+|---|---|
+| Gaming PC | Runs your scenes as usual and sends OBS's output. |
+| Streaming PC | One scene with a Teleport RS source; streams and records it with any encoder and settings. |
+
+Compared with a capture card:
+
+- **No HDMI chain.** Nothing to mirror or duplicate, no HDCP problems, and
+  any canvas size or frame rate.
+- **Less delay.** About 6.5 ms at 1080p60 over gigabit Ethernet and
+  5 ms at 1440p60 over 2.5 GbE, against a frame or more for most cards.
+- **No card to buy.** A network cable, straight between the two PCs if you
+  like (see [Which network?](#which-network)).
+
+What stays on the gaming PC is OBS's own rendering of your scenes; what
+moves is the stream encode. Teleport RS itself is light: sender and
+receiver together use about 3.5 % of an 18-core machine at 1080p60 (see
+[Performance](#performance)). Browser sources such as alerts and widgets cost CPU
+and GPU on the gaming PC; to spare it, add them to the streaming PC's scene
+on top of the Teleport RS source instead.
+
+Audio: the receiving source plays one of the sender's audio tracks (track 1
+by default, under Audio Track), so mix everything you want on stream into
+that track. OBS on the gaming PC must be running for the stream to have a
+picture.
+
 ## Use
 
 **Send.** Pick one:
