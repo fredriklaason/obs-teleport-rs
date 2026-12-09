@@ -2,7 +2,7 @@
 //! share with the program and Any Source senders.
 
 use std::ffi::CStr;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use engine::proto::Codec;
 use engine::{PairingCode, Sender, SenderConfig};
@@ -39,7 +39,7 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
         .long_description(
-            "The name receivers see in their Stream list. Leave blank to use this computer's name.",
+            "The name receivers see in their Stream list. Leave blank to use the name people know this computer by: the Mac's name (as AirDrop shows it), or on Windows the device name, with a generated one such as DESKTOP-4F7G2K1 shown as \"<your first name>'s PC\".",
         );
     props
         .add_int_slider(QUALITY, "JPEG Quality", 1, 100, 1)
@@ -152,7 +152,7 @@ pub fn sender_config(
     }
     let mut name = settings.string(IDENTIFIER).trim().to_owned();
     if name.is_empty() {
-        name = gethostname::gethostname().to_string_lossy().into_owned();
+        name = default_name();
     }
     let pairing = if settings.string(SECURITY) == OPEN {
         None
@@ -170,6 +170,59 @@ pub fn sender_config(
         has_video,
         audio_tracks,
     })
+}
+
+/// The name a sender goes by when Stream Name is blank: the name people know
+/// the computer by, looked up once.
+fn default_name() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        // The lookups call into the OS; a panic must not unwind into OBS.
+        let found = std::panic::catch_unwind(|| {
+            let person = whoami::fallible::realname()
+                .ok()
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| whoami::fallible::username().ok());
+            let device = whoami::fallible::devicename()
+                .unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
+            friendly_name(&device, person.as_deref())
+        });
+        found
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Teleport RS".to_owned())
+    })
+    .clone()
+}
+
+/// The device's name as people know it. macOS gives its computer name
+/// ("Fredrik's MacBook Pro") and Linux its pretty hostname when set; a
+/// bare hostname loses its `.local`. A name Windows generated at setup
+/// (DESKTOP-4F7G2K1, LAPTOP-…) means nothing to anyone, so it becomes
+/// "<first name>'s PC" (or laptop) when the account has a name.
+fn friendly_name(device: &str, person: Option<&str>) -> Option<String> {
+    let device = device.trim().trim_end_matches(".local");
+    let generated = device.split_once('-').and_then(|(prefix, rest)| {
+        let kind = match prefix.to_ascii_uppercase().as_str() {
+            "DESKTOP" => "PC",
+            "LAPTOP" => "laptop",
+            _ => return None,
+        };
+        (rest.len() == 7 && rest.chars().all(|c| c.is_ascii_alphanumeric())).then_some(kind)
+    });
+    let first = person
+        .and_then(|p| p.split_whitespace().next())
+        .map(|first| {
+            let mut chars = first.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        });
+    match (generated, first) {
+        (Some(kind), Some(first)) => Some(format!("{first}'s {kind}")),
+        _ => (!device.is_empty()).then(|| device.to_owned()),
+    }
 }
 
 /// A running sender and the config it was started with. Readers (OBS's video
@@ -352,5 +405,33 @@ impl Filter for SenderFilter {
 
     fn audio(&self, audio: &AudioFrame<'_>) {
         self.sender.with(|sender| push_audio(sender, 0, audio));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::friendly_name;
+
+    #[test]
+    fn a_generated_windows_name_becomes_the_owners_pc() {
+        let named = |device, person| friendly_name(device, person).unwrap();
+        assert_eq!(
+            named("DESKTOP-4F7G2K1", Some("Fredrik Laason")),
+            "Fredrik's PC"
+        );
+        assert_eq!(named("LAPTOP-AB12CD3", Some("fredr")), "Fredr's laptop");
+        assert_eq!(named("DESKTOP-4F7G2K1", None), "DESKTOP-4F7G2K1");
+    }
+
+    #[test]
+    fn a_name_someone_chose_is_kept() {
+        let named = |device, person| friendly_name(device, person).unwrap();
+        assert_eq!(named("Gaming-PC", Some("Fredrik")), "Gaming-PC");
+        assert_eq!(
+            named("Fredrik's MacBook Pro", Some("Fredrik")),
+            "Fredrik's MacBook Pro"
+        );
+        assert_eq!(named("studio.local", None), "studio");
+        assert_eq!(friendly_name(" ", None), None);
     }
 }

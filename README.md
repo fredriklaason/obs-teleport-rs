@@ -137,7 +137,7 @@ Each sender has these settings:
 
 | Setting | Meaning |
 |---|---|
-| Stream Name | The name receivers see; blank uses the computer's name |
+| Stream Name | The name receivers see. Blank uses the name people know the computer by: the Mac's name as AirDrop shows it, or on Windows the device name, with a generated DESKTOP-… name shown as "Fredrik's PC" |
 | Codec (whole output only) | JPEG: lowest delay, needs wired gigabit. HEVC or H.264: OBS's hardware encoder, far less bandwidth, for Wi-Fi |
 | JPEG Quality or Bitrate | JPEG quality (90: about 300 Mbit/s at 1080p60, 500 at 1440p60), or the HEVC/H.264 bitrate in Mbps |
 | Keyframe Interval (HEVC/H.264, under Show Advanced) | 2 s by default. Fewer keyframes lower latency and sharpen the picture; 1 s lets receivers catch up fastest, 4 s waits up to 4 s to catch up above 65 Mbps |
