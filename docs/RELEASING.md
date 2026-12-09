@@ -9,7 +9,8 @@
    `cargo xtask smoke`.
 3. Commit, then tag and push: `git tag v<version> && git push origin
    v<version>`.
-4. The `release` workflow builds the five packages, installs each one,
+4. The `release` workflow builds a package for each of the five platforms (Windows
+   also gets an installer `.exe` next to its `.zip`), installs each one,
    smokes the installed plugin in OBS's libobs on macOS, Windows x64 and
    Linux x86_64, uninstalls, and drafts a GitHub release with the packages,
    `SHA256SUMS` and the CHANGELOG section as notes.

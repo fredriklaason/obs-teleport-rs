@@ -71,6 +71,7 @@ the grain lowers PSNR without visible loss.
 | `jpeg-1080p60` | OBS's default output, NV12 |
 | `jpeg-1080p60-paired` | The same with Noise encryption |
 | `game-1080p60` | The shipped defaults (NV12, quality 90, Open) on the game scene: the headline number |
+| `jpeg-1440p60`, `game-1440p60` | The same at 2560×1440, card and game scene; `game-1440p60 --link 940` is the 1440p goal in PERFORMANCE.md |
 | `game-4k60` | The game scene in I420 4K at 60 fps |
 | `jpeg-4k30` | I420 4K: encode and decode throughput |
 | `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |
@@ -80,8 +81,8 @@ the grain lowers PSNR without visible loss.
 | `h264-nvenc-game-1440p60`, `hevc-nvenc-game-1440p60` | Only where NVIDIA's encoder opens: NVENC at 100 Mbps CBR with the plugin's low-latency settings (preset p2, `ull` tune, zero latency, no lookahead, no multipass, no B-frames) |
 
 The H.264/HEVC scenarios stand in an FFmpeg encoder for OBS's (the media
-crate's `encode` feature, harness only) with the plugin's settings: a
-keyframe a second, no B-frames, real-time. OBS's own VideoToolbox encoder
+crate's `encode` feature, harness only) with the plugin's default settings: a
+keyframe every 2 s, no B-frames, real-time. OBS's own VideoToolbox encoder
 uses the same hardware, so its encode delay is close to, not the same as,
 these numbers. FFmpeg 7's `constant_bit_rate` fails to open on an M-series
 Mac, so the bitrate is capped rather than constant.
@@ -160,7 +161,8 @@ harness before and after with `--baseline` and report the deltas.
 
 ## Limits
 
-- JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
+- H.264/HEVC come from FFmpeg's encoders standing in for OBS's: Apple's on
+  macOS, NVIDIA's where FFmpeg has NVENC. AMD and Intel are not covered.
 - Localhost, or a rate-limited relay with `--link`: no packet loss or
   jitter.
 - Audio is checked through the engine only. `cargo xtask smoke` covers the
