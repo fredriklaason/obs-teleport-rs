@@ -260,7 +260,10 @@ out darker on the receiver.
 - **Clock sync.** A `Ping`/`Pong` exchange every 500 ms. Estimate the offset from the
   minimum-RTT sample in a sliding window, then slew toward new estimates at most
   ~1 ms/s, so OBS never sees a timestamp jump (OBS resets async buffering on
-  jumps of about 2 s or more).
+  jumps of about 2 s or more). While the window fills (8 s) the limit is
+  20 ms/s: the first exchange sets the start, and one stalled under load can
+  be 10 ms off, which at 1 ms/s would skew timestamps and the latency
+  readout (down to 0) for 10 s.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
