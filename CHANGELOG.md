@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.3 (2026-12-09)
 
 - A receiving source's properties lay out properly again while it is
   connected. The status line was the label of a row, which OBS does not
