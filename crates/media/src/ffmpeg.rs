@@ -1,9 +1,12 @@
 //! FFmpeg loaded at run time (docs/DESIGN.md §6, D10). The plugin runs inside OBS,
-//! which already ships and loads FFmpeg 7 (libavcodec 61, libavutil 59) with
-//! the platform's hardware decoders; this module finds that copy, checks its
-//! major versions against the vendored headers, and never unloads it.
-//! Any other version is reported as unavailable, and the stream falls back to
-//! JPEG through negotiation.
+//! which already ships and loads FFmpeg with the platform's hardware decoders:
+//! FFmpeg 7 (libavcodec 61, libavutil 59) up to OBS 32, FFmpeg 8 (62, 60)
+//! from OBS 33. This module finds that copy, checks its major versions, and
+//! never unloads it. Both versions share one set of bindings: the build
+//! checks that every function, field and constant the decoder uses is the
+//! same in both (`build.rs`, and the assertions below `SUPPORTED`). Any other version is
+//! reported as unavailable, and the stream falls back to JPEG through
+//! negotiation.
 
 #![allow(
     non_camel_case_types,
@@ -22,6 +25,11 @@ pub(crate) mod types {
     include!(concat!(env!("OUT_DIR"), "/ffmpeg_types.rs"));
 }
 
+/// FFmpeg 8's types, only to compare against [`types`].
+mod types8 {
+    include!(concat!(env!("OUT_DIR"), "/ffmpeg_types8.rs"));
+}
+
 mod avcodec {
     include!(concat!(env!("OUT_DIR"), "/ffmpeg_avcodec.rs"));
 }
@@ -33,9 +41,64 @@ mod avutil {
 pub(crate) use avcodec::Avcodec;
 pub(crate) use avutil::Avutil;
 
-/// Major versions the vendored headers describe.
-const AVCODEC_MAJOR: u32 = 61;
-const AVUTIL_MAJOR: u32 = 59;
+/// (libavcodec, libavutil) major versions the vendored headers describe.
+const SUPPORTED: [(u32, u32); 2] = [(61, 59), (62, 60)];
+
+/// The size of a field, for comparing field types across versions.
+const fn field_size<T, F>(_: fn(&T) -> &F) -> usize {
+    size_of::<F>()
+}
+
+/// Fails the build when a field or constant the decoder uses differs in
+/// FFmpeg 8. Every field and constant `video.rs` reads or writes is listed.
+const _: () = {
+    macro_rules! same_fields {
+        ($ty:ident: $($field:ident),+) => {$(
+            assert!(
+                std::mem::offset_of!(types::$ty, $field)
+                    == std::mem::offset_of!(types8::$ty, $field)
+                    && field_size(|v: &types::$ty| &v.$field)
+                        == field_size(|v: &types8::$ty| &v.$field),
+                concat!(stringify!($ty), "::", stringify!($field), " moved in FFmpeg 8"),
+            );
+        )+};
+    }
+    macro_rules! same_values {
+        ($($name:ident),+) => {$(
+            assert!(
+                types::$name as i64 == types8::$name as i64,
+                concat!(stringify!($name), " changed in FFmpeg 8"),
+            );
+        )+};
+    }
+    same_fields!(AVCodecContext: opaque, extradata, extradata_size, flags, thread_type,
+        thread_count, hw_device_ctx, get_format);
+    same_fields!(AVFrame: data, linesize, width, height, format);
+    same_fields!(AVPacket: data, size);
+    same_values!(
+        AV_CODEC_FLAG_LOW_DELAY,
+        AV_INPUT_BUFFER_PADDING_SIZE,
+        FF_THREAD_SLICE,
+        AV_CODEC_ID_H264,
+        AV_CODEC_ID_HEVC,
+        AV_HWDEVICE_TYPE_D3D11VA,
+        AV_HWDEVICE_TYPE_VAAPI,
+        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        AV_PIX_FMT_NONE,
+        AV_PIX_FMT_NV12,
+        AV_PIX_FMT_P010LE,
+        AV_PIX_FMT_YUV420P,
+        AV_PIX_FMT_YUV420P10LE,
+        AV_PIX_FMT_YUV422P,
+        AV_PIX_FMT_YUV444P,
+        AV_PIX_FMT_YUVJ420P,
+        AV_PIX_FMT_YUVJ422P,
+        AV_PIX_FMT_YUVJ444P,
+        AV_PIX_FMT_D3D11,
+        AV_PIX_FMT_VAAPI,
+        AV_PIX_FMT_VIDEOTOOLBOX
+    );
+};
 
 pub(crate) struct Ffmpeg {
     pub avcodec: Avcodec,
@@ -61,13 +124,13 @@ fn candidates() -> Vec<Candidate> {
     };
     if cfg!(target_os = "macos") {
         let obs = "/Applications/OBS.app/Contents/Frameworks";
-        let brew = |prefix: &str| {
+        let brew = |prefix: &str, formula: &str, (codec, util): (u32, u32)| {
             plain(
-                &format!("{prefix}/opt/ffmpeg@7/lib/libavutil.59.dylib"),
-                &format!("{prefix}/opt/ffmpeg@7/lib/libavcodec.61.dylib"),
+                &format!("{prefix}/opt/{formula}/lib/libavutil.{util}.dylib"),
+                &format!("{prefix}/opt/{formula}/lib/libavcodec.{codec}.dylib"),
             )
         };
-        vec![
+        let mut candidates = vec![
             // Inside OBS: already loaded; the main executable's rpath finds it.
             plain("@rpath/libavutil.dylib", "@rpath/libavcodec.dylib"),
             // Outside OBS (tests): OBS's copy, its @rpath dependencies first.
@@ -79,14 +142,34 @@ fn candidates() -> Vec<Candidate> {
                 avutil: format!("{obs}/libavutil.dylib"),
                 avcodec: format!("{obs}/libavcodec.dylib"),
             },
-            brew("/opt/homebrew"),
-            brew("/usr/local"),
-        ]
+        ];
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            for (formula, versions) in [("ffmpeg@7", SUPPORTED[0]), ("ffmpeg@8", SUPPORTED[1])] {
+                candidates.push(brew(prefix, formula, versions));
+            }
+        }
+        candidates
     } else if cfg!(windows) {
         // OBS's bin folder is on the DLL search path of obs64.exe.
-        vec![plain("avutil-59.dll", "avcodec-61.dll")]
+        SUPPORTED
+            .iter()
+            .map(|(codec, util)| {
+                plain(
+                    &format!("avutil-{util}.dll"),
+                    &format!("avcodec-{codec}.dll"),
+                )
+            })
+            .collect()
     } else {
-        vec![plain("libavutil.so.59", "libavcodec.so.61")]
+        SUPPORTED
+            .iter()
+            .map(|(codec, util)| {
+                plain(
+                    &format!("libavutil.so.{util}"),
+                    &format!("libavcodec.so.{codec}"),
+                )
+            })
+            .collect()
     }
 }
 
@@ -104,7 +187,7 @@ fn load() -> Result<Ffmpeg, String> {
             Err(e) => tried.push(format!("{}: {e}", candidate.avcodec)),
         }
     }
-    Err(format!("FFmpeg 7 not found ({})", tried.join("; ")))
+    Err(format!("FFmpeg 7 or 8 not found ({})", tried.join("; ")))
 }
 
 fn load_one(candidate: &Candidate) -> Result<Ffmpeg, String> {
@@ -125,11 +208,11 @@ fn load_one(candidate: &Candidate) -> Result<Ffmpeg, String> {
     // SAFETY: both functions take no arguments and only return a constant.
     let (codec_version, util_version) =
         unsafe { (avcodec.avcodec_version(), avutil.avutil_version()) };
-    if codec_version >> 16 != AVCODEC_MAJOR || util_version >> 16 != AVUTIL_MAJOR {
+    let found = (codec_version >> 16, util_version >> 16);
+    if !SUPPORTED.contains(&found) {
         return Err(format!(
-            "libavcodec {} and libavutil {}, need {AVCODEC_MAJOR} and {AVUTIL_MAJOR}",
-            codec_version >> 16,
-            util_version >> 16
+            "libavcodec {} and libavutil {}, need one of {SUPPORTED:?}",
+            found.0, found.1
         ));
     }
     Ok(Ffmpeg {

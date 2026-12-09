@@ -37,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
       # ffmpeg@7 is the FFmpeg major OBS 32 ships; the decode tests load it
-      # and must not skip on macOS.
+      # and must not skip on macOS. The decode-ffmpeg8 job covers OBS 33's.
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -57,6 +57,18 @@ jobs:
         with:
           name: obs-teleport-rs-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.lib }}
+
+  # OBS 33 ships FFmpeg 8. With only ffmpeg@8 installed, the decode tests
+  # load it, so both supported majors decode real bitstreams in CI.
+  decode-ffmpeg8:
+    name: decode with FFmpeg 8
+    runs-on: macos-latest
+    env:
+      TELEPORT_REQUIRE_FFMPEG: 1
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install nasm ffmpeg@8
+      - run: cargo test --package media --package engine
 
   # Streams test patterns through the real sender and receiver on localhost.
   # The report (index.html, report.json, summary.md, frame PNGs) is uploaded

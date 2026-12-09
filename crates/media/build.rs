@@ -1,4 +1,5 @@
-//! Generates FFmpeg 7.1 bindings from the vendored headers (vendor/ffmpeg).
+//! Generates FFmpeg bindings from the vendored headers: FFmpeg 7.1
+//! (vendor/ffmpeg7) and 8.0 (vendor/ffmpeg8).
 //!
 //! Nothing links FFmpeg at build time. Types go to `ffmpeg_types.rs`; the
 //! functions used from each library go to a struct that loads them at run
@@ -17,12 +18,12 @@ av_strerror";
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let vendor = manifest.join("vendor/ffmpeg");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=wrapper.h");
-    println!("cargo:rerun-if-changed=vendor/ffmpeg");
+    println!("cargo:rerun-if-changed=vendor");
 
-    let base = || {
+    let base = |version: &str| {
+        let vendor = manifest.join(format!("vendor/ffmpeg{version}"));
         bindgen::Builder::default()
             .header(manifest.join("wrapper.h").to_string_lossy())
             .clang_arg(format!("-I{}", vendor.display()))
@@ -35,28 +36,40 @@ fn main() {
             .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
     };
 
-    base()
-        .allowlist_type("AV(CodecContext|Packet|Frame|BufferRef|HWDeviceType|PixelFormat|CodecID|Codec|ColorTransferCharacteristic)")
-        .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_INPUT_BUFFER_PADDING_SIZE|FF_THREAD_SLICE")
-        .blocklist_function(".*")
-        .generate()
-        .expect("FFmpeg type bindings")
-        .write_to_file(out_dir.join("ffmpeg_types.rs"))
-        .expect("write ffmpeg_types.rs");
+    // One set of types is used at run time for both versions; src/ffmpeg.rs
+    // checks at compile time that every field and constant it uses has the
+    // same offset and value in the FFmpeg 8 types.
+    for (version, file) in [("7", "ffmpeg_types.rs"), ("8", "ffmpeg_types8.rs")] {
+        base(version)
+            .allowlist_type("AV(CodecContext|Packet|Frame|BufferRef|HWDeviceType|PixelFormat|CodecID|Codec|ColorTransferCharacteristic)")
+            .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_INPUT_BUFFER_PADDING_SIZE|FF_THREAD_SLICE")
+            .blocklist_function(".*")
+            .generate()
+            .expect("FFmpeg type bindings")
+            .write_to_file(out_dir.join(file))
+            .expect("write FFmpeg type bindings");
+    }
 
     for (name, functions, file) in [
         ("Avcodec", AVCODEC_FUNCTIONS, "ffmpeg_avcodec.rs"),
         ("Avutil", AVUTIL_FUNCTIONS, "ffmpeg_avutil.rs"),
     ] {
-        base()
-            .allowlist_function(functions)
-            .allowlist_recursively(false)
-            .dynamic_library_name(name)
-            .dynamic_link_require_all(true)
-            .raw_line("#[allow(unused_imports)] use super::types::*;")
-            .generate()
-            .expect("FFmpeg function bindings")
-            .write_to_file(out_dir.join(file))
-            .expect("write FFmpeg function bindings");
+        let functions = |version: &str| {
+            base(version)
+                .allowlist_function(functions)
+                .allowlist_recursively(false)
+                .dynamic_library_name(name)
+                .dynamic_link_require_all(true)
+                .raw_line("#[allow(unused_imports)] use super::types::*;")
+                .generate()
+                .expect("FFmpeg function bindings")
+                .to_string()
+        };
+        let (seven, eight) = (functions("7"), functions("8"));
+        assert!(
+            seven == eight,
+            "{name}: a function the plugin calls has a different signature in FFmpeg 8"
+        );
+        std::fs::write(out_dir.join(file), seven).expect("write FFmpeg function bindings");
     }
 }
