@@ -55,7 +55,7 @@ Each sender has these settings:
 | Identifier | The name receivers see |
 | Codec | JPEG (any receiver, lowest delay, most bandwidth), HEVC or H.264 (hardware, far less bandwidth) |
 | Quality or Bitrate | JPEG quality, or the HEVC/H.264 bitrate in Mbps |
-| Security | Paired (default) or Open (no encryption, for trusted networks) |
+| Security | Open (default; no encryption, for trusted networks) or Paired (encrypted, needs the sender's code) |
 | Pairing Code | Paired mode: copy this to the receiver. Clearing the field makes a new code and disconnects every receiver. |
 
 **Receive.** Add a "Teleport RS" source and pick the sender under Stream. In

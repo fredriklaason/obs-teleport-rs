@@ -61,7 +61,7 @@ the grain lowers PSNR without visible loss.
 |---|---|
 | `jpeg-1080p60` | OBS's default output, NV12 |
 | `jpeg-1080p60-paired` | The same with Noise encryption |
-| `game-1080p60` | The shipped defaults (NV12, quality 90, paired) on the game scene: the headline number |
+| `game-1080p60` | The shipped defaults (NV12, quality 90, Open) on the game scene: the headline number |
 | `game-4k60` | The game scene in I420 4K at 60 fps |
 | `jpeg-4k30` | I420 4K: encode and decode throughput |
 | `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |

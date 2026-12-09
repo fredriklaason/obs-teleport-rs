@@ -5,7 +5,6 @@
 //! decoders and one orderer. All are joined when the [`Receiver`] drops; the
 //! socket is shut down first so no read blocks the join.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +24,7 @@ use proto::{Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, Stre
 use crate::clock;
 use crate::discovery::Discovery;
 use crate::stats::{Recorder, Stats};
-use crate::util::{Episode, lock, sleep_unless, worker_count};
+use crate::util::{Episode, lock, sleep_unless};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -180,9 +179,16 @@ impl Default for Stream {
     }
 }
 
-/// A frame this late is not shown when a newer one is already decoded, so a
+/// A frame this late is not shown when a newer one is already waiting, so a
 /// receiver that falls behind catches up to live instead of queueing.
 const LATE_NS: u64 = 50_000_000;
+/// JPEG frames waiting for the decoder. Each frame is decoded in strips
+/// across the cores (`media::jpeg`), so one decode thread keeps up; more
+/// waiting would only add latency.
+const JPEG_QUEUE: usize = 2;
+/// H.264/HEVC packets waiting for the decoder; a full queue drops to the
+/// next keyframe.
+const STREAM_QUEUE: usize = 8;
 /// An episode of falling behind ends after this long without a drop.
 const BEHIND_QUIET_NS: u64 = 2_000_000_000;
 
@@ -192,6 +198,46 @@ impl Shared {
         lock(&self.stats).dropped();
         self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
         self.behind.hit(&self.config.name);
+    }
+
+    /// Whether `job` is late enough to skip and a newer frame waits in
+    /// `queue`: the one rule for dropping to catch up, for every codec.
+    fn skip_late(&self, job: &Job, queue: &Rx<Job>) -> bool {
+        if job.catch_up || queue.is_empty() {
+            return false;
+        }
+        let late = self
+            .to_local(job.timestamp_ns)
+            .is_some_and(|capture| clock::now().saturating_sub(capture) > LATE_NS);
+        if late {
+            self.dropped_behind();
+        }
+        late
+    }
+
+    /// Hands a decoded frame to the sink, on the thread that decoded it.
+    /// `None` (a failed decode) counts as dropped. Frames from an older
+    /// connection and catch-up frames are not shown.
+    fn present(&self, job: &Job, decode_ns: u64, frame: Option<&OwnedFrame>) {
+        if job.catch_up || job.generation != self.generation.load(Ordering::Acquire) {
+            return;
+        }
+        let shown = frame.and_then(OwnedFrame::as_frame_ref);
+        let (Some(frame), Some(capture)) = (shown, self.to_local(job.timestamp_ns)) else {
+            lock(&self.stats).dropped();
+            return;
+        };
+        let (color, transfer) = {
+            let stream = lock(&self.stream);
+            (
+                stream.color.clone().unwrap_or(DEFAULT_COLOR),
+                stream.transfer,
+            )
+        };
+        self.sink.video(&frame, capture, &color, transfer);
+        let now = clock::now();
+        lock(&self.stats).presented(now, capture, job.arrived, decode_ns);
+        self.caught_up(now);
     }
 
     /// Ends the falling-behind episode once drops have stopped for a while.
@@ -230,7 +276,6 @@ impl Shared {
 
 struct Job {
     generation: u64,
-    seq: u64,
     timestamp_ns: u64,
     /// Local time the message was read.
     arrived: u64,
@@ -244,18 +289,8 @@ struct Job {
     alpha: Vec<u8>,
 }
 
-struct Decoded {
-    generation: u64,
-    seq: u64,
-    timestamp_ns: u64,
-    arrived: u64,
-    decode_ns: u64,
-    catch_up: bool,
-    frame: Option<OwnedFrame>,
-}
-
-/// Where `read_media` sends video: JPEG to the parallel pool, H.264/HEVC to
-/// the one decoder that must see every packet in order.
+/// Where `read_media` sends video: JPEG to its decoder, H.264/HEVC to the
+/// decoder that must see every packet in order.
 struct Decoders {
     jpeg: Tx<Job>,
     stream: Tx<Job>,
@@ -287,34 +322,19 @@ impl Receiver {
             stats: Mutex::new(Recorder::default()),
         });
 
-        let workers = worker_count();
-        let (jobs_tx, jobs_rx) = bounded::<Job>(workers * 2);
-        let (done_tx, done_rx) = bounded::<Decoded>(workers * 2);
-        let (free_tx, free_rx) = bounded::<OwnedFrame>(workers * 4);
+        let (jobs_tx, jobs_rx) = bounded::<Job>(JPEG_QUEUE);
+        let (stream_tx, stream_rx) = bounded::<Job>(STREAM_QUEUE);
         let mut threads = Vec::new();
-        for i in 0..workers {
-            let (shared, jobs, done, free) = (
-                shared.clone(),
-                jobs_rx.clone(),
-                done_tx.clone(),
-                free_rx.clone(),
-            );
-            threads.push(spawn(&format!("teleport-decode-{i}"), move || {
-                decode_worker(&shared, &jobs, &done, &free)
-            })?);
-        }
-        let (stream_tx, stream_rx) = bounded::<Job>(workers * 2);
-        {
-            let (shared, done, free) = (shared.clone(), done_tx.clone(), free_rx.clone());
-            threads.push(spawn("teleport-video-decode", move || {
-                stream_decode_worker(&shared, &stream_rx, &done, &free)
-            })?);
-        }
-        drop(done_tx);
         {
             let shared = shared.clone();
-            threads.push(spawn("teleport-present", move || {
-                present_worker(&shared, &done_rx, &free_tx)
+            threads.push(spawn("teleport-decode", move || {
+                decode_worker(&shared, &jobs_rx)
+            })?);
+        }
+        {
+            let shared = shared.clone();
+            threads.push(spawn("teleport-video-decode", move || {
+                stream_decode_worker(&shared, &stream_rx)
             })?);
         }
         {
@@ -345,8 +365,8 @@ impl Drop for Receiver {
         if let Some(socket) = lock(&self.shared.socket).take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        // The connection thread exits first and drops the job sender, which
-        // ends the decoders, which ends the presenter.
+        // The connection thread exits first and drops the job senders, which
+        // ends the decoders.
         for thread in self.threads.drain(..).rev() {
             let _ = thread.join();
         }
@@ -635,7 +655,6 @@ fn read_media(
     generation: u64,
     decoders: &Decoders,
 ) -> io::Result<()> {
-    let mut seq = 0u64;
     let mut last_log = clock::now();
     // H.264/HEVC after a drop: later frames reference the dropped one, so
     // drop until the next keyframe.
@@ -671,7 +690,6 @@ fn read_media(
                 let catch_up = video.catch_up;
                 let job = Job {
                     generation,
-                    seq,
                     timestamp_ns: video.timestamp_ns,
                     arrived,
                     codec,
@@ -695,7 +713,6 @@ fn read_media(
                 };
                 match sent {
                     Ok(()) => {
-                        seq += 1;
                         skip_to_keyframe = false;
                     }
                     Err(TrySendError::Full(_)) => {
@@ -749,7 +766,8 @@ fn read_error(e: proto::ReadError) -> io::Error {
     }
 }
 
-fn decode_worker(shared: &Shared, jobs: &Rx<Job>, done: &Tx<Decoded>, free: &Rx<OwnedFrame>) {
+/// Decodes JPEG frames in arrival order and shows each as soon as it is done.
+fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     let mut decoder = match media::jpeg::Decoder::new() {
         Ok(decoder) => decoder,
         Err(e) => {
@@ -757,59 +775,47 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>, done: &Tx<Decoded>, free: &Rx<
             return;
         }
     };
+    // The sink copies what it is shown, so one frame is reused.
+    let mut frame = OwnedFrame::new();
     for job in jobs.iter() {
-        let mut decode_ns = 0;
-        let frame = if job.generation == shared.generation.load(Ordering::Acquire) {
-            let started = Instant::now();
-            let mut frame = free.try_recv().unwrap_or_else(|_| OwnedFrame::new());
-            // A panic must not lose the sequence number, or the presenter
-            // waits on it forever (docs/DESIGN.md D7).
-            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if job.generation != shared.generation.load(Ordering::Acquire)
+            || shared.skip_late(&job, jobs)
+        {
+            continue;
+        }
+        let started = Instant::now();
+        // A panic costs the frame, not the receiver (docs/DESIGN.md D7).
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.decode(&job.data, &mut frame)?;
+            // Bad alpha costs the transparency, not the frame.
+            if !job.alpha.is_empty()
+                && let Err(e) = decoder.decode_alpha(&job.alpha, &mut frame)
+            {
+                shared
+                    .decode_errors
+                    .hit(&format!("{}: alpha: {e}", shared.config.name));
                 decoder.decode(&job.data, &mut frame)?;
-                // Bad alpha costs the transparency, not the frame.
-                if !job.alpha.is_empty()
-                    && let Err(e) = decoder.decode_alpha(&job.alpha, &mut frame)
-                {
-                    shared
-                        .decode_errors
-                        .hit(&format!("{}: alpha: {e}", shared.config.name));
-                    decoder.decode(&job.data, &mut frame)?;
-                }
-                Ok(())
-            }))
-            .unwrap_or_else(|_| {
-                if let Ok(fresh) = media::jpeg::Decoder::new() {
-                    decoder = fresh;
-                }
-                Err(media::jpeg::Error::Codec("decoder panicked".into()))
-            });
-            decode_ns = started.elapsed().as_nanos() as u64;
-            match decoded {
-                Ok(()) => {
-                    shared.decode_errors.clear(&shared.config.name);
-                    Some(frame)
-                }
-                Err(e) => {
-                    shared
-                        .decode_errors
-                        .hit(&format!("{}: {e}", shared.config.name));
-                    None
-                }
             }
-        } else {
-            None
-        };
-        let decoded = Decoded {
-            generation: job.generation,
-            seq: job.seq,
-            timestamp_ns: job.timestamp_ns,
-            arrived: job.arrived,
-            decode_ns,
-            catch_up: false,
-            frame,
-        };
-        if done.send(decoded).is_err() {
-            return;
+            Ok(())
+        }))
+        .unwrap_or_else(|_| {
+            if let Ok(fresh) = media::jpeg::Decoder::new() {
+                decoder = fresh;
+            }
+            Err(media::jpeg::Error::Codec("decoder panicked".into()))
+        });
+        let decode_ns = started.elapsed().as_nanos() as u64;
+        match decoded {
+            Ok(()) => {
+                shared.decode_errors.clear(&shared.config.name);
+                shared.present(&job, decode_ns, Some(&frame));
+            }
+            Err(e) => {
+                shared
+                    .decode_errors
+                    .hit(&format!("{}: {e}", shared.config.name));
+                shared.present(&job, decode_ns, None);
+            }
         }
     }
 }
@@ -871,20 +877,19 @@ struct OpenDecoder {
 /// Decodes H.264/HEVC packets in order with one decoder per stream. After an
 /// error it drops packets until a keyframe and asks the sender for the
 /// current group of pictures.
-fn stream_decode_worker(
-    shared: &Shared,
-    jobs: &Rx<Job>,
-    done: &Tx<Decoded>,
-    free: &Rx<OwnedFrame>,
-) {
+/// Decodes H.264/HEVC packets in order and shows each picture as soon as it
+/// is out.
+fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     let mut open: Option<OpenDecoder> = None;
     let mut awaiting_keyframe = true;
     let mut ask = KeyframeAsk::new();
     // The stream a decoder last failed to open for: retried on its next
     // keyframe, not on every packet.
     let mut failed_open: Option<(u64, Codec, Arc<Vec<u8>>)> = None;
+    // The sink copies what it is shown, so one frame is reused.
+    let mut picture = OwnedFrame::new();
     for job in jobs.iter() {
-        let mut frame = None;
+        let mut shown = false;
         let mut decode_ns = 0;
         if job.generation == shared.generation.load(Ordering::Acquire) {
             let reusable = open.as_ref().is_some_and(|o| {
@@ -906,18 +911,14 @@ fn stream_decode_worker(
             {
                 awaiting_keyframe = false;
                 let started = Instant::now();
-                let mut out: Option<OwnedFrame> = None;
+                let mut out = false;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     o.decoder.decode(&job.data, &mut |decoded| {
                         if job.catch_up {
                             return;
                         }
-                        let mut owned = out
-                            .take()
-                            .or_else(|| free.try_recv().ok())
-                            .unwrap_or_default();
-                        owned.copy_from(decoded);
-                        out = Some(owned);
+                        picture.copy_from(decoded);
+                        out = true;
                     })
                 }));
                 decode_ns = started.elapsed().as_nanos() as u64;
@@ -925,7 +926,7 @@ fn stream_decode_worker(
                     Ok(Ok(_)) => {
                         shared.decode_errors.clear(&shared.config.name);
                         ask.decoded();
-                        frame = out;
+                        shown = out;
                     }
                     Ok(Err(e)) => {
                         shared
@@ -947,17 +948,10 @@ fn stream_decode_worker(
                 }
             }
         }
-        let decoded = Decoded {
-            generation: job.generation,
-            seq: job.seq,
-            timestamp_ns: job.timestamp_ns,
-            arrived: job.arrived,
-            decode_ns,
-            catch_up: job.catch_up,
-            frame,
-        };
-        if done.send(decoded).is_err() {
-            return;
+        // Later packets reference this one, so it is always decoded; when
+        // it is late it is just not shown.
+        if !shared.skip_late(&job, jobs) {
+            shared.present(&job, decode_ns, shown.then_some(&picture));
         }
     }
 }
@@ -989,98 +983,6 @@ fn open_decoder(shared: &Shared, job: &Job) -> Option<OpenDecoder> {
                 .hit(&format!("{}: {e}", shared.config.name));
             None
         }
-    }
-}
-
-/// Hands frames to the sink in arrival order.
-/// Frames decoded but not yet shown, in sequence order, for one generation.
-struct Ready {
-    generation: u64,
-    next: u64,
-    pending: BTreeMap<u64, Decoded>,
-}
-
-impl Ready {
-    fn insert(&mut self, decoded: Decoded, free: &Tx<OwnedFrame>) {
-        if decoded.generation != self.generation {
-            if decoded.generation < self.generation {
-                recycle(free, decoded.frame);
-                return;
-            }
-            self.generation = decoded.generation;
-            self.next = 0;
-            for (_, stale) in std::mem::take(&mut self.pending) {
-                recycle(free, stale.frame);
-            }
-        }
-        self.pending.insert(decoded.seq, decoded);
-    }
-
-    /// Whether the frame after the one being shown is decoded and showable.
-    fn newer_ready(&self) -> bool {
-        self.pending
-            .get(&self.next)
-            .is_some_and(|d| !d.catch_up && d.frame.is_some())
-    }
-}
-
-/// Hands frames to the sink in arrival order. A frame more than
-/// [`LATE_NS`] old is skipped when the next one is already decoded.
-fn present_worker(shared: &Shared, done: &Rx<Decoded>, free: &Tx<OwnedFrame>) {
-    let mut ready = Ready {
-        generation: 0,
-        next: 0,
-        pending: BTreeMap::new(),
-    };
-    for decoded in done.iter() {
-        ready.insert(decoded, free);
-        // Take everything already decoded, so a newer frame can replace a
-        // late one.
-        while let Ok(more) = done.try_recv() {
-            ready.insert(more, free);
-        }
-        while let Some(decoded) = ready.pending.remove(&ready.next) {
-            ready.next += 1;
-            let current = decoded.generation == shared.generation.load(Ordering::Acquire);
-            let mapped = shared.to_local(decoded.timestamp_ns);
-            let now = clock::now();
-            let late = mapped.is_some_and(|capture| now.saturating_sub(capture) > LATE_NS);
-            match (current, decoded.frame.as_ref(), mapped) {
-                _ if decoded.catch_up => {}
-                (true, Some(_), Some(_)) if late && ready.newer_ready() => {
-                    shared.dropped_behind();
-                }
-                (true, Some(frame), Some(capture)) => {
-                    let (color, transfer) = {
-                        let stream = lock(&shared.stream);
-                        (
-                            stream.color.clone().unwrap_or(DEFAULT_COLOR),
-                            stream.transfer,
-                        )
-                    };
-                    if let Some(frame_ref) = frame.as_frame_ref() {
-                        shared.sink.video(&frame_ref, capture, &color, transfer);
-                        let now = clock::now();
-                        lock(&shared.stats).presented(
-                            now,
-                            capture,
-                            decoded.arrived,
-                            decoded.decode_ns,
-                        );
-                        shared.caught_up(now);
-                    }
-                }
-                (true, _, _) => lock(&shared.stats).dropped(),
-                _ => {}
-            }
-            recycle(free, decoded.frame);
-        }
-    }
-}
-
-fn recycle(free: &Tx<OwnedFrame>, frame: Option<OwnedFrame>) {
-    if let Some(frame) = frame {
-        let _ = free.try_send(frame);
     }
 }
 

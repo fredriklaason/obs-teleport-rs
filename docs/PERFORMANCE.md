@@ -19,10 +19,10 @@ Deliberately out of reach, to show where the limits are:
 
 The project's main use is games, so from the game scene on, the headline
 numbers are `game-1080p60` (the shipped defaults: NV12, quality 90,
-paired) and `game-4k60`. The test card's history stays below for
+Open since the default changed) and `game-4k60`. The test card's history stays below for
 comparison.
 
-Status after the game scene: 1080p60 p95 2.5 ms, 4K60 p95 5.1 ms, bits
+Status after the game scene and fewer hand-offs: 1080p60 p95 1.9 ms, 4K60 p95 5.1 ms, bits
 unchanged, and **the 10-minute run is met**: 36,000 of 36,000 frames at
 1080p60, none missing, reordered or repeated (p95 2.1 ms, worst frame
 45 ms).
@@ -37,12 +37,13 @@ Load 1 (one core kept busy) unless stated.
 | Strips | 2.4 ms | 7.0 ms | 135 | 45 % | 8 strips per frame, coded at once, stitched with restart markers; quality identical |
 | Faster cuts, 16 strips | 1.7 ms | 5.4 ms | 135 | 45 % | The receiver finds restart markers with a vectorised search and copies strips on their own threads; up to 16 strips |
 
-Game scene (`game-1080p60` is paired, so it includes encryption):
+Game scene (`game-1080p60` runs the defaults: paired until the Open default, then unencrypted):
 
 | Step | game-1080p60 p95 | game-4k60 p95 | game-1080p60 Mbit/s | game-1080p60 CPU | Notes |
 |---|---|---|---|---|---|
 | Game scene added | 2.8 ms | 5.2 ms | 166 | 66 % | Strips as above; about 335 KB per 1080p frame, more than the card's 280 KB |
 | ring for Noise | 2.5 ms | 5.1 ms | 161 | 65 % | `snow`'s ring backend: same cipher and wire format; `jpeg-1080p60-paired` 2.8 → 2.2 ms |
+| Open default, fewer hand-offs | 1.9 ms | 5.2 ms | 161 | 58 % | Open is the default now, so the scenario no longer encrypts. One encode thread sends each frame itself; one decode thread presents each itself (no orderer, no presenter). `jpeg-1080p60` 1.7 → 1.6 ms; `slow-receiver` p50 48 → 37 ms |
 
 JPEG quality on the game scene, load 1:
 
@@ -94,8 +95,9 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   the median against whole-frame coding (game scene p50 4.7 vs 13.0 ms).
   But p95 swings between 15 and 35 ms either way: encode and decode stay
   near 2 ms each, and the rest is threads waiting to be scheduled between
-  hand-offs. Raising thread QoS made no consistent difference. Fewer
-  thread hand-offs is the next latency lever.
+  hand-offs. Raising thread QoS made no consistent difference. Removing the
+  orderer and presenter threads brought p95 under full load to 9.5–14.6 ms
+  over three runs, from 11–23 ms.
 - **Buffered output.** The receiver hands OBS frames with their capture
   time, and OBS shows them at that time (the low-latency switch turns this
   off). For a gaming PC sending to a streaming PC, that keeps fast pans

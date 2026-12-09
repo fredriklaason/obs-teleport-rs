@@ -63,7 +63,7 @@ decisions as D1–D8 and O1–O3. P0–P8 are the build phases listed in
 
 - **O1 Name:** `obs-teleport-rs`.
 - **O2 Minimum OBS version:** **32.0**. Headers are pinned to the 32.0.0 tag. It has `obs_view_add2` and `obs_canvas_*` (confirmed in P6).
-- **O3 Auth default:** Paired by default, with an explicit "Open (no pairing)" sender option for trusted networks.
+- **O3 Auth default:** Paired by default, with an explicit "Open (no pairing)" sender option for trusted networks. Changed after 1.0.0: Open by default, since most streamers send between their own machines on a home LAN; Paired stays one setting away.
 
 ## 3. Repository layout
 
@@ -177,10 +177,15 @@ receiver plays one (its choice, else the lowest sent).
   so padded `linesize` costs nothing. NV12/YUY2/UYVY/YVYU are converted to planar
   in `media::convert`, row by row using `linesize`. BGRA/BGRX/RGBA/BGR3 each
   have their own correct conversion; there is no shared "4 bytes per pixel" path.
-- A parallel encode pool (cores/2) keeps output in order. Receiver decode uses the
-  same pool. Contexts are reused per worker instead of upstream's
+- One encode thread per sender and one decode thread per receiver, so frames
+  stay in order with no thread to reorder them. The encode thread sends each
+  frame as soon as it is encoded, and the decode thread hands each to OBS as
+  soon as it is decoded: two fewer thread hand-offs per frame than a pool
+  with an orderer, which matters most when a game keeps every core busy.
+  The sender holds at most two frames (one encoding, one waiting) and drops
+  new ones beyond that. Contexts are reused instead of upstream's
   `tj3Init`/`tj3Destroy` per frame.
-- Each frame is cut into up to 8 horizontal strips of whole MCU rows that
+- Each frame is cut into up to 16 horizontal strips of whole MCU rows that
   encode at once on a small crew of threads (`media::crew`). The strips are
   stitched into one baseline JPEG with a restart marker between them
   (`media::strips`), so any JPEG decoder, including 1.0.0 receivers, reads
@@ -283,8 +288,9 @@ out darker on the receiver.
   network. They hand off to a channel with `try_send`.
 - The receiver never waits for busy decoders. It keeps reading and drops video
   when the decode queue is full (a codec stream then drops to the next
-  keyframe), and skips a decoded frame more than 50 ms late when a newer one is
-  ready. A joiner's cached group is the exception: it waits, so it decodes
+  keyframe), and skips a frame more than 50 ms late when a newer one is
+  waiting (a JPEG is then not decoded at all; a codec stream decodes it but
+  does not show it). A joiner's cached group is the exception: it waits, so it decodes
   whole. Reading on means a slow receiver does not push back on the sender
   over a fast link: socket buffers would otherwise hold seconds of video that
   nothing can skip. When the network is the bottleneck, the sender's queue
