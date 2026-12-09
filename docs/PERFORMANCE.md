@@ -99,6 +99,39 @@ Apple's encoder cannot reach 4 ms. NVIDIA's (NVENC) is the open question:
 `h264-nvenc-game-1440p60` and `hevc-nvenc-game-1440p60` are ready, with
 steps for a Windows PC in HARNESS.md.
 
+## OBS around Teleport RS
+
+The harness times a frame from the sender's push to the receiver's
+hand-off. OBS adds time on both sides of that, and `cargo xtask smoke`
+measures it in real libobs on macOS (OpenGL, 1080p60): an engine sender
+streams frames whose brightness counts them to a Teleport RS source on
+OBS's output, and a raw video callback, the path the program sender's
+output takes, sees each composited frame. Measured on 2026-12-09:
+
+| Step | Buffered (default) | "Show frames as soon as they arrive" |
+|---|---|---|
+| Receiving OBS: hand-off → the render tick that shows the frame | 28-42 ms before; **12-19 ms** after the fix below | 0.4-9 ms, but 3-26 % of frames never shown |
+| Sending OBS: render tick → raw output | 21-23 ms | same |
+
+- **Receiving side, fixed.** OBS paces a buffered async source from the
+  first frame it gets (`ready_async_frame` in libobs): that frame's
+  lateness becomes every later frame's, for the whole connection. The first
+  frames after connecting are late while the decoder starts and the clock
+  settles, so the hold was 28-42 ms, different per connection. The source
+  now hands OBS video only once a connection has streamed for 1 s, so OBS
+  anchors on a settled frame. What remains is the first shown frame's phase
+  against OBS's render tick (0-17 ms) and sometimes one more tick.
+  Unbuffered is a few ms faster still but drops frames whenever two land
+  between ticks, so buffered stays the default.
+- **Sending side, open.** OBS hands a rendered frame to raw outputs (the
+  program sender, NDI and recording alike) about 21 ms, 1.3 frames, after
+  its render tick: it copies the frame off the GPU and maps the copy a tick
+  later, so as not to stall rendering. Reading the frame back in a render
+  callback and mapping it at once would save most of that, at the cost of
+  stalling OBS's render thread for the copy each frame. Not tried yet.
+- The engine's own share here is 7 ms rather than the harness's 1 ms: the
+  smoke's sender runs in a debug build.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
