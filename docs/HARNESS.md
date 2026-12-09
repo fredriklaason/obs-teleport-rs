@@ -85,5 +85,7 @@ harness before and after with `--baseline` and report the deltas.
 - JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
 - Localhost only: no packet loss, jitter or bandwidth limits.
 - Video only; audio is not measured.
+- `jpeg-4k30` needs more than CI's 4-vCPU Linux runner, where it drops
+  about 12 % of frames, so Linux CI leaves it out.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the
   report; compare speed locally with a baseline.
