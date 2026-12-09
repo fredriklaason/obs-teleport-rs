@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3 (2026-12-09)
 
 - HEVC and H.264 send a keyframe every 2 s instead of every second, and a
   new Keyframe Interval setting (under Show Advanced) offers 1, 2 or 4 s.
@@ -17,7 +17,9 @@
   docs/PERFORMANCE.md now say so.
 - `cargo harness --link <Mbit/s>` sends the stream through a link limited
   to that rate (940 for gigabit Ethernet), so wire time shows up in the
-  latency. New scenarios jpeg-1440p60 and game-1440p60.
+  latency. New scenarios jpeg-1440p60 and game-1440p60, H.264 and HEVC at
+  1440p from Apple's encoder, and from NVIDIA's on Windows where FFmpeg
+  has it (steps in docs/HARNESS.md).
 
 ## 1.1.2 (2026-12-09)
 
