@@ -104,9 +104,7 @@ pub fn all() -> Vec<Scenario> {
             quality: 90,
             paired: false,
             slow_sink_ms: Some(40),
-            known_issue: Some(
-                "The receiver stops reading when it falls behind and relies on TCP backpressure, but socket buffers hold seconds of video, so the sender never drops and latency grows without bound.",
-            ),
+            known_issue: None,
         },
     ]
 }
@@ -531,9 +529,9 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
             format!("{} of {} frames shown", o.received, o.sent),
         );
         check(
-            "drops instead of queueing",
-            o.latency_ms.p95 < 1000.0,
-            format!("latency p95 {:.0} ms (limit 1000)", o.latency_ms.p95),
+            "drops instead of queueing: latency p95 under 250 ms",
+            o.latency_ms.p95 < 250.0,
+            format!("p95 {:.1} ms", o.latency_ms.p95),
         );
     } else {
         check(

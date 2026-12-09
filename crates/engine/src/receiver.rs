@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver as Rx, Sender as Tx, bounded};
+use crossbeam_channel::{Receiver as Rx, Sender as Tx, TrySendError, bounded};
 use media::video::{VideoCodec, VideoDecoder};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::Auth;
@@ -149,6 +149,10 @@ struct Shared {
     /// Bumped on every (re)connect; frames from an older connection are dropped.
     generation: AtomicU64,
     decode_errors: Episode,
+    /// Video dropped because this receiver cannot keep up (docs/DESIGN.md §8).
+    behind: Episode,
+    /// When video was last dropped for being behind (process clock, ns).
+    last_behind_ns: AtomicU64,
     /// Sender clock → local clock, per connection.
     clock: Mutex<ClockEstimator>,
     stats: Mutex<Recorder>,
@@ -176,7 +180,28 @@ impl Default for Stream {
     }
 }
 
+/// A frame this late is not shown when a newer one is already decoded, so a
+/// receiver that falls behind catches up to live instead of queueing.
+const LATE_NS: u64 = 50_000_000;
+/// An episode of falling behind ends after this long without a drop.
+const BEHIND_QUIET_NS: u64 = 2_000_000_000;
+
 impl Shared {
+    /// Counts a frame dropped for being behind.
+    fn dropped_behind(&self) {
+        lock(&self.stats).dropped();
+        self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
+        self.behind.hit(&self.config.name);
+    }
+
+    /// Ends the falling-behind episode once drops have stopped for a while.
+    fn caught_up(&self, now: u64) {
+        let last = self.last_behind_ns.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) > BEHIND_QUIET_NS {
+            self.behind.clear(&self.config.name);
+        }
+    }
+
     fn set_stream_info(&self, info: StreamInfo) {
         let mut stream = lock(&self.stream);
         stream.codec = info.codec;
@@ -256,6 +281,8 @@ impl Receiver {
             keyframe_wanted: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
             decode_errors: Episode::new("dropping corrupt frames"),
+            behind: Episode::new("receiver behind, dropping video"),
+            last_behind_ns: AtomicU64::new(0),
             clock: Mutex::new(ClockEstimator::new()),
             stats: Mutex::new(Recorder::default()),
         });
@@ -610,6 +637,9 @@ fn read_media(
 ) -> io::Result<()> {
     let mut seq = 0u64;
     let mut last_log = clock::now();
+    // H.264/HEVC after a drop: later frames reference the dropped one, so
+    // drop until the next keyframe.
+    let mut skip_to_keyframe = false;
     loop {
         let message = match proto::read_message(stream).map_err(read_error)? {
             Some(message) => message,
@@ -631,6 +661,14 @@ fn read_media(
                     Codec::H264 | Codec::Hevc => &decoders.stream,
                     Codec::Unknown(_) => continue,
                 };
+                let stream_codec = codec != Codec::Jpeg;
+                if stream_codec && skip_to_keyframe && !video.keyframe {
+                    if !video.catch_up {
+                        shared.dropped_behind();
+                    }
+                    continue;
+                }
+                let catch_up = video.catch_up;
                 let job = Job {
                     generation,
                     seq,
@@ -643,11 +681,30 @@ fn read_media(
                     data: video.data,
                     alpha: video.alpha,
                 };
-                seq += 1;
-                // Blocks while decoders are busy: TCP backpressure then makes
-                // the sender drop video for this receiver (docs/DESIGN.md §8).
-                if decoder.send(job).is_err() {
-                    return Ok(());
+                // Never wait for busy decoders: drop here and keep reading, so
+                // video does not pile up in socket buffers and the sender's
+                // queue, where nothing can skip it (docs/DESIGN.md §8).
+                // The cached group a joiner catches up with is a bounded burst
+                // that must decode whole, so it waits for the decoder.
+                let sent = if catch_up {
+                    decoder
+                        .send(job)
+                        .map_err(|e| TrySendError::Disconnected(e.0))
+                } else {
+                    decoder.try_send(job)
+                };
+                match sent {
+                    Ok(()) => {
+                        seq += 1;
+                        skip_to_keyframe = false;
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        if !catch_up {
+                            shared.dropped_behind();
+                        }
+                        skip_to_keyframe = stream_codec;
+                    }
+                    Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
             Message::Audio(audio) => {
@@ -936,29 +993,63 @@ fn open_decoder(shared: &Shared, job: &Job) -> Option<OpenDecoder> {
 }
 
 /// Hands frames to the sink in arrival order.
-fn present_worker(shared: &Shared, done: &Rx<Decoded>, free: &Tx<OwnedFrame>) {
-    let mut generation = 0u64;
-    let mut next = 0u64;
-    let mut pending: BTreeMap<u64, Decoded> = BTreeMap::new();
-    for decoded in done.iter() {
-        if decoded.generation != generation {
-            if decoded.generation < generation {
+/// Frames decoded but not yet shown, in sequence order, for one generation.
+struct Ready {
+    generation: u64,
+    next: u64,
+    pending: BTreeMap<u64, Decoded>,
+}
+
+impl Ready {
+    fn insert(&mut self, decoded: Decoded, free: &Tx<OwnedFrame>) {
+        if decoded.generation != self.generation {
+            if decoded.generation < self.generation {
                 recycle(free, decoded.frame);
-                continue;
+                return;
             }
-            generation = decoded.generation;
-            next = 0;
-            for (_, stale) in std::mem::take(&mut pending) {
+            self.generation = decoded.generation;
+            self.next = 0;
+            for (_, stale) in std::mem::take(&mut self.pending) {
                 recycle(free, stale.frame);
             }
         }
-        pending.insert(decoded.seq, decoded);
-        while let Some(decoded) = pending.remove(&next) {
-            next += 1;
+        self.pending.insert(decoded.seq, decoded);
+    }
+
+    /// Whether the frame after the one being shown is decoded and showable.
+    fn newer_ready(&self) -> bool {
+        self.pending
+            .get(&self.next)
+            .is_some_and(|d| !d.catch_up && d.frame.is_some())
+    }
+}
+
+/// Hands frames to the sink in arrival order. A frame more than
+/// [`LATE_NS`] old is skipped when the next one is already decoded.
+fn present_worker(shared: &Shared, done: &Rx<Decoded>, free: &Tx<OwnedFrame>) {
+    let mut ready = Ready {
+        generation: 0,
+        next: 0,
+        pending: BTreeMap::new(),
+    };
+    for decoded in done.iter() {
+        ready.insert(decoded, free);
+        // Take everything already decoded, so a newer frame can replace a
+        // late one.
+        while let Ok(more) = done.try_recv() {
+            ready.insert(more, free);
+        }
+        while let Some(decoded) = ready.pending.remove(&ready.next) {
+            ready.next += 1;
             let current = decoded.generation == shared.generation.load(Ordering::Acquire);
             let mapped = shared.to_local(decoded.timestamp_ns);
+            let now = clock::now();
+            let late = mapped.is_some_and(|capture| now.saturating_sub(capture) > LATE_NS);
             match (current, decoded.frame.as_ref(), mapped) {
                 _ if decoded.catch_up => {}
+                (true, Some(_), Some(_)) if late && ready.newer_ready() => {
+                    shared.dropped_behind();
+                }
                 (true, Some(frame), Some(capture)) => {
                     let (color, transfer) = {
                         let stream = lock(&shared.stream);
@@ -976,6 +1067,7 @@ fn present_worker(shared: &Shared, done: &Rx<Decoded>, free: &Tx<OwnedFrame>) {
                             decoded.arrived,
                             decoded.decode_ns,
                         );
+                        shared.caught_up(now);
                     }
                 }
                 (true, _, _) => lock(&shared.stats).dropped(),

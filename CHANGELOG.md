@@ -8,8 +8,11 @@
   `summary.md`, checks delivery, order, quality and latency bounds, and
   compares speed against a baseline report. CI runs it on macOS and Linux
   and uploads the report. See docs/HARNESS.md.
-- Known issue found by the harness: a receiver that cannot keep up builds
-  seconds of latency instead of dropping frames (`slow-receiver` scenario).
+- Fixed: a receiver that could not decode or show frames as fast as they
+  arrived built up seconds of delay, because it waited on its decoders and
+  socket buffers held the backlog. It now keeps reading and drops late
+  frames (H.264/HEVC to the next keyframe). In the `slow-receiver` harness
+  scenario, latency p95 went from 2.6 s to 65 ms.
 
 ## 1.0.0 (2026-12-09)
 
