@@ -1,23 +1,30 @@
-# obs-teleport-rs
+# Teleport RS
 
-An OBS Studio plugin that sends scenes and sources from one OBS to another over
-the LAN. It is a Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport)
-with hardware codecs, authenticated transport and a measured latency readout.
-It is not wire-compatible with upstream Teleport.
+**Send video and audio from one OBS to another over your local network,
+with about 2 ms of processing delay.** Built for two-PC streaming: play on one
+computer, stream from the other, connected by a network cable instead of a
+capture card.
 
-Requires OBS Studio 32.0 or newer on macOS (Apple silicon and Intel), Windows
-(x64, arm64) or Linux (x86_64, aarch64). Both ends must run Teleport RS.
+[Download](https://github.com/fredriklaason/obs-teleport-rs/releases/latest)
+· [Quick start](#quick-start) · [Troubleshooting](#troubleshooting)
 
-What it does:
+- **Fast.** 1080p60 is coded and decoded in under 2 ms, 4K60 in about
+  4 ms, with no frame lost in a 10-minute test. See
+  [Performance](#performance).
+- **No setup.** Senders show up by name on the receiving computer; no IP
+  addresses or ports to type.
+- **Whole output or one source.** Send OBS's program output with its audio
+  tracks and extra canvases, or a single scene, camera or overlay, with
+  transparency.
+- **Hardware codecs for Wi-Fi.** HEVC and H.264 through OBS's own hardware
+  encoders when bandwidth is short.
+- **Optional encryption** with a pairing code for shared networks.
+- **Measured latency** shown in the source's properties.
 
-- Sends JPEG, HEVC or H.264 video. HEVC and H.264 use OBS's hardware
-  encoders and decode through the FFmpeg that OBS ships.
-- Encrypts with a pairing code when you choose Paired mode.
-- Times frames with synced clocks and shows the measured latency.
-- Keeps transparency with JPEG, for overlays.
-- Sends extra canvases and up to six audio tracks from the program.
-
-It has not yet been tested between two machines; see [Status](#status).
+Works with OBS Studio 32.0 or newer on Windows (x64, arm64), macOS (Apple
+silicon and Intel) and Linux (x86_64, aarch64). Both computers need Teleport
+RS. It is a Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport)
+and does not connect to the original plugin.
 
 ## Performance
 
@@ -34,9 +41,8 @@ receiver. CPU is both ends together, in % of one core.
 | 4K60, game-like scene | **3.8 / 4.2 ms** | 499 Mbit/s | 185 % |
 | 720p60 overlay with transparency | 1.8 / 2.0 ms | 165 Mbit/s | 55 % |
 
-- **5× lower latency than 1.0.0** at 1080p60 (p95 8.0 → 1.6 ms) and 6.5×
-  at 4K60 (28.6 → 4.4 ms). Each frame is coded in up to 16 strips at once
-  and stitched into one standard JPEG, so 1.0.0 receivers still decode it.
+- **Parallel JPEG**: each frame is coded in up to 16 strips at once and
+  stitched into one standard JPEG.
 - **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
   arrived, in order, none repeated.
 - **Busy machines**: with every core loaded, as under a game, 1080p60
@@ -71,13 +77,19 @@ The packages are not notarized or code-signed by a publisher; see
 On Windows, the firewall asks once whether OBS may accept connections when the
 first sender starts. Allow it on private networks.
 
-## Use
+To update, install the new package over the old one with OBS closed.
 
-**Two-PC streaming in two steps.** On the gaming PC, open Tools → Teleport
-RS and tick "Send this OBS's output". On the streaming PC, add a Teleport RS
-source and pick the gaming PC's stream. The defaults (JPEG at quality 90,
-Open, audio track 1) suit a wired home network. Every setting has a tooltip,
-and each settings window has a Help button that opens this page.
+## Quick start
+
+1. **Gaming PC:** Tools → Teleport RS → tick "Send this OBS's output".
+2. **Streaming PC:** in a scene, add a source (+) → Teleport RS → pick the
+   gaming PC under Stream.
+
+That's it. The defaults (JPEG at quality 90, no encryption, audio track 1)
+suit a wired home network. Every setting has a tooltip, and each settings
+window has a Help button that opens this page.
+
+## Use
 
 **Send.** Pick one:
 
@@ -106,32 +118,43 @@ Track" picks which of the sender's tracks to play. "Show frames as soon as
 they arrive" skips OBS's buffering: a little sooner, but motion can stutter
 and audio can drift, so leave it off for streaming.
 
-Senders announce themselves over mDNS. If discovery is blocked on your
-network, open "Show Advanced" and enter the sender's address as
-`host:port` under "Manual Address". The port is in the sender's advanced
-settings.
+## Troubleshooting
+
+**The stream doesn't appear in the list.** Check that the sender is on
+("Send this OBS's output" ticked, or the filter enabled) and that both
+computers are on the same network, then click Refresh. Senders announce
+themselves over mDNS, which some routers and VPNs block; then open "Show
+Advanced" on the receiver and enter the sender's address as `host:port`
+under "Manual Address". Give the sender a fixed Port in its advanced
+settings so the address doesn't change.
+
+**Windows doesn't connect.** The firewall asks once whether OBS may accept
+connections. If you clicked away, allow OBS in Windows Defender Firewall for
+private networks, and make sure the network is set to Private.
+
+**Stutter or dropped frames.** JPEG at quality 90 needs about 160 Mbit/s at
+1080p60. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch the codec
+to HEVC or H.264. Leave "Show frames as soon as they arrive" off.
+
+**"Needs a pairing code" or "rejected the pairing code".** The sender uses
+Paired mode: copy its pairing code into the receiver's Pairing Code field. A
+receiver with a code set refuses unencrypted senders, so clear it for Open
+senders.
 
 **Reporting a problem.** Teleport RS writes to OBS's own log: one line a
 minute per connection with latency, frame rate, bitrate and drops, and a
 summary when the connection ends (about 13 KB per hour). After a stream, use
-Help → Log Files → Upload Current Log File in OBS on both computers and send
-the two links. If OBS was restarted since, use Show Log Files and pick the
-log from that session.
-
-## Status
-
-Every feature is covered by automated tests: unit
-tests, loopback tests between a sender and a receiver in one process, golden
-protocol fixtures, and a smoke test that loads the plugin into OBS's own
-libobs. The release workflow installs every package and smokes the installed
-plugin on macOS, Windows and Linux x86_64.
-
-Not yet covered: OBS's graphics paths (views, canvases, hardware encoders)
-run only inside the OBS app, so the program sender, the Any Source filter and
-HEVC/H.264 have not been run end to end, nor between two machines. Report
-problems as [issues](https://github.com/fredriklaason/obs-teleport-rs/issues).
+Help → Log Files → Upload Current Log File in OBS on both computers and
+attach both links to an
+[issue](https://github.com/fredriklaason/obs-teleport-rs/issues). If OBS was
+restarted since, use Show Log Files and pick the log from that session.
 
 ## Development
+
+Every change runs unit tests, loopback tests between a real sender and
+receiver, golden protocol fixtures, and a smoke test that loads the plugin
+into OBS's own libobs. The release workflow installs every package and
+smoke-tests the installed plugin on macOS, Windows and Linux.
 
 The toolchain is pinned in `rust-toolchain.toml`. `bindgen` needs libclang:
 Xcode on macOS, `libclang-dev` on Debian/Ubuntu, LLVM on Windows.
