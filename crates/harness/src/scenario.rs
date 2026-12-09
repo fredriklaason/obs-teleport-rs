@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use engine::media::encode::{EncodeConfig, Packet, VideoEncoder};
 use engine::media::video::VideoCodec;
-use engine::media::{FrameRef, PixelFormat};
+use engine::media::{FrameRef, OwnedFrame, PixelFormat};
 use engine::proto::{Codec, ColorInfo, Transfer, VideoInfo};
 use engine::{
     AudioFrame, Discovery, FrameSink, PairingCode, Receiver, ReceiverConfig, Sender, SenderConfig,
@@ -482,7 +482,9 @@ struct SinkState {
     audio: Vec<AudioArrival>,
     /// Indices to keep a copy of; the first frame at or after each.
     wanted: Vec<u32>,
-    samples: Vec<(u32, Rgba)>,
+    /// Copied as they arrive and converted after the run, so sampling does
+    /// not stall the receiver.
+    samples: Vec<(u32, OwnedFrame)>,
     status: Option<Status>,
 }
 
@@ -508,9 +510,9 @@ impl FrameSink for Sink {
                 && state.wanted.first().is_some_and(|&w| index >= w)
             {
                 state.wanted.remove(0);
-                if let Some(rgba) = pattern::to_rgba(frame) {
-                    state.samples.push((index, rgba));
-                }
+                let mut copy = OwnedFrame::new();
+                copy.copy_from(frame);
+                state.samples.push((index, copy));
             }
         }
         if let Some(slow) = self.slow {
@@ -534,6 +536,19 @@ impl FrameSink for Sink {
         self.state.lock().unwrap().status = Some(status.clone());
         self.changed.notify_all();
     }
+}
+
+/// Frames whose PSNR is measured: a quarter and three quarters in, and
+/// between them the keyframe nearest the middle (keyframes come every 2 s,
+/// as the plugin sends them), because a low-latency hardware encoder at a
+/// constant bitrate can starve its keyframes and show a soft frame there.
+fn sample_indices(total: u64, fps: u32) -> Vec<u32> {
+    let gop = 2 * u64::from(fps).max(1);
+    let keyframe = (total / 2 / gop).max(1) * gop;
+    let mut wanted = vec![total / 4, keyframe.min(total - 1), total * 3 / 4];
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted.into_iter().map(|i| i as u32).collect()
 }
 
 fn color() -> ColorInfo {
@@ -635,7 +650,7 @@ fn run_inner(
     let port = link.as_ref().map_or(sender.port(), crate::link::Link::port);
     let sink = Arc::new(Sink {
         state: Mutex::new(SinkState {
-            wanted: [1, 2, 3].map(|q| (total * q / 4) as u32).to_vec(),
+            wanted: sample_indices(total, scenario.fps),
             ..SinkState::default()
         }),
         changed: Condvar::new(),
@@ -828,10 +843,12 @@ fn run_inner(
     let samples: Vec<Sample> = state
         .samples
         .into_iter()
-        .map(|(index, received)| Sample {
-            index,
-            source: pattern.rgba(u64::from(index)),
-            received,
+        .filter_map(|(index, copy)| {
+            Some(Sample {
+                index,
+                source: pattern.rgba(u64::from(index)),
+                received: pattern::to_rgba(&copy.as_frame_ref()?)?,
+            })
         })
         .collect();
     for sample in &samples {

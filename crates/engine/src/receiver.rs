@@ -146,6 +146,11 @@ struct Shared {
     keyframe_wanted: Arc<AtomicBool>,
     /// Bumped on every (re)connect; frames from an older connection are dropped.
     generation: AtomicU64,
+    /// The generation whose H.264/HEVC decoder has decoded a picture. Until
+    /// then the reader waits for the decoder instead of dropping: opening a
+    /// hardware decoder can take a few hundred milliseconds, and dropping
+    /// behind it would cost everything up to the next keyframe.
+    stream_started: AtomicU64,
     decode_errors: Episode,
     /// Video dropped because this receiver cannot keep up (docs/DESIGN.md §8).
     behind: Episode,
@@ -314,6 +319,7 @@ impl Receiver {
             stream: Mutex::new(Stream::default()),
             keyframe_wanted: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
+            stream_started: AtomicU64::new(0),
             decode_errors: Episode::new("dropping corrupt frames"),
             behind: Episode::new("receiver behind, dropping video"),
             last_behind_ns: AtomicU64::new(0),
@@ -705,8 +711,11 @@ fn read_media(
                 // video does not pile up in socket buffers and the sender's
                 // queue, where nothing can skip it (docs/DESIGN.md §8).
                 // The cached group a joiner catches up with is a bounded burst
-                // that must decode whole, so it waits for the decoder.
-                let sent = if catch_up {
+                // that must decode whole, so it waits for the decoder; so does
+                // a stream whose decoder is still opening.
+                let opening =
+                    stream_codec && shared.stream_started.load(Ordering::Acquire) != generation;
+                let sent = if catch_up || opening {
                     decoder
                         .send(job)
                         .map_err(|e| TrySendError::Disconnected(e.0))
@@ -932,6 +941,9 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 decode_ns = started.elapsed().as_nanos() as u64;
                 match result {
                     Ok(Ok(_)) => {
+                        shared
+                            .stream_started
+                            .store(job.generation, Ordering::Release);
                         shared.decode_errors.clear(&shared.config.name);
                         ask.decoded();
                         shown = out;
