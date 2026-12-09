@@ -103,6 +103,14 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   off). For a gaming PC sending to a streaming PC, that keeps fast pans
   smooth and audio in sync, which matters more than a few milliseconds
   when viewers are seconds behind. Default stays buffered.
+- **Small machines and bursts.** On CI's 3-vCPU macOS runners the sender
+  dropped 18 % of 1080p60 frames with room for two frames (one encoding,
+  one waiting). After the VM pauses a thread, frames arrive back to back,
+  as OBS delivers them after its video thread stalls. Room for four cut
+  drops to about 2 % (3 % for three); latency on this Mac did not change.
+  Turning strips off there was worst (40 % dropped), and one helper thread
+  instead of two was no better than two. The runners also slow down over
+  a job: the same run at the end dropped twice as many frames.
 - **Strip count.** On 12 performance cores, 12 and 16 strips beat 8 at the
   same CPU (1080p60 p95 2.2 → 1.8 ms, 4K60 6.5 → 5.2 ms); 16 is no worse
   than 12.

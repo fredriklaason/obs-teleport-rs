@@ -182,8 +182,8 @@ receiver plays one (its choice, else the lowest sent).
   frame as soon as it is encoded, and the decode thread hands each to OBS as
   soon as it is decoded: two fewer thread hand-offs per frame than a pool
   with an orderer, which matters most when a game keeps every core busy.
-  The sender holds at most two frames (one encoding, one waiting) and drops
-  new ones beyond that. Contexts are reused instead of upstream's
+  The sender holds at most four frames (one encoding, three waiting, enough
+  for the burst OBS delivers after a stall) and drops new ones beyond that. Contexts are reused instead of upstream's
   `tj3Init`/`tj3Destroy` per frame.
 - Each frame is cut into up to 16 horizontal strips of whole MCU rows that
   encode at once on a small crew of threads (`media::crew`). The strips are
