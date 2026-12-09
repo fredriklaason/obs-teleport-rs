@@ -83,6 +83,18 @@ pub fn all() -> Vec<Scenario> {
             known_issue: None,
         },
         Scenario {
+            name: "jpeg-4k60",
+            description: "I420 3840×2160 at 60 fps: the most a single frame can cost.",
+            format: PixelFormat::I420,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            quality: 90,
+            paired: false,
+            slow_sink_ms: None,
+            known_issue: None,
+        },
+        Scenario {
             name: "jpeg-overlay-alpha",
             description: "BGRA 720p60 with a transparency ramp: the alpha path for overlays.",
             format: PixelFormat::Bgra,

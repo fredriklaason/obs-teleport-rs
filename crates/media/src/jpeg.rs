@@ -1,4 +1,5 @@
-//! JPEG encode and decode on one reused libjpeg-turbo handle each.
+//! JPEG encode and decode on reused libjpeg-turbo handles. Each frame is cut
+//! into strips that are coded in parallel (see [`strips`]).
 //!
 //! Packed RGB frames become RGB-colourspace 4:4:4 JPEGs, so colour survives
 //! without knowing the sender's YUV matrix; they decode to [`PixelFormat::Bgrx`].
@@ -11,15 +12,17 @@
 //! [`Decoder::decode_alpha`] adds it to a decoded frame as I40A, I42A, YUVA
 //! or BGRA.
 
+use std::ffi::c_int;
 use std::fmt;
+use std::sync::Mutex;
 
-use turbojpeg::{
-    Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvImage, YuvPlanesImage,
-};
+use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
 use crate::convert::{self, Scratch, Yuv};
+use crate::crew::Crew;
 use crate::format::{MAX_DIMENSION, PixelFormat};
 use crate::frame::{FrameRef, MAX_PLANES, OwnedFrame, PlaneLayout};
+use crate::strips::{self, Split, Strip};
 
 /// Row alignment of decoded planes.
 const DECODE_ALIGN: usize = 32;
@@ -98,20 +101,91 @@ impl From<turbojpeg::Error> for Error {
     }
 }
 
-/// Compresses frames. Keep one per worker; the handle, output buffer and
-/// conversion scratch are reused across frames.
+/// Most strips a frame is cut into. More cores than this gain little
+/// latency for the wake-ups they cost.
+const MAX_STRIPS: usize = 8;
+
+/// The threads that code strips, or None on a one-core machine (frames are
+/// then coded whole).
+fn crew() -> Option<&'static Crew> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 2 {
+        return None;
+    }
+    Crew::get(cores.min(MAX_STRIPS) - 1)
+}
+
+/// Strips to cut a frame into: one per thread, the caller included.
+fn strips_wanted() -> usize {
+    crew().map_or(1, |crew| crew.helpers() + 1)
+}
+
+/// Runs `code` on each (lane, item) pair, on the crew when there are
+/// several. `lanes` must be at least as many as `work`.
+fn each_lane<L: Send, T: Send>(
+    lanes: &mut [L],
+    work: Vec<T>,
+    code: impl Fn(&mut L, T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    match crew() {
+        Some(crew) if work.len() > 1 => {
+            let slots: Vec<Mutex<Option<(&mut L, T)>>> = lanes
+                .iter_mut()
+                .zip(work)
+                .map(|pair| Mutex::new(Some(pair)))
+                .collect();
+            let failure = Mutex::new(None);
+            crew.for_each(slots.len(), &|i| {
+                let taken = slots[i].lock().ok().and_then(|mut slot| slot.take());
+                if let Some((lane, item)) = taken
+                    && let Err(e) = code(lane, item)
+                    && let Ok(mut failure) = failure.lock()
+                {
+                    failure.get_or_insert(e);
+                }
+            });
+            match failure.into_inner() {
+                Ok(Some(e)) => Err(e),
+                _ => Ok(()),
+            }
+        }
+        _ => lanes
+            .iter_mut()
+            .zip(work)
+            .try_for_each(|(lane, item)| code(lane, item)),
+    }
+}
+
+/// Compresses frames. Keep one per worker; handles, output buffers and
+/// conversion scratch are reused across frames. Each frame is cut into
+/// strips that compress in parallel and are joined into one standard JPEG
+/// (see [`strips`]).
 pub struct Encoder {
-    compressor: Compressor,
-    output: OutputBuf<'static>,
+    lanes: Vec<Lane>,
     scratch: Scratch,
     /// Alpha gathered from packed RGBA/BGRA.
     alpha: Vec<u8>,
 }
 
-// SAFETY: `output` is an owned libjpeg-turbo allocation that only this
-// encoder references; it is not Send solely because it holds a raw pointer.
+/// Compresses one strip.
+struct Lane {
+    compressor: Compressor,
+    output: OutputBuf<'static>,
+}
+
+// SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
+// references; it is not Send solely because it holds a raw pointer.
 // `Compressor` is Send.
-unsafe impl Send for Encoder {}
+unsafe impl Send for Lane {}
+
+impl Lane {
+    fn new() -> Result<Lane, Error> {
+        Ok(Lane {
+            compressor: Compressor::new()?,
+            output: OutputBuf::new_owned(),
+        })
+    }
+}
 
 impl fmt::Debug for Encoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -119,11 +193,125 @@ impl fmt::Debug for Encoder {
     }
 }
 
+/// What a frame compresses from.
+enum Source<'a> {
+    /// Interleaved pixels (RGB or greyscale), read with their pitch.
+    Packed {
+        data: &'a [u8],
+        pitch: usize,
+        format: turbojpeg::PixelFormat,
+        subsamp: Subsamp,
+        colorspace: Colorspace,
+    },
+    /// Planar YUV.
+    Planes(Yuv<'a>),
+}
+
+impl Source<'_> {
+    fn subsamp(&self) -> Subsamp {
+        match self {
+            Source::Packed { subsamp, .. } => *subsamp,
+            Source::Planes(yuv) => yuv.subsamp,
+        }
+    }
+
+    /// MCU size in pixels: strips are whole MCU rows.
+    fn mcu(&self) -> (usize, usize) {
+        match self.subsamp() {
+            Subsamp::Sub2x2 => (16, 16),
+            Subsamp::Sub2x1 => (16, 8),
+            _ => (8, 8),
+        }
+    }
+
+    /// Compresses the rows `strip` covers into `lane.output`.
+    fn compress(
+        &self,
+        lane: &mut Lane,
+        width: usize,
+        strip: Strip,
+        quality: u8,
+    ) -> Result<(), Error> {
+        let Lane { compressor, output } = lane;
+        compressor.set_quality(i32::from(quality))?;
+        match self {
+            Source::Packed {
+                data,
+                pitch,
+                format,
+                subsamp,
+                colorspace,
+            } => {
+                compressor.set_subsamp(*subsamp)?;
+                compressor.set_colorspace(*colorspace)?;
+                let image = Image {
+                    pixels: &data[strip.y * pitch..],
+                    width,
+                    pitch: *pitch,
+                    height: strip.rows,
+                    format: *format,
+                };
+                compressor.compress(image, output)?;
+            }
+            Source::Planes(yuv) => {
+                compressor.set_colorspace(Colorspace::YCbCr)?;
+                // Strips start on MCU rows, so chroma rows divide evenly.
+                let chroma_y = strip.y / yuv.subsamp.height();
+                let [y_plane, u_plane, v_plane] = yuv.planes;
+                let [y_stride, u_stride, v_stride] = yuv.strides;
+                let image = YuvPlanesImage {
+                    y_plane: &y_plane[strip.y * y_stride..],
+                    u_plane: &u_plane[chroma_y * u_stride..],
+                    v_plane: &v_plane[chroma_y * v_stride..],
+                    width,
+                    height: strip.rows,
+                    y_stride,
+                    u_stride,
+                    v_stride,
+                    subsamp: yuv.subsamp,
+                };
+                compressor.compress_yuv_planes(&image, output)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compresses `source` into `out`, in strips when the frame has several MCU
+/// rows and the pool runs.
+fn compress(
+    lanes: &mut Vec<Lane>,
+    source: &Source<'_>,
+    (width, height): (usize, usize),
+    quality: u8,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let (strips, interval) = strips::plan(width, height, source.mcu(), strips_wanted());
+    while lanes.len() < strips.len() {
+        lanes.push(Lane::new()?);
+    }
+    if strips.len() == 1 {
+        let lane = &mut lanes[0];
+        source.compress(lane, width, strips[0], quality)?;
+        out.clear();
+        out.extend_from_slice(&lane.output);
+        return Ok(());
+    }
+    let lanes = &mut lanes[..strips.len()];
+    each_lane(lanes, strips, |lane, strip| {
+        source.compress(lane, width, strip, quality)
+    })?;
+    let parts: Vec<&[u8]> = lanes.iter().map(|lane| &lane.output[..]).collect();
+    if !strips::stitch(&parts, interval, height, out) {
+        return Err(Error::Codec("could not join JPEG strips".into()));
+    }
+    Ok(())
+}
+
 impl Encoder {
     pub fn new() -> Result<Encoder, Error> {
         Ok(Encoder {
-            compressor: Compressor::new()?,
-            output: OutputBuf::new_owned(),
+            lanes: vec![Lane::new()?],
             scratch: Scratch::default(),
             alpha: Vec::new(),
         })
@@ -150,63 +338,32 @@ impl Encoder {
                 });
             }
         }
-        let Encoder {
-            compressor,
-            output,
-            scratch,
-            ..
-        } = self;
-        compressor.set_quality(i32::from(quality))?;
-        match frame.format() {
-            PixelFormat::Rgba => packed(compressor, output, frame, turbojpeg::PixelFormat::RGBA)?,
-            PixelFormat::Bgra => packed(compressor, output, frame, turbojpeg::PixelFormat::BGRA)?,
-            PixelFormat::Bgrx => packed(compressor, output, frame, turbojpeg::PixelFormat::BGRX)?,
-            PixelFormat::Bgr3 => packed(compressor, output, frame, turbojpeg::PixelFormat::BGR)?,
-            PixelFormat::Y800 => packed(compressor, output, frame, turbojpeg::PixelFormat::GRAY)?,
+        let Encoder { lanes, scratch, .. } = self;
+        let source = match frame.format() {
+            PixelFormat::Rgba => packed(frame, turbojpeg::PixelFormat::RGBA),
+            PixelFormat::Bgra => packed(frame, turbojpeg::PixelFormat::BGRA),
+            PixelFormat::Bgrx => packed(frame, turbojpeg::PixelFormat::BGRX),
+            PixelFormat::Bgr3 => packed(frame, turbojpeg::PixelFormat::BGR),
+            PixelFormat::Y800 => packed(frame, turbojpeg::PixelFormat::GRAY),
             format @ (PixelFormat::P010 | PixelFormat::I010) => {
                 return Err(Error::UnsupportedFormat(format));
             }
-            PixelFormat::I420 | PixelFormat::I40a => yuv(
-                compressor,
-                output,
-                frame,
-                convert::planar(frame, Subsamp::Sub2x2, scratch),
-            )?,
-            PixelFormat::I422 | PixelFormat::I42a => yuv(
-                compressor,
-                output,
-                frame,
-                convert::planar(frame, Subsamp::Sub2x1, scratch),
-            )?,
-            PixelFormat::I444 | PixelFormat::Yuva => yuv(
-                compressor,
-                output,
-                frame,
-                convert::planar(frame, Subsamp::None, scratch),
-            )?,
-            PixelFormat::Nv12 => yuv(compressor, output, frame, convert::nv12(frame, scratch))?,
-            PixelFormat::Yuy2 => yuv(
-                compressor,
-                output,
-                frame,
-                convert::packed_422(frame, convert::YUY2, scratch),
-            )?,
-            PixelFormat::Uyvy => yuv(
-                compressor,
-                output,
-                frame,
-                convert::packed_422(frame, convert::UYVY, scratch),
-            )?,
-            PixelFormat::Yvyu => yuv(
-                compressor,
-                output,
-                frame,
-                convert::packed_422(frame, convert::YVYU, scratch),
-            )?,
-        }
-        out.clear();
-        out.extend_from_slice(output);
-        Ok(())
+            PixelFormat::I420 | PixelFormat::I40a => {
+                Source::Planes(convert::planar(frame, Subsamp::Sub2x2, scratch))
+            }
+            PixelFormat::I422 | PixelFormat::I42a => {
+                Source::Planes(convert::planar(frame, Subsamp::Sub2x1, scratch))
+            }
+            PixelFormat::I444 | PixelFormat::Yuva => {
+                Source::Planes(convert::planar(frame, Subsamp::None, scratch))
+            }
+            PixelFormat::Nv12 => Source::Planes(convert::nv12(frame, scratch)),
+            PixelFormat::Yuy2 => Source::Planes(convert::packed_422(frame, convert::YUY2, scratch)),
+            PixelFormat::Uyvy => Source::Planes(convert::packed_422(frame, convert::UYVY, scratch)),
+            PixelFormat::Yvyu => Source::Planes(convert::packed_422(frame, convert::YVYU, scratch)),
+        };
+        let size = (frame.width() as usize, frame.height() as usize);
+        compress(lanes, &source, size, quality, out)
     }
 
     /// Compresses `frame`'s alpha as a greyscale JPEG into `out`. Returns
@@ -222,17 +379,17 @@ impl Encoder {
             return Err(Error::InvalidQuality(quality));
         }
         let (width, height) = (frame.width() as usize, frame.height() as usize);
+        let Encoder { lanes, alpha, .. } = self;
         let (pixels, pitch) = match frame.format() {
             PixelFormat::Rgba | PixelFormat::Bgra => {
                 let (plane, _, _) = frame.plane(0);
-                self.alpha.clear();
-                self.alpha.reserve(width * height);
+                alpha.clear();
+                alpha.reserve(width * height);
                 for y in 0..height {
                     let row = &plane.data[y * plane.linesize..][..width * 4];
-                    self.alpha
-                        .extend(row.as_chunks::<4>().0.iter().map(|px| px[3]));
+                    alpha.extend(row.as_chunks::<4>().0.iter().map(|px| px[3]));
                 }
-                (&self.alpha[..], width)
+                (&alpha[..], width)
             }
             PixelFormat::I40a | PixelFormat::I42a | PixelFormat::Yuva => {
                 let (plane, _, _) = frame.plane(3);
@@ -250,79 +407,132 @@ impl Encoder {
         if opaque {
             return Ok(false);
         }
-        self.compressor.set_quality(i32::from(quality))?;
-        self.compressor.set_subsamp(Subsamp::Gray)?;
-        self.compressor.set_colorspace(Colorspace::Gray)?;
-        let image = Image {
-            pixels,
-            width,
+        let source = Source::Packed {
+            data: pixels,
             pitch,
-            height,
             format: turbojpeg::PixelFormat::GRAY,
+            subsamp: Subsamp::Gray,
+            colorspace: Colorspace::Gray,
         };
-        self.compressor.compress(image, &mut self.output)?;
-        out.clear();
-        out.extend_from_slice(&self.output);
+        compress(lanes, &source, (width, height), quality, out)?;
         Ok(true)
     }
 }
 
 /// Packed RGB as an RGB-colourspace 4:4:4 JPEG, or Y800 as greyscale, read
 /// directly with its pitch.
-fn packed(
-    compressor: &mut Compressor,
-    output: &mut OutputBuf<'static>,
-    frame: &FrameRef<'_>,
-    format: turbojpeg::PixelFormat,
-) -> Result<(), Error> {
+fn packed<'a>(frame: &FrameRef<'a>, format: turbojpeg::PixelFormat) -> Source<'a> {
     let (subsamp, colorspace) = match format {
         turbojpeg::PixelFormat::GRAY => (Subsamp::Gray, Colorspace::Gray),
         _ => (Subsamp::None, Colorspace::RGB),
     };
-    compressor.set_subsamp(subsamp)?;
-    compressor.set_colorspace(colorspace)?;
     let (plane, _, _) = frame.plane(0);
-    let image = Image {
-        pixels: plane.data,
-        width: frame.width() as usize,
+    Source::Packed {
+        data: plane.data,
         pitch: plane.linesize,
-        height: frame.height() as usize,
         format,
-    };
-    compressor.compress(image, output)?;
-    Ok(())
+        subsamp,
+        colorspace,
+    }
 }
 
-/// Planar YUV as a YCbCr JPEG, read from each plane with its own stride.
-fn yuv(
-    compressor: &mut Compressor,
-    output: &mut OutputBuf<'static>,
-    frame: &FrameRef<'_>,
-    planes: Yuv<'_>,
-) -> Result<(), Error> {
-    compressor.set_colorspace(Colorspace::YCbCr)?;
-    let [y_plane, u_plane, v_plane] = planes.planes;
-    let [y_stride, u_stride, v_stride] = planes.strides;
-    let image = YuvPlanesImage {
-        y_plane,
-        u_plane,
-        v_plane,
-        width: frame.width() as usize,
-        height: frame.height() as usize,
-        y_stride,
-        u_stride,
-        v_stride,
-        subsamp: planes.subsamp,
-    };
-    compressor.compress_yuv_planes(&image, output)?;
-    Ok(())
-}
-
-/// Decompresses JPEGs. Keep one per worker; the handle is reused.
+/// Decompresses JPEGs. Keep one per worker; handles are reused. A JPEG made
+/// of strips (see [`strips`]) decodes them in parallel.
 pub struct Decoder {
+    /// Reads and checks headers.
     decompressor: Decompressor,
+    lanes: Vec<DecodeLane>,
+    split: Split,
     /// Decoded alpha for packed BGRA output.
     alpha: Vec<u8>,
+}
+
+/// Decodes one strip.
+struct DecodeLane {
+    /// Into interleaved pixels.
+    packed: Decompressor,
+    /// Into separate planes.
+    planes: PlanesDecompressor,
+}
+
+impl DecodeLane {
+    fn new() -> Result<DecodeLane, Error> {
+        Ok(DecodeLane {
+            packed: Decompressor::new()?,
+            planes: PlanesDecompressor::new()?,
+        })
+    }
+}
+
+/// A libjpeg-turbo handle for `tj3DecompressToYUVPlanes8`, which the
+/// turbojpeg crate does not wrap: it writes each plane at its own address,
+/// so strips land in place in one frame.
+struct PlanesDecompressor(turbojpeg::raw::tjhandle);
+
+// SAFETY: the handle is used by one thread at a time (`&mut self`).
+unsafe impl Send for PlanesDecompressor {}
+
+impl Drop for PlanesDecompressor {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from tj3Init and is destroyed once.
+        unsafe { turbojpeg::raw::tj3Destroy(self.0) }
+    }
+}
+
+impl PlanesDecompressor {
+    fn new() -> Result<PlanesDecompressor, Error> {
+        // SAFETY: tj3Init has no preconditions.
+        let handle =
+            unsafe { turbojpeg::raw::tj3Init(turbojpeg::raw::TJINIT_TJINIT_DECOMPRESS as c_int) };
+        if handle.is_null() {
+            return Err(Error::Codec("could not create a decompressor".into()));
+        }
+        Ok(PlanesDecompressor(handle))
+    }
+
+    /// Decodes `jpeg` into `planes` (one for greyscale, three for YCbCr),
+    /// rows `strides` apart. Each plane must hold all of the image's rows,
+    /// luma padded to whole chroma rows, as [`yuv_layout`] lays them out.
+    fn decode(
+        &mut self,
+        jpeg: &[u8],
+        planes: &mut [&mut [u8]],
+        strides: [usize; 3],
+        rows: [usize; 3],
+    ) -> Result<(), Error> {
+        let mut pointers = [std::ptr::null_mut::<u8>(); 3];
+        let mut pitches = [0 as c_int; 3];
+        for (i, plane) in planes.iter_mut().enumerate().take(3) {
+            if plane.len() < strides[i] * rows[i] {
+                return Err(Error::Codec("decode plane too small".into()));
+            }
+            pointers[i] = plane.as_mut_ptr();
+            pitches[i] = c_int::try_from(strides[i]).map_err(|_| Error::LinesizeTooLarge {
+                plane: i,
+                linesize: strides[i],
+            })?;
+        }
+        // SAFETY: each pointer addresses `strides[i] * rows[i]` writable
+        // bytes, all the rows libjpeg-turbo writes for this JPEG's height
+        // (the caller checked the header); the JPEG is read within its length.
+        let failed = unsafe {
+            turbojpeg::raw::tj3DecompressHeader(self.0, jpeg.as_ptr(), jpeg.len() as _) != 0
+                || turbojpeg::raw::tj3DecompressToYUVPlanes8(
+                    self.0,
+                    jpeg.as_ptr(),
+                    jpeg.len() as _,
+                    pointers.as_mut_ptr(),
+                    pitches.as_mut_ptr(),
+                ) != 0
+        };
+        if failed {
+            // SAFETY: the handle is valid; the string lives until its next call.
+            let message =
+                unsafe { std::ffi::CStr::from_ptr(turbojpeg::raw::tj3GetErrorStr(self.0)) };
+            return Err(Error::Codec(message.to_string_lossy().into_owned()));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for Decoder {
@@ -331,12 +541,134 @@ impl fmt::Debug for Decoder {
     }
 }
 
+/// The JPEGs to decode and the rows each covers: the strips of a stitched
+/// JPEG when the pool runs, else the whole image.
+fn pieces<'a>(jpeg: &'a [u8], height: usize, split: &'a mut Split) -> (Vec<Strip>, Vec<&'a [u8]>) {
+    if crew().is_some() && strips::split(jpeg, split) {
+        let jpegs = split.jpegs.iter().map(Vec::as_slice).collect();
+        return (split.strips.clone(), jpegs);
+    }
+    (vec![Strip { y: 0, rows: height }], vec![jpeg])
+}
+
+/// Cuts `region` into one run of rows per strip: `rows_of(strip)` rows
+/// `stride` apart, the last strip taking the rest.
+fn cut<'a>(
+    mut region: &'a mut [u8],
+    stride: usize,
+    strips: &[Strip],
+    rows_of: impl Fn(Strip) -> usize,
+) -> Vec<&'a mut [u8]> {
+    let mut runs = Vec::with_capacity(strips.len());
+    for (k, &strip) in strips.iter().enumerate() {
+        let len = if k + 1 == strips.len() {
+            region.len()
+        } else {
+            (rows_of(strip) * stride).min(region.len())
+        };
+        let (run, rest) = std::mem::take(&mut region).split_at_mut(len);
+        runs.push(run);
+        region = rest;
+    }
+    runs
+}
+
+/// Runs `decode` for each (lane, strip) item, starting lanes as needed.
+fn run_lanes<T: Send>(
+    lanes: &mut Vec<DecodeLane>,
+    work: Vec<T>,
+    decode: impl Fn(&mut DecodeLane, T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    while lanes.len() < work.len() {
+        lanes.push(DecodeLane::new()?);
+    }
+    each_lane(lanes, work, decode)
+}
+
+/// Decodes `jpeg` into interleaved `pixels` (`format`, rows `pitch` apart).
+fn decode_rows(
+    lanes: &mut Vec<DecodeLane>,
+    split: &mut Split,
+    jpeg: &[u8],
+    pixels: &mut [u8],
+    (width, height, pitch): (usize, usize, usize),
+    format: turbojpeg::PixelFormat,
+) -> Result<(), Error> {
+    let (strips, jpegs) = pieces(jpeg, height, split);
+    let runs = cut(pixels, pitch, &strips, |s| s.rows);
+    let work: Vec<_> = strips.into_iter().zip(runs).zip(jpegs).collect();
+    run_lanes(lanes, work, |lane, ((strip, run), jpeg)| {
+        let image = Image {
+            pixels: run,
+            width,
+            pitch,
+            height: strip.rows,
+            format,
+        };
+        lane.packed.decompress(jpeg, image)?;
+        Ok(())
+    })
+}
+
+/// Decodes `jpeg` into the planes of `pixels` laid out by [`yuv_layout`].
+fn decode_planes(
+    lanes: &mut Vec<DecodeLane>,
+    split: &mut Split,
+    jpeg: &[u8],
+    pixels: &mut [u8],
+    height: usize,
+    subsamp: Subsamp,
+    layout: &[PlaneLayout; MAX_PLANES],
+) -> Result<(), Error> {
+    let (planes, chroma_down) = if subsamp == Subsamp::Gray {
+        (1, 1)
+    } else {
+        (3, subsamp.height())
+    };
+    let (strips, jpegs) = pieces(jpeg, height, split);
+    // Planes lie back to back: cut the buffer at each plane's offset.
+    let mut regions = Vec::with_capacity(planes);
+    let mut rest = pixels;
+    for p in 1..planes {
+        let (region, tail) = rest.split_at_mut(layout[p].offset - layout[p - 1].offset);
+        regions.push(region);
+        rest = tail;
+    }
+    regions.push(rest);
+    let mut runs: Vec<Vec<&mut [u8]>> = strips.iter().map(|_| Vec::new()).collect();
+    for (p, region) in regions.into_iter().enumerate() {
+        let down = if p == 0 { 1 } else { chroma_down };
+        let pieces = cut(region, layout[p].linesize, &strips, |s| s.rows / down);
+        for (k, piece) in pieces.into_iter().enumerate() {
+            runs[k].push(piece);
+        }
+    }
+    let strides = [layout[0].linesize, layout[1].linesize, layout[2].linesize];
+    let work: Vec<_> = strips.into_iter().zip(runs).zip(jpegs).collect();
+    run_lanes(lanes, work, |lane, ((strip, mut planes), jpeg)| {
+        let luma = strip.rows.next_multiple_of(chroma_down);
+        let rows = [luma, luma / chroma_down, luma / chroma_down];
+        lane.planes.decode(jpeg, &mut planes, strides, rows)
+    })
+}
+
 impl Decoder {
     pub fn new() -> Result<Decoder, Error> {
         Ok(Decoder {
             decompressor: Decompressor::new()?,
+            lanes: Vec::new(),
+            split: Split::default(),
             alpha: Vec::new(),
         })
+    }
+
+    /// A failed decode can leave a handle mid-header, and the next JPEG would
+    /// be parsed from that stale state. Start clean.
+    fn reset(&mut self) {
+        if let Ok(fresh) = Decompressor::new() {
+            self.decompressor = fresh;
+        }
+        self.lanes.clear();
     }
 
     /// Decodes `jpeg` into `out`: I420, I422 or I444 for YCbCr, Y800 for
@@ -345,11 +677,7 @@ impl Decoder {
     pub fn decode(&mut self, jpeg: &[u8], out: &mut OwnedFrame) -> Result<(), Error> {
         let result = self.decode_into(jpeg, out);
         if result.is_err() {
-            // A failed tj3DecompressHeader leaves the handle mid-header, and the
-            // next JPEG would be parsed from that stale state. Start clean.
-            if let Ok(fresh) = Decompressor::new() {
-                self.decompressor = fresh;
-            }
+            self.reset();
         }
         result
     }
@@ -359,10 +687,8 @@ impl Decoder {
     /// error `out` keeps its colour and may have lost its alpha.
     pub fn decode_alpha(&mut self, jpeg: &[u8], out: &mut OwnedFrame) -> Result<(), Error> {
         let result = self.decode_alpha_into(jpeg, out);
-        if result.is_err()
-            && let Ok(fresh) = Decompressor::new()
-        {
-            self.decompressor = fresh;
+        if result.is_err() {
+            self.reset();
         }
         result
     }
@@ -385,16 +711,22 @@ impl Decoder {
         }
         let (w, h) = (width as usize, height as usize);
         let mut layout = out.layout();
+        let Decoder {
+            lanes,
+            split,
+            alpha,
+            ..
+        } = self;
         if format == PixelFormat::Bgrx {
-            self.alpha.resize(w * h, 0);
-            let image = Image {
-                pixels: &mut self.alpha[..],
-                width: w,
-                pitch: w,
-                height: h,
-                format: turbojpeg::PixelFormat::GRAY,
-            };
-            self.decompressor.decompress(jpeg, image)?;
+            alpha.resize(w * h, 0);
+            decode_rows(
+                lanes,
+                split,
+                jpeg,
+                alpha,
+                (w, h, w),
+                turbojpeg::PixelFormat::GRAY,
+            )?;
             let pitch = layout[0].linesize;
             let pixels = out.prepare(with_alpha, width, height, layout, 0);
             for y in 0..h {
@@ -403,7 +735,7 @@ impl Decoder {
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
-                    .zip(&self.alpha[y * w..][..w])
+                    .zip(&alpha[y * w..][..w])
                 {
                     px[3] = a;
                 }
@@ -424,15 +756,14 @@ impl Decoder {
         };
         let offset = layout[3].offset;
         let pixels = out.prepare(with_alpha, width, height, layout, offset + pitch * h);
-        let image = Image {
-            pixels: &mut pixels[offset..offset + pitch * h],
-            width: w,
-            pitch,
-            height: h,
-            format: turbojpeg::PixelFormat::GRAY,
-        };
-        self.decompressor.decompress(jpeg, image)?;
-        Ok(())
+        decode_rows(
+            lanes,
+            split,
+            jpeg,
+            &mut pixels[offset..offset + pitch * h],
+            (w, h, pitch),
+            turbojpeg::PixelFormat::GRAY,
+        )
     }
 
     fn decode_into(&mut self, jpeg: &[u8], out: &mut OwnedFrame) -> Result<(), Error> {
@@ -466,6 +797,7 @@ impl Decoder {
         };
         // Both dimensions are at most MAX_DIMENSION, so they fit in u32.
         let (frame_width, frame_height) = (width as u32, height as u32);
+        let Decoder { lanes, split, .. } = self;
 
         if format == PixelFormat::Bgrx {
             let pitch = (width * 4).next_multiple_of(DECODE_ALIGN);
@@ -475,35 +807,21 @@ impl Decoder {
                 linesize: pitch,
             };
             let pixels = out.prepare(format, frame_width, frame_height, layout, pitch * height);
-            let image = Image {
+            return decode_rows(
+                lanes,
+                split,
+                jpeg,
                 pixels,
-                width,
-                pitch,
-                height,
-                format: turbojpeg::PixelFormat::BGRX,
-            };
-            self.decompressor.decompress(jpeg, image)?;
-            return Ok(());
+                (width, height, pitch),
+                turbojpeg::PixelFormat::BGRX,
+            );
         }
 
         let subsamp = header.subsamp;
         let len = turbojpeg::yuv_pixels_len(width, DECODE_ALIGN, height, subsamp)?;
-        let pixels = out.prepare(
-            format,
-            frame_width,
-            frame_height,
-            yuv_layout(width, height, subsamp),
-            len,
-        );
-        let image = YuvImage {
-            pixels,
-            width,
-            align: DECODE_ALIGN,
-            height,
-            subsamp,
-        };
-        self.decompressor.decompress_to_yuv(jpeg, image)?;
-        Ok(())
+        let layout = yuv_layout(width, height, subsamp);
+        let pixels = out.prepare(format, frame_width, frame_height, layout, len);
+        decode_planes(lanes, split, jpeg, pixels, height, subsamp, &layout)
     }
 }
 

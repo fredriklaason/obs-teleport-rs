@@ -7,7 +7,8 @@ and quality before and after.
 
 ```bash
 cargo harness                                   # every scenario, 5 s each
-cargo harness --only jpeg-4k30 --seconds 10     # one scenario, longer
+cargo harness --only jpeg-4k60 --seconds 10     # one scenario, longer
+cargo harness --load 0                          # on an idle machine (see below)
 cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
 ```
@@ -42,11 +43,19 @@ does. It records:
 - PSNR of three sampled frames against the frame that was sent, plus alpha
   PSNR when the format has alpha.
 
+While scenarios run, `--load` (default 1) keeps that many cores busy in child
+processes, as OBS's own rendering does on a streaming machine. On an idle
+machine the cores slow down between frames, and a frame cut into strips
+wakes several cold cores: latency and CPU % come out about twice as high
+(on Apple silicon). `--load 0` measures that worst case. Compare reports made
+with the same load; the summary states it.
+
 | Scenario | What it covers |
 |---|---|
 | `jpeg-1080p60` | OBS's default output, NV12 |
 | `jpeg-1080p60-paired` | The same with Noise encryption |
 | `jpeg-4k30` | I420 4K: encode and decode throughput |
+| `jpeg-4k60` | I420 4K at 60 fps: the most a single frame costs |
 | `jpeg-overlay-alpha` | BGRA with a transparency ramp: the alpha path |
 | `slow-receiver` | A receiver that can show only 25 of 60 fps: it must drop, not queue |
 
@@ -85,7 +94,7 @@ harness before and after with `--baseline` and report the deltas.
 - JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
 - Localhost only: no packet loss, jitter or bandwidth limits.
 - Video only; audio is not measured.
-- `jpeg-4k30` needs more than CI's 4-vCPU Linux runner, where it drops
-  about 12 % of frames, so Linux CI leaves it out.
+- The 4K scenarios need more than CI's 4-vCPU Linux runner, where they
+  drop frames, so Linux CI leaves them out.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the
   report; compare speed locally with a baseline.
