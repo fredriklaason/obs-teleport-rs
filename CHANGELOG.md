@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Harness: two long-run modes (docs/HARNESS.md, "Long runs").
+  `cargo harness --soak 8h` streams one scenario for hours and appends a
+  row per minute to `soak.csv` (latency percentiles, lost and reordered
+  frames, Mbit/s, memory, queue peak, clock offset, audio gaps and drift),
+  then checks the run: no loss, the worst minute's p95 near the first
+  minutes', no memory trend, a bounded clock offset and sample-exact
+  audio. `cargo harness --chaos 20m --seed N` fires seeded faults every
+  few seconds (link cut mid-frame, stalls, 30 % bandwidth, receiver and
+  sender restarts, resolution and pixel format changes, timestamp
+  restarts and jitter, a sender clock 100 ppm off) and checks that the
+  stream recovers from each within 3 s and that order, audio and memory
+  hold throughout. CI runs a one-minute soak; a nightly workflow runs an
+  hour over a modelled gigabit link and does not gate pushes.
+
 ## 1.2.1 (2026-12-09)
 
 - Receiving sources show video about 15-25 ms sooner. OBS paces a buffered
