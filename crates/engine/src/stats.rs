@@ -65,17 +65,31 @@ struct Presented {
     decode: u64,
 }
 
+/// Totals since the connection started, for the summary at disconnect.
+#[derive(Default)]
+struct Session {
+    started: Option<u64>,
+    received: u64,
+    bytes: u64,
+    shown: u64,
+    worst_p95_ms: f64,
+}
+
 #[derive(Default)]
 pub(crate) struct Recorder {
     presented: VecDeque<Presented>,
     arrivals: VecDeque<(u64, usize)>,
     dropped: u64,
+    session: Session,
     pub(crate) sender: Option<proto::SenderStats>,
     pub(crate) rtt_ns: Option<u64>,
 }
 
 impl Recorder {
     pub(crate) fn arrived(&mut self, now: u64, bytes: usize) {
+        self.session.started.get_or_insert(now);
+        self.session.received += 1;
+        self.session.bytes += bytes as u64;
         self.arrivals.push_back((now, bytes));
         while self
             .arrivals
@@ -93,6 +107,7 @@ impl Recorder {
     /// One frame handed to OBS at `now`. Times are on the local clock;
     /// `capture` is the sender's capture time mapped onto it.
     pub(crate) fn presented(&mut self, now: u64, capture: u64, arrived: u64, decode_ns: u64) {
+        self.session.shown += 1;
         self.presented.push_back(Presented {
             at: now,
             latency: now.saturating_sub(capture),
@@ -112,6 +127,32 @@ impl Recorder {
     /// Starts over for a new connection.
     pub(crate) fn reset(&mut self) {
         *self = Recorder::default();
+    }
+
+    /// The minute log's snapshot; its p95 counts toward the session's worst.
+    pub(crate) fn minute(&mut self, now: u64) -> Option<Stats> {
+        let stats = self.snapshot(now)?;
+        self.session.worst_p95_ms = self.session.worst_p95_ms.max(stats.latency_p95_ms);
+        Some(stats)
+    }
+
+    /// One line for the log when the connection ends, or `None` if no
+    /// frame arrived.
+    pub(crate) fn session_summary(&self, now: u64) -> Option<String> {
+        let session = &self.session;
+        let started = session.started?;
+        let worst = self.snapshot(now).map_or(session.worst_p95_ms, |s| {
+            s.latency_p95_ms.max(session.worst_p95_ms)
+        });
+        let seconds = now.saturating_sub(started) as f64 / 1e9;
+        let dropped = self.dropped + self.sender.map_or(0, |s| s.dropped_frames);
+        Some(format!(
+            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average",
+            crate::util::duration(now.saturating_sub(started)),
+            session.shown,
+            session.received,
+            session.bytes as f64 * 8.0 / 1e6 / seconds.max(1.0),
+        ))
     }
 
     pub(crate) fn snapshot(&self, now: u64) -> Option<Stats> {
@@ -151,4 +192,32 @@ fn percentile(values: impl Iterator<Item = u64>, pct: usize) -> u64 {
     }
     values.sort_unstable();
     values[(values.len() - 1) * pct / 100]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_summary_totals_the_whole_connection() {
+        let mut recorder = Recorder::default();
+        assert_eq!(recorder.session_summary(0), None);
+        // Two minutes at 60 fps of 100 kB frames, 2 ms latency, one lost.
+        let frame = SECOND / 60;
+        for i in 0..7_200 {
+            let now = i * frame;
+            recorder.arrived(now, 100_000);
+            if i == 10 {
+                recorder.dropped();
+            } else {
+                recorder.presented(now + 2_000_000, now, now + 1_000_000, 500_000);
+            }
+        }
+        assert_eq!(
+            recorder.session_summary(2 * MINUTE).as_deref(),
+            Some(
+                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average"
+            )
+        );
+    }
 }

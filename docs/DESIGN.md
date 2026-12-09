@@ -277,6 +277,11 @@ out darker on the receiver.
 - **Stats.** Receiver: fps in/out, dropped frames, bitrate, decode backend
   (hardware/software/JPEG). Sender (Tools dialog, per receiver): address, codec,
   queue depth, drops.
+- **Field log.** For reports after a stream, OBS's log gets one line per
+  connection per minute on each side (receiver: the latency readout; sender:
+  fps, Mbit/s, encode time, peak queue and drops to that receiver) and one
+  summary line when the connection ends: duration, frames, drops, worst
+  minute p95 and average bitrate. About 13 KB per hour per side.
 
 ## 8. Backpressure
 

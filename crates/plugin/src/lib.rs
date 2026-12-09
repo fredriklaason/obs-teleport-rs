@@ -148,6 +148,7 @@ fn load() -> bool {
         return false;
     }
 
+    log::info!("version {VERSION} loaded");
     obs::register_input::<receiver::Receiver>();
     obs::register_filter::<sender::SenderFilter>(
         FilterKind::AudioVideo,

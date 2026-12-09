@@ -111,6 +111,13 @@ network, open "Show Advanced" and enter the sender's address as
 `host:port` under "Manual Address". The port is in the sender's advanced
 settings.
 
+**Reporting a problem.** Teleport RS writes to OBS's own log: one line a
+minute per connection with latency, frame rate, bitrate and drops, and a
+summary when the connection ends (about 13 KB per hour). After a stream, use
+Help → Log Files → Upload Current Log File in OBS on both computers and send
+the two links. If OBS was restarted since, use Show Log Files and pick the
+log from that session.
+
 ## Status
 
 Every feature is covered by automated tests: unit
