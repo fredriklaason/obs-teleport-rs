@@ -14,8 +14,13 @@ Deliberately out of reach, to show where the limits are:
 |---|---|---|
 | 1080p60 latency p95 | 8.0 ms | ≤ 1 ms |
 | 4K60 latency p95 | 28.6 ms | ≤ 3 ms |
-| Bits at equal or better quality | 135 Mbit/s at 35.9 dB (1080p60) | −25 % |
+| Bits at equal or better quality | 135 Mbit/s at 35.9 dB (1080p60)¹ | −25 % |
 | 10 minutes of 1080p60 | not measured | 0 lost, 0 reordered |
+
+¹ Every Mbit/s figure in this file before the 1440p section was read half a
+second after the stream ended, while the bitrate covers the last second, so
+it is about half the true rate (135 is really about 265). Ratios between
+them hold. Fixed in the harness on 2026-12-09.
 
 The project's main use is games, so from the game scene on, the headline
 numbers are `game-1080p60` (the shipped defaults: NV12, quality 90,

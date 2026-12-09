@@ -55,11 +55,12 @@ receiver. CPU is both ends together, in % of one core.
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **1.6 / 1.8 ms** | 161 Mbit/s | 58 % |
-| 1080p60, test card | 1.3 / 1.6 ms | 135 Mbit/s | 44 % |
-| 1080p60, encrypted (Paired) | 1.6 / 1.8 ms | 139 Mbit/s | 48 % |
-| 4K60, game-like scene | **3.8 / 4.2 ms** | 499 Mbit/s | 185 % |
-| 720p60 overlay with transparency | 1.8 / 2.0 ms | 165 Mbit/s | 55 % |
+| 1080p60, game-like scene in a fast pan | **1.4 / 2.1 ms** | 322 Mbit/s | 61 % |
+| 1080p60, test card | 1.2 / 1.6 ms | 265 Mbit/s | 47 % |
+| 1080p60, encrypted (Paired) | 1.7 / 2.3 ms | 269 Mbit/s | 52 % |
+| 1440p60, game-like scene | **1.9 / 2.4 ms** | 508 Mbit/s | 95 % |
+| 4K60, game-like scene | **3.6 / 5.4 ms** | 963 Mbit/s | 189 % |
+| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 58 % |
 
 - **Parallel JPEG**: each frame is coded in up to 16 strips at once and
   stitched into one standard JPEG.
@@ -74,8 +75,11 @@ receiver. CPU is both ends together, in % of one core.
 - **Picture quality**: 35.8 dB PSNR on the game scene at quality 90 (the
   default), 42.9 dB for overlay alpha.
 
-On a real LAN, add wire time: a 1080p frame is about 300 KB, 2.5 ms on
-gigabit Ethernet. Every number comes from `cargo harness`
+On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
+(about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
+`--link 940` the harness measures 7.0 and 11.0 ms p50 end to end. 4K60 at
+quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
+or use HEVC. Every number comes from `cargo harness`
 ([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
@@ -127,7 +131,7 @@ Each sender has these settings:
 |---|---|
 | Stream Name | The name receivers see; blank uses the computer's name |
 | Codec (whole output only) | JPEG: lowest delay, needs wired gigabit. HEVC or H.264: OBS's hardware encoder, far less bandwidth, for Wi-Fi |
-| JPEG Quality or Bitrate | JPEG quality (90: about 160 Mbit/s at 1080p60), or the HEVC/H.264 bitrate in Mbps |
+| JPEG Quality or Bitrate | JPEG quality (90: about 300 Mbit/s at 1080p60, 500 at 1440p60), or the HEVC/H.264 bitrate in Mbps |
 | Security | Open (default; no encryption, for trusted networks) or Paired (encrypted, needs the sender's code) |
 | Pairing Code | Paired mode: copy this to the receiver. Clearing the field makes a new code and disconnects every receiver. |
 
@@ -152,8 +156,8 @@ settings so the address doesn't change.
 connections. If you clicked away, allow OBS in Windows Defender Firewall for
 private networks, and make sure the network is set to Private.
 
-**Stutter or dropped frames.** JPEG at quality 90 needs about 160 Mbit/s at
-1080p60. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch the codec
+**Stutter or dropped frames.** JPEG at quality 90 needs about 300 Mbit/s at
+1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch the codec
 to HEVC or H.264. Leave "Show frames as soon as they arrive" off.
 
 **"Needs a pairing code" or "rejected the pairing code".** The sender uses

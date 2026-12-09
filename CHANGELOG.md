@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Corrected bandwidth figures. The harness read the bitrate half a second
+  after each stream ended, so every Mbit/s it reported was about half the
+  true rate. At quality 90 JPEG needs about 300 Mbit/s at 1080p60 (not
+  160), 500 at 1440p60 and 960 at 4K60, which is more than gigabit Ethernet
+  carries. The README, the JPEG Quality and Codec tooltips and
+  docs/PERFORMANCE.md now say so.
+- `cargo harness --link <Mbit/s>` sends the stream through a link limited
+  to that rate (940 for gigabit Ethernet), so wire time shows up in the
+  latency. New scenarios jpeg-1440p60 and game-1440p60.
+
 ## 1.1.2 (2026-12-09)
 
 - The receiver's clock settles within a second of connecting. The first
