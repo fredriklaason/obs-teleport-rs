@@ -176,7 +176,10 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   of pictures (about 50 MB) overflows the sender's 32 MB cache for late
   joiners and recovery, who would then wait up to 4 s for a picture.
   Lowering the bitrate or forcing a keyframe on a receiver's request would
-  make a longer interval safe. The plugin's settings for the other vendors
+  make a longer interval safe. Every 2 s fits the cache (25 MB at 100 Mbps)
+  and measures HEVC 9.2 / 10.6 ms and H.264 9.0 / 16.5 ms p50 / p95, PSNR
+  41.7 / 42.8 dB; since 2026-12-09 that is the default of a Keyframe
+  Interval setting (1, 2 or 4 s). The plugin's settings for the other vendors
   already pick their lowest-latency modes (checked against OBS's source):
   NVENC p2 with `ull` tune, no lookahead, multipass or B-frames; AMF speed
   preset with `usage=ultralowlatency`; QSV ultra-low latency at TU7.

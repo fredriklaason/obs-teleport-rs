@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- HEVC and H.264 send a keyframe every 2 s instead of every second, and a
+  new Keyframe Interval setting (under Show Advanced) offers 1, 2 or 4 s.
+  A 1440p keyframe takes 25 to 35 ms to cross gigabit Ethernet and delays
+  the frames behind it; at 2 s, 1440p60 p95 over gigabit drops from 12.7
+  to 10.6 ms with HEVC and from 25.5 to 16.5 ms with H.264, and the
+  picture is 2 to 4 dB sharper at the same bitrate. Receivers that join or
+  lose frames still catch up at once up to about 130 Mbps.
 - Corrected bandwidth figures. The harness read the bitrate half a second
   after each stream ended, so every Mbit/s it reported was about half the
   true rate. At quality 90 JPEG needs about 300 Mbit/s at 1080p60 (not

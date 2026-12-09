@@ -5,13 +5,16 @@
 use std::ffi::CStr;
 
 use engine::proto::{Codec, Transfer, VideoInfo};
-use obs::{Data, DataRef, EncoderHandle, Level, OutputRef, Properties, Trc, VideoRef};
+use obs::{
+    Data, DataRef, EncoderHandle, Level, OutputRef, Properties, PropertiesView, Trc, VideoRef,
+};
 
 use crate::bridge;
 
 pub const CODEC: &CStr = c"codec";
 const ENCODER: &CStr = c"encoder";
 const BITRATE: &CStr = c"bitrate";
+const KEYFRAME_INTERVAL: &CStr = c"keyframe-interval";
 const JPEG: &str = "jpeg";
 const HEVC: &str = "hevc";
 const H264: &str = "h264";
@@ -19,6 +22,17 @@ const H264: &str = "h264";
 const AUTOMATIC: &str = "";
 
 const DEFAULT_BITRATE_MBPS: i64 = 100;
+
+/// Seconds between keyframes. 2 s measured best at 1440p over gigabit
+/// (docs/PERFORMANCE.md): each keyframe is 25-35 ms on the wire, so fewer of
+/// them lower p95, and 2 s at 100 Mbps (25 MB) still fits the sender's
+/// catch-up cache (MAX_GOP_BYTES, 32 MB); 4 s does not above about 65 Mbps.
+const KEYFRAME_INTERVALS: &[(i64, &str)] = &[
+    (1, "1 s: fastest recovery"),
+    (2, "2 s (recommended)"),
+    (4, "4 s: sharpest, slow catch-up above 65 Mbps"),
+];
+const DEFAULT_KEYFRAME_SECONDS: i64 = 2;
 
 /// Encoder ids to try for "Automatic", hardware first. Ids are OBS 32's
 /// (see `encoder_settings`).
@@ -59,16 +73,7 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
         )
         .on_modified(|_, props, settings| {
             let codec = codec(settings);
-            let encoded = codec != Codec::Jpeg;
-            for (name, visible) in [
-                (crate::sender::QUALITY, !encoded),
-                (ENCODER, encoded),
-                (BITRATE, encoded),
-            ] {
-                if let Some(property) = props.get(name) {
-                    property.set_visible(visible);
-                }
-            }
+            show_codec_settings(props, settings);
             if let Some(list) = props.get(ENCODER) {
                 list.clear_items();
                 list.add_item("Automatic (hardware if available)", AUTOMATIC);
@@ -86,12 +91,47 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
         .long_description(
             "Constant bitrate. 100 Mbps (the default) suits 1080p60 on wired Ethernet; lower it for Wi-Fi.",
         );
+    let mut list = props.add_list(KEYFRAME_INTERVAL, "Keyframe Interval");
+    for (seconds, label) in KEYFRAME_INTERVALS {
+        list = list.item(label, &seconds.to_string());
+    }
+    list.long_description(
+        "How often the encoder sends a full picture. A keyframe is many times a normal frame and delays the frames behind it, so fewer of them means lower latency and a sharper picture. A receiver that connects or loses frames catches up from the last keyframe: at 2 s and up to about 130 Mbps it does so at once. At 4 s and above about 65 Mbps it waits up to 4 s for the next keyframe.",
+    );
+}
+
+/// Shows the settings that apply: JPEG quality for JPEG; encoder, bitrate
+/// and, under Show Advanced, keyframe interval for HEVC and H.264.
+pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
+    let encoded = codec(settings) != Codec::Jpeg;
+    let advanced = settings.bool(crate::sender::ADVANCED);
+    for (name, visible) in [
+        (crate::sender::QUALITY, !encoded),
+        (ENCODER, encoded),
+        (BITRATE, encoded),
+        (KEYFRAME_INTERVAL, encoded && advanced),
+    ] {
+        if let Some(property) = props.get(name) {
+            property.set_visible(visible);
+        }
+    }
+}
+
+/// The keyframe interval in seconds, one of [`KEYFRAME_INTERVALS`].
+fn keyframe_seconds(settings: DataRef<'_>) -> i64 {
+    let chosen = settings.string(KEYFRAME_INTERVAL).parse().ok();
+    KEYFRAME_INTERVALS
+        .iter()
+        .map(|(seconds, _)| *seconds)
+        .find(|s| Some(*s) == chosen)
+        .unwrap_or(DEFAULT_KEYFRAME_SECONDS)
 }
 
 pub fn defaults(settings: DataRef<'_>) {
     settings.set_default_string(CODEC, JPEG);
     settings.set_default_string(ENCODER, AUTOMATIC);
     settings.set_default_int(BITRATE, DEFAULT_BITRATE_MBPS);
+    settings.set_default_string(KEYFRAME_INTERVAL, &DEFAULT_KEYFRAME_SECONDS.to_string());
 }
 
 pub fn codec(settings: DataRef<'_>) -> Codec {
@@ -117,6 +157,7 @@ pub struct Encoding {
     /// Empty for automatic.
     encoder: String,
     bitrate_kbps: i64,
+    keyframe_seconds: i64,
 }
 
 /// The encoding these settings ask for; `None` for JPEG.
@@ -126,6 +167,7 @@ pub fn encoding(settings: DataRef<'_>) -> Option<Encoding> {
         codec,
         encoder: settings.string(ENCODER),
         bitrate_kbps: settings.int(BITRATE).clamp(1, 1_000) * 1_000,
+        keyframe_seconds: keyframe_seconds(settings),
     })
 }
 
@@ -159,16 +201,16 @@ fn pick_encoder(encoding: &Encoding) -> Option<String> {
 }
 
 /// Low-latency settings for encoder `id`: constant bitrate (kbps), a
-/// keyframe every second, no B-frames, parameter sets repeated on keyframes
+/// keyframe every `keyframe_seconds`, no B-frames, parameter sets repeated on keyframes
 /// so a receiver can start at any keyframe. Keys are from OBS 32.0.4's
 /// encoder plugins (obs-x264, mac-videotoolbox, obs-nvenc, texture-amf,
 /// obs-qsv11); unknown keys are ignored.
-fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64) -> Data {
+fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64, keyframe_seconds: i64) -> Data {
     let settings = Data::new();
     let s = settings.view();
     s.set_string(c"rate_control", "CBR");
     s.set_int(c"bitrate", bitrate_kbps);
-    s.set_int(c"keyint_sec", 1);
+    s.set_int(c"keyint_sec", keyframe_seconds);
     s.set_int(c"bf", 0);
     s.set_bool(c"repeat_headers", true);
     if id.starts_with("com.apple.videotoolbox") {
@@ -212,7 +254,12 @@ pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) ->
         );
         return None;
     };
-    let settings = encoder_settings(&id, encoding.codec, encoding.bitrate_kbps);
+    let settings = encoder_settings(
+        &id,
+        encoding.codec,
+        encoding.bitrate_kbps,
+        encoding.keyframe_seconds,
+    );
     let Some(encoder) = EncoderHandle::video(&id, c"Teleport RS", &settings, video) else {
         obs::log!(Level::Error, "could not create encoder '{id}'");
         return None;
@@ -226,9 +273,10 @@ pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) ->
     }
     obs::log!(
         Level::Info,
-        "encoding {:?} with '{id}' at {} kbps",
+        "encoding {:?} with '{id}' at {} kbps, a keyframe every {} s",
         encoding.codec,
-        encoding.bitrate_kbps
+        encoding.bitrate_kbps,
+        encoding.keyframe_seconds
     );
     Some(VideoInfo {
         width: info.width,
