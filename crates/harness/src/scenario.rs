@@ -258,6 +258,11 @@ fn nvenc() -> Vec<Scenario> {
         ("rc", "cbr"),
         ("rc-lookahead", "0"),
         ("multipass", "disabled"),
+        // OBS's NVENC gives CBR a rate buffer of one second of bitrate
+        // (plugins/obs-nvenc/nvenc.c, vbvBufferSize = bitrate). The harness
+        // default of one frame caps each keyframe at a normal frame's size,
+        // which made keyframes soft (30 dB) where the plugin's are not.
+        ("bufsize", "100M"),
     ];
     [
         ("h264-nvenc-game-1440p60", "h264_nvenc", VideoCodec::H264, "H.264"),
