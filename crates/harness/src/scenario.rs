@@ -227,7 +227,65 @@ pub fn all() -> Vec<Scenario> {
     if cfg!(target_os = "macos") {
         all.extend(videotoolbox());
     }
+    all.extend(nvenc());
     all
+}
+
+/// Extra FFmpeg encoder options from `TELEPORT_HARNESS_ENCODER_OPTIONS`,
+/// like `preset=p1,delay=0`, applied after a scenario's own: for trying
+/// settings on a machine without rebuilding.
+fn extra_encoder_options() -> Vec<(String, String)> {
+    std::env::var("TELEPORT_HARNESS_ENCODER_OPTIONS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+/// NVIDIA's encoders through FFmpeg at 1440p, with the plugin's NVENC
+/// settings in OBS (preset p2, ultra-low-latency tune, no lookahead, no
+/// multipass, no B-frames) plus FFmpeg's zero-latency flags. Listed only
+/// where they open: an NVIDIA GPU, and an FFmpeg with NVENC (OBS's on
+/// Windows).
+fn nvenc() -> Vec<Scenario> {
+    const LOW_LATENCY: &[(&str, &str)] = &[
+        ("preset", "p2"),
+        ("tune", "ull"),
+        ("zerolatency", "1"),
+        ("delay", "0"),
+        ("rc", "cbr"),
+        ("rc-lookahead", "0"),
+        ("multipass", "disabled"),
+    ];
+    [
+        ("h264-nvenc-game-1440p60", "h264_nvenc", VideoCodec::H264, "H.264"),
+        ("hevc-nvenc-game-1440p60", "hevc_nvenc", VideoCodec::Hevc, "HEVC"),
+    ]
+    .into_iter()
+    .filter(|(_, encoder, codec, _)| engine::media::encode::usable(encoder, *codec))
+    .map(|(name, encoder, _, label)| Scenario {
+        name,
+        description: match label {
+            "H.264" => "NVENC H.264 at 100 Mbps CBR, ultra-low-latency tune, on the game scene at 2560×1440.",
+            _ => "NVENC HEVC at 100 Mbps CBR, ultra-low-latency tune, on the game scene at 2560×1440.",
+        },
+        scene: Scene::Game,
+        format: PixelFormat::Nv12,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        quality: 90,
+        paired: false,
+        slow_sink_ms: None,
+        known_issue: None,
+        encoder: Some(Encoder {
+            name: encoder,
+            mbps: 100,
+            options: LOW_LATENCY,
+        }),
+    })
+    .collect()
 }
 
 /// H.264 and HEVC from Apple's hardware encoder through FFmpeg, at the
@@ -281,6 +339,13 @@ fn videotoolbox() -> Vec<Scenario> {
             width: 2560,
             height: 1440,
             ..scenario("", "", Scene::Game, "hevc_videotoolbox")
+        },
+        Scenario {
+            name: "h264-game-1440p60",
+            description: "VideoToolbox H.264 capped at 100 Mbps on the game scene at 2560×1440.",
+            width: 2560,
+            height: 1440,
+            ..scenario("", "", Scene::Game, "h264_videotoolbox")
         },
     ]
 }
@@ -622,7 +687,8 @@ fn run_inner(
                 options: e
                     .options
                     .iter()
-                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .chain(extra_encoder_options())
                     .collect(),
             })
         })

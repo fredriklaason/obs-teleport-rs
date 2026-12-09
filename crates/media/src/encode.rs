@@ -48,6 +48,21 @@ pub struct VideoEncoder {
 // touched through `&mut self`.
 unsafe impl Send for VideoEncoder {}
 
+/// Whether FFmpeg's encoder `name` opens here: it is built in and its
+/// hardware is present (NVENC needs an NVIDIA GPU and driver).
+pub fn usable(name: &str, codec: VideoCodec) -> bool {
+    VideoEncoder::new(&EncodeConfig {
+        codec,
+        encoder: name.into(),
+        width: 640,
+        height: 360,
+        fps: 60,
+        bitrate_bps: 10_000_000,
+        options: Vec::new(),
+    })
+    .is_ok()
+}
+
 impl VideoEncoder {
     pub fn new(config: &EncodeConfig) -> Result<VideoEncoder, String> {
         let ff = ffmpeg::get()?;
