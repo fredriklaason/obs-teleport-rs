@@ -15,6 +15,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod obslog;
 mod package;
 mod tone;
 
@@ -355,6 +356,32 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type Shutdown = unsafe extern "C" fn();
     type ResetAudio = unsafe extern "C" fn(*const AudioInfo) -> bool;
     type FilterAdd = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type DataSetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
+    type SourceUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type PostLoad = unsafe extern "C" fn();
+    type ResetVideo = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
+    type SetLogHandler = unsafe extern "C" fn(
+        Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void, *mut c_void)>,
+        *mut c_void,
+    );
+
+    /// `struct obs_video_info`.
+    #[repr(C)]
+    struct VideoInfo {
+        graphics_module: *const c_char,
+        fps_num: u32,
+        fps_den: u32,
+        base_width: u32,
+        base_height: u32,
+        output_width: u32,
+        output_height: u32,
+        output_format: c_int,
+        adapter: u32,
+        gpu_conversion: bool,
+        colorspace: c_int,
+        range: c_int,
+        scale_type: c_int,
+    }
 
     /// `struct obs_audio_info`.
     #[repr(C)]
@@ -399,6 +426,15 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     // SAFETY: as above.
     let reset_audio: ResetAudio = unsafe { func(&lib, b"obs_reset_audio")? };
     // SAFETY: as above.
+    let (reset_video, set_log_handler): (ResetVideo, SetLogHandler) = unsafe {
+        (
+            func(&lib, b"obs_reset_video")?,
+            func(&lib, b"base_set_log_handler")?,
+        )
+    };
+    // SAFETY: `set_log_handler` is base_set_log_handler.
+    unsafe { obslog::install(set_log_handler) };
+    // SAFETY: as above.
     let (source_name, output_name): (DisplayName, DisplayName) = unsafe {
         (
             func(&lib, b"obs_source_get_display_name")?,
@@ -423,6 +459,10 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             data_set_string: func(&lib, b"obs_data_set_string")?,
             property_description: func(&lib, b"obs_property_description")?,
             filter_add: func(&lib, b"obs_source_filter_add")?,
+            data_set_bool: func(&lib, b"obs_data_set_bool")?,
+            source_update: func(&lib, b"obs_source_update")?,
+            post_load_modules: func(&lib, b"obs_post_load_modules")?,
+            encoder_name: func(&lib, b"obs_encoder_get_display_name")?,
         }
     };
 
@@ -442,6 +482,10 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         data_set_string: DataSetString,
         property_description: PropertyDescription,
         filter_add: FilterAdd,
+        data_set_bool: DataSetBool,
+        source_update: SourceUpdate,
+        post_load_modules: PostLoad,
+        encoder_name: DisplayName,
     }
 
     /// Checks one registered type's display name.
@@ -703,6 +747,194 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         result.map(|line| format!("  audio through OBS and back: {line}"))
     }
 
+    /// Starts OBS's video, loads OBS's VideoToolbox plugin, turns on the
+    /// program sender with H.264 and connects a receiver, then reads OBS's
+    /// log: the encoder must be Apple's hardware one with constant bitrate,
+    /// as the plugin asks. Skips where there is no hardware H.264 encoder
+    /// (CI's virtual Macs) or no graphics.
+    ///
+    /// # Safety
+    /// libobs is started with the plugin loaded and no output running;
+    /// the functions are libobs's.
+    #[cfg(target_os = "macos")]
+    unsafe fn h264_through_videotoolbox(
+        api: &Api,
+        libobs: &Path,
+        reset_video: ResetVideo,
+        open_module: OpenModule,
+        init_module: InitModule,
+    ) -> Result<String, String> {
+        use engine::media::FrameRef;
+        use engine::proto::{ColorInfo, Transfer};
+        use engine::{AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  H.264 through OBS's VideoToolbox encoder";
+        let skip = |why: &str| Ok(format!("{NAME}: skipped, {why}"));
+        let Some(contents) = libobs.ancestors().find(|p| p.ends_with("Contents")) else {
+            return skip("libobs is not inside OBS.app");
+        };
+        let bundle = contents.join("PlugIns/mac-videotoolbox.plugin/Contents");
+        let binary = bundle.join("MacOS/mac-videotoolbox");
+        if !binary.exists() {
+            return skip("OBS has no mac-videotoolbox plugin");
+        }
+        let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("no NUL");
+        // A bare name gets ".so" appended; OBS's frontend passes the file.
+        let graphics = cstr(&contents.join("Frameworks/libobs-opengl.dylib"));
+        let from = obslog::len();
+        let mut video = VideoInfo {
+            graphics_module: graphics.as_ptr(),
+            fps_num: 60,
+            fps_den: 1,
+            base_width: 1920,
+            base_height: 1080,
+            output_width: 1920,
+            output_height: 1080,
+            output_format: 2, // VIDEO_FORMAT_NV12
+            adapter: 0,
+            gpu_conversion: true,
+            colorspace: 2, // VIDEO_CS_709
+            range: 1,      // VIDEO_RANGE_PARTIAL
+            scale_type: 2, // OBS_SCALE_BICUBIC
+        };
+        // SAFETY: per the function contract; `video` outlives the call.
+        let reset = unsafe { reset_video(&mut video) };
+        if reset != 0 {
+            return skip(&format!("obs_reset_video returned {reset}"));
+        }
+        let (binary_c, data_c) = (cstr(&binary), cstr(&bundle.join("Resources")));
+        let mut module = std::ptr::null_mut();
+        // SAFETY: OBS's own plugin, loaded as OBS loads it.
+        let opened = unsafe { open_module(&mut module, binary_c.as_ptr(), data_c.as_ptr()) };
+        if opened != 0 || !unsafe { init_module(module) } {
+            return Err(format!("could not load {} ({opened})", binary.display()));
+        }
+        // SAFETY: libobs is running; the encoder id is a static string.
+        let hardware = unsafe {
+            // The plugin registers its encoders after every module loaded.
+            (api.post_load_modules)();
+            !(api.encoder_name)(c"com.apple.videotoolbox.videoencoder.ave.avc".as_ptr()).is_null()
+        };
+        if !hardware {
+            return skip("this Mac has no hardware H.264 encoder");
+        }
+
+        #[derive(Default)]
+        struct Counter {
+            frames: AtomicU64,
+            status: Mutex<Option<Status>>,
+        }
+        impl FrameSink for Counter {
+            fn video(&self, _: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                self.frames.fetch_add(1, Ordering::Relaxed);
+            }
+            fn audio(&self, _: &AudioFrame<'_>) {}
+            fn clear(&self) {}
+            fn status(&self, status: &Status) {
+                *self.status.lock().unwrap() = Some(status.clone());
+            }
+        }
+
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released. The settings source applies its
+        // settings on update, as the Tools dialog does.
+        let (program, settings) = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_bool)(settings, c"enabled".as_ptr(), true);
+            (api.data_set_string)(settings, c"codec".as_ptr(), c"h264".as_ptr());
+            (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+            let program = (api.create_private)(
+                c"obs-teleport-rs-settings".as_ptr(),
+                c"smoke program".as_ptr(),
+                settings,
+            );
+            if program.is_null() {
+                (api.data_release)(settings);
+                return Err("could not create the program settings source".into());
+            }
+            (api.source_update)(program, settings);
+            (program, settings)
+        };
+
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let counter = Arc::new(Counter::default());
+        let received = Receiver::start(
+            ReceiverConfig {
+                id: "smoke-h264".into(),
+                name: "smoke H.264 receiver".into(),
+                target: Target::Manual(format!("127.0.0.1:{port}")),
+                bind: None,
+                pairing: None,
+                audio_track: 0,
+            },
+            counter.clone(),
+            discovery,
+        )
+        .map(|receiver| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while counter.frames.load(Ordering::Relaxed) < 30 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(receiver);
+            counter.frames.load(Ordering::Relaxed)
+        })
+        .map_err(|e| format!("H.264 receiver: {e}"));
+
+        // SAFETY: as above; turning the sender off stops the encoder.
+        unsafe {
+            (api.data_set_bool)(settings, c"enabled".as_ptr(), false);
+            (api.source_update)(program, settings);
+            (api.data_release)(settings);
+            (api.source_release)(program);
+        }
+        let frames = received?;
+
+        let log = obslog::since(from);
+        let encoder = |text: &str| {
+            log.iter()
+                .any(|(_, l)| l.contains("[VideoToolbox") && l.contains(text))
+        };
+        let setting = |key: &str| {
+            log.iter()
+                .find(|(_, l)| l.trim_start().starts_with(key))
+                .map(|(_, l)| l.trim_start()[key.len()..].trim().to_owned())
+        };
+        let warnings: Vec<&str> = log
+            .iter()
+            .filter(|(level, l)| *level <= obslog::WARNING && l.contains("VideoToolbox"))
+            .map(|(_, l)| l.as_str())
+            .collect();
+        let rate_control = setting("rate_control:");
+        let status = counter.status.lock().unwrap().clone();
+        if !encoder("session created with hardware encoding") {
+            return Err(format!(
+                "no hardware VideoToolbox session; receiver status {status:?}, {frames} frames"
+            ));
+        }
+        if rate_control.as_deref() != Some("CBR") || !warnings.is_empty() {
+            return Err(format!(
+                "VideoToolbox rate control {rate_control:?}, warnings {warnings:?}"
+            ));
+        }
+        if frames == 0 {
+            return Err(format!(
+                "no H.264 frame decoded; receiver status {status:?}"
+            ));
+        }
+        Ok(format!(
+            "{NAME}: hardware session, rate control CBR at {}, {} encoder, {frames} frames decoded",
+            setting("bitrate:").unwrap_or_default(),
+            setting("vt_encoder_id").unwrap_or_default(),
+        ))
+    }
+
     // SAFETY: the calls follow libobs's required order; strings are valid.
     unsafe {
         if !startup(c"en-US".as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
@@ -742,6 +974,23 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 )
                 .chain(std::iter::once_with(|| connect(&api)))
                 .chain(std::iter::once_with(|| audio_round_trip(&api)))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        h264_through_videotoolbox(
+                            &api,
+                            libobs,
+                            reset_video,
+                            open_module,
+                            init_module,
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = reset_video;
+                        Ok(String::from("  H.264 through OBS's encoder: macOS only"))
+                    }
+                }))
                 .collect::<Result<Vec<_>, _>>()
                 .map(|lines| lines.join("\n"))
         };
