@@ -1483,6 +1483,7 @@ dependencies = [
 name = "xtask"
 version = "1.1.1"
 dependencies = [
+ "engine",
  "libloading 0.9.1",
 ]
 

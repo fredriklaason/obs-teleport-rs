@@ -142,8 +142,8 @@ receiver with a code set refuses unencrypted senders, so clear it for Open
 senders.
 
 **Reporting a problem.** Teleport RS writes to OBS's own log: one line a
-minute per connection with latency, frame rate, bitrate and drops, and a
-summary when the connection ends (about 13 KB per hour). After a stream, use
+minute per connection with latency, frame rate, bitrate, drops and audio
+gaps, and a summary when the connection ends (about 13 KB per hour). After a stream, use
 Help → Log Files → Upload Current Log File in OBS on both computers and
 attach both links to an
 [issue](https://github.com/fredriklaason/obs-teleport-rs/issues). If OBS was

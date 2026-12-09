@@ -281,7 +281,10 @@ out darker on the receiver.
   connection per minute on each side (receiver: the latency readout; sender:
   fps, Mbit/s, encode time, peak queue and drops to that receiver) and one
   summary line when the connection ends: duration, frames, drops, worst
-  minute p95 and average bitrate. About 13 KB per hour per side.
+  minute p95 and average bitrate. The receiver also counts audio gaps: a
+  packet of the played track that starts more than 2 ms before or after the
+  previous one ends, by the sender's clock (lost or re-timed audio, which OBS
+  fills or cuts). About 13 KB per hour per side.
 
 ## 8. Backpressure
 
