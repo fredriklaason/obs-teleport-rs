@@ -275,6 +275,13 @@ fn videotoolbox() -> Vec<Scenario> {
             Scene::Game,
             "hevc_videotoolbox",
         ),
+        Scenario {
+            name: "hevc-game-1440p60",
+            description: "VideoToolbox HEVC capped at 100 Mbps on the game scene at 2560×1440.",
+            width: 2560,
+            height: 1440,
+            ..scenario("", "", Scene::Game, "hevc_videotoolbox")
+        },
     ]
 }
 
