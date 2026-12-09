@@ -251,21 +251,50 @@ impl VideoDecoder {
         emit: &mut dyn FnMut(&FrameRef<'_>),
     ) -> Result<usize, DecodeError> {
         let ff = self.ff;
+        let size = c_int::try_from(data.len())
+            .map_err(|_| DecodeError::Corrupt("access unit too large".into()))?;
         let mut emitted = 0;
-        // SAFETY: the packet borrows `data` only for the call; FFmpeg copies
-        // a packet that is not reference counted. Frames are unreferenced
-        // after `emit` returns, so no borrow outlives them.
-        unsafe {
-            let packet = &mut *self.packet;
-            packet.data = data.as_ptr() as *mut u8;
-            packet.size = c_int::try_from(data.len())
-                .map_err(|_| DecodeError::Corrupt("access unit too large".into()))?;
-            let ret = ff.avcodec.avcodec_send_packet(self.ctx, self.packet);
-            packet.data = ptr::null_mut();
-            packet.size = 0;
-            if ret < 0 && ret != EAGAIN {
-                return Err(DecodeError::Corrupt(ff.error_text(ret)));
+        loop {
+            // SAFETY: the packet borrows `data` only for the call; FFmpeg
+            // copies a packet that is not reference counted.
+            let ret = unsafe {
+                let packet = &mut *self.packet;
+                packet.data = data.as_ptr() as *mut u8;
+                packet.size = size;
+                let ret = ff.avcodec.avcodec_send_packet(self.ctx, self.packet);
+                packet.data = ptr::null_mut();
+                packet.size = 0;
+                ret
+            };
+            if ret != EAGAIN {
+                if ret < 0 {
+                    return Err(DecodeError::Corrupt(ff.error_text(ret)));
+                }
+                return Ok(emitted + self.receive_frames(emit)?);
             }
+            // Not taken: FFmpeg wants its output read before the packet is
+            // sent again. With nothing to read it would refuse forever.
+            match self.receive_frames(emit)? {
+                0 => {
+                    return Err(DecodeError::Corrupt(
+                        "decoder refused the access unit".into(),
+                    ));
+                }
+                n => emitted += n,
+            }
+        }
+    }
+
+    /// Hands on every frame the decoder has ready; returns how many.
+    fn receive_frames(
+        &mut self,
+        emit: &mut dyn FnMut(&FrameRef<'_>),
+    ) -> Result<usize, DecodeError> {
+        let ff = self.ff;
+        let mut emitted = 0;
+        // SAFETY: frames are unreferenced after `emit` returns, so no borrow
+        // outlives them.
+        unsafe {
             loop {
                 let ret = ff.avcodec.avcodec_receive_frame(self.ctx, self.frame);
                 if ret == EAGAIN || ret == EOF {
