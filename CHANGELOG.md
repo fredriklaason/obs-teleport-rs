@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- H.264/HEVC receive works on OBS 33, which ships FFmpeg 8. The plugin
+  accepted only FFmpeg 7 (OBS 32), so on OBS 33 a receiver fell back to
+  JPEG. FFmpeg 7 and 8 share one set of bindings, and the build checks that
+  everything the decoder uses is the same in both.
+
 - `cargo harness`: streams a scrolling test card through the real sender and
   receiver over localhost in five scenarios. It writes `index.html` (charts
   and sampled frames with difference heat maps), `report.json` and

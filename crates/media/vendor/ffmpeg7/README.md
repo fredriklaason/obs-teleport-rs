@@ -8,8 +8,10 @@ LGPL 2.1 or later (`COPYING.LGPLv2.1`). Only the headers that
 written for little-endian targets, which covers every target CI builds.
 
 `build.rs` generates bindings from these headers. At run time the plugin loads
-the FFmpeg that OBS itself ships (libavcodec 61 / libavutil 59) and checks the
-major versions before use (docs/DESIGN.md §6, D10).
+the FFmpeg that OBS itself ships and checks the major versions before use
+(docs/DESIGN.md §6, D10). `../ffmpeg8` holds the FFmpeg 8 headers; the build
+checks that what the decoder uses is the same in both.
 
-To update: clone FFmpeg at the new tag, copy the same files, and bump the
-expected major versions in `src/ffmpeg.rs`.
+To add a major version: copy the same files from FFmpeg's new tag into
+`vendor/ffmpeg<N>` (reuse `avconfig.h`), generate its types in `build.rs`,
+compare them in `src/ffmpeg.rs`, and add the versions to `SUPPORTED`.

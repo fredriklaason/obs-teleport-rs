@@ -205,9 +205,12 @@ receiver plays one (its choice, else the lowest sent).
   display and starts at the live frame. `KeyframeRequest` after a decode error is
   answered by resending the cache. A one-second wait is the fallback if the cache
   is unavailable.
-- **Decode (as built).** FFmpeg 7 (`avcodec` 61, `avutil` 59) loaded at
-  runtime: inside OBS from the libraries OBS ships, outside it from OBS.app or
-  a system FFmpeg 7. No static build: OBS already carries an LGPL FFmpeg with
+- **Decode (as built).** FFmpeg 7 (`avcodec` 61, `avutil` 59, OBS 32) or
+  FFmpeg 8 (62, 60, OBS 33) loaded at runtime: inside OBS from the libraries
+  OBS ships, outside it from OBS.app or Homebrew's `ffmpeg@7`/`ffmpeg@8`. One
+  set of bindings serves both. The build fails if any function, field offset
+  or constant the decoder uses differs between the vendored 7.1 and 8.0
+  headers; a future major needs the same check. No static build: OBS already carries an LGPL FFmpeg with
   the platform hwaccels, and bundling a second copy would double the
   packaging and licence work. Hardware decode uses VideoToolbox, D3D11VA or
   VA-API and falls back to software once per stream. A missing or different
