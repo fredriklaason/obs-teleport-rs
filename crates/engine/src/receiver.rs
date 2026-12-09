@@ -146,10 +146,11 @@ struct Shared {
     keyframe_wanted: Arc<AtomicBool>,
     /// Bumped on every (re)connect; frames from an older connection are dropped.
     generation: AtomicU64,
-    /// The generation whose H.264/HEVC decoder has decoded a picture. Until
-    /// then the reader waits for the decoder instead of dropping: opening a
-    /// hardware decoder can take a few hundred milliseconds, and dropping
-    /// behind it would cost everything up to the next keyframe.
+    /// The generation whose H.264/HEVC decoder has caught up: decoded a
+    /// picture with nothing queued behind it. Until then the reader waits for
+    /// the decoder instead of dropping: opening a hardware decoder can take a
+    /// few hundred milliseconds, and dropping the frames that piled up behind
+    /// it would cost everything up to the next keyframe.
     stream_started: AtomicU64,
     decode_errors: Episode,
     /// Video dropped because this receiver cannot keep up (docs/DESIGN.md §8).
@@ -941,9 +942,11 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 decode_ns = started.elapsed().as_nanos() as u64;
                 match result {
                     Ok(Ok(_)) => {
-                        shared
-                            .stream_started
-                            .store(job.generation, Ordering::Release);
+                        if jobs.is_empty() {
+                            shared
+                                .stream_started
+                                .store(job.generation, Ordering::Release);
+                        }
                         shared.decode_errors.clear(&shared.config.name);
                         ask.decoded();
                         shown = out;
