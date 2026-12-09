@@ -1,0 +1,759 @@
+//! A stream that runs for as long as asked: the engine of `--soak` and
+//! `--chaos`. One thread pushes video and audio on their schedules the way
+//! OBS's video and audio threads do; the sink tallies what arrives into
+//! windows without keeping anything per frame for the whole run, so memory
+//! stays flat over hours.
+//!
+//! Every frame's push time and timestamp sit in a ring of [`RING`] slots,
+//! keyed by the index stamped on the frame, so the sink can measure
+//! latency, clock offset and loss from what it reads off each frame.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use engine::media::encode::{EncodeConfig, VideoEncoder};
+use engine::media::{FrameRef, PixelFormat};
+use engine::proto::{Codec, ColorInfo, Transfer, VideoInfo};
+use engine::{
+    AudioFrame, Discovery, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig, Status,
+    Target,
+};
+
+use crate::audio::{self, Received};
+use crate::link::{Faults, Link};
+use crate::pattern::{self, Pattern};
+use crate::scenario::Scenario;
+
+/// Frames remembered: 16 384 is 4.5 minutes at 60 fps, far longer than any
+/// frame takes to arrive.
+const RING: usize = 16_384;
+/// A frame pushed this many frames before the newest shown one, or this
+/// many before the newest pushed one when nothing shows, and not shown is
+/// counted lost.
+const LOST_BEHIND_SHOWN: u64 = 120;
+const LOST_BEHIND_PUSHED: u64 = 600;
+
+/// `8h`, `30m`, `90s` or plain seconds.
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let (number, unit) = match s.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+        Some((i, _)) => s.split_at(i),
+        None => (s, "s"),
+    };
+    let n: f64 = number
+        .parse()
+        .map_err(|_| format!("{s}: expected a duration like 8h, 30m or 60s"))?;
+    let seconds = match unit {
+        "s" => n,
+        "m" => n * 60.0,
+        "h" => n * 3600.0,
+        _ => return Err(format!("{s}: the unit must be s, m or h")),
+    };
+    if !(seconds > 0.0 && seconds.is_finite()) {
+        return Err(format!("{s}: must be longer than zero"));
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// Resident memory of this process, in bytes.
+pub fn rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(pages * u64::try_from(page).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo fills at most `size` bytes of `info`.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        (got == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+pub fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    /// Index + 1; 0 for an empty slot.
+    key: u64,
+    pushed_ns: u64,
+    /// The timestamp the frame was pushed with, on the true clock.
+    timestamp_ns: u64,
+    shown: bool,
+}
+
+/// What arrived in one window of time.
+#[derive(Clone, Debug, Default)]
+pub struct Window {
+    pub pushed: u64,
+    pub shown: u64,
+    /// Pushed after the first frame shown and never shown.
+    pub lost: u64,
+    /// Shown after a later frame of the same connection.
+    pub reordered: u64,
+    pub repeated: u64,
+    pub unreadable: u64,
+    /// Shown between a disconnect and the next connect.
+    pub shown_disconnected: u64,
+    pub latency_ms: Vec<f64>,
+    pub audio_packets: u64,
+    /// Packets missing between two received ones of a connection.
+    pub audio_gaps: u64,
+    pub audio_damaged: u64,
+    pub audio_unreadable: u64,
+    pub audio_reordered: u64,
+    /// Largest step between consecutive packets' mapped timestamps beyond
+    /// their spacing.
+    pub audio_max_step_ms: f64,
+    /// Mapped minus true capture time: the receiver's clock offset error,
+    /// from audio and from video.
+    pub audio_offset: Stat,
+    pub video_offset: Stat,
+}
+
+/// Mean and extremes of a stream of values, in constant space.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stat {
+    pub n: u64,
+    pub sum: f64,
+    pub max_abs: f64,
+}
+
+impl Stat {
+    pub fn add(&mut self, v: f64) {
+        self.n += 1;
+        self.sum += v;
+        self.max_abs = self.max_abs.max(v.abs());
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.n > 0).then(|| self.sum / self.n as f64)
+    }
+}
+
+#[derive(Default)]
+struct SinkState {
+    ring: Vec<Slot>,
+    /// Next index the loss count looks at.
+    lost_cursor: u64,
+    newest_pushed: Option<u64>,
+    newest_shown: Option<u64>,
+    first_shown: Option<u64>,
+    connected: bool,
+    connections: u64,
+    /// Newest index shown on this connection.
+    conn_highest: Option<u64>,
+    /// Next audio packet expected on this connection, and the previous
+    /// one's index and mapped timestamp.
+    audio_next: Option<u64>,
+    audio_previous: Option<(u64, u64)>,
+    window: Window,
+    /// Push time from which a shown frame counts as fresh, and when the
+    /// first such frame was shown.
+    watch: Option<(u64, Option<Instant>)>,
+    status: Option<Status>,
+    /// Audio packet `n`'s true capture time is `audio_t0 + offset_ns(n)`.
+    audio_t0: u64,
+}
+
+impl SinkState {
+    fn slot(&mut self, index: u64) -> &mut Slot {
+        &mut self.ring[index as usize % RING]
+    }
+
+    /// Counts frames old enough to have arrived and never shown.
+    fn count_lost(&mut self) {
+        let Some(pushed) = self.newest_pushed else {
+            return;
+        };
+        let by_pushed = pushed.saturating_sub(LOST_BEHIND_PUSHED);
+        let by_shown = self
+            .newest_shown
+            .map_or(0, |s| s.saturating_sub(LOST_BEHIND_SHOWN));
+        let until = by_pushed.max(by_shown).min(pushed);
+        while self.lost_cursor < until {
+            let index = self.lost_cursor;
+            self.lost_cursor += 1;
+            let slot = *self.slot(index);
+            if slot.key == index + 1 && !slot.shown && self.first_shown.is_some_and(|f| index > f) {
+                self.window.lost += 1;
+            }
+        }
+    }
+}
+
+pub struct LiveSink {
+    state: Mutex<SinkState>,
+    changed: Condvar,
+}
+
+impl LiveSink {
+    fn new(audio_t0: u64) -> Arc<LiveSink> {
+        Arc::new(LiveSink {
+            state: Mutex::new(SinkState {
+                ring: vec![Slot::default(); RING],
+                audio_t0,
+                ..SinkState::default()
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn pushed(&self, index: u64, pushed_ns: u64, timestamp_ns: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.count_lost();
+        if s.newest_pushed.is_none() {
+            s.lost_cursor = index;
+        }
+        *s.slot(index) = Slot {
+            key: index + 1,
+            pushed_ns,
+            timestamp_ns,
+            shown: false,
+        };
+        s.newest_pushed = Some(index);
+        s.window.pushed += 1;
+    }
+
+    /// The window so far, and a new one started.
+    pub fn take_window(&self) -> Window {
+        let mut s = self.state.lock().unwrap();
+        s.count_lost();
+        std::mem::take(&mut s.window)
+    }
+
+    /// From now on, note when the first frame pushed at or after
+    /// `pushed_ns` is shown.
+    pub fn watch(&self, pushed_ns: u64) {
+        self.state.lock().unwrap().watch = Some((pushed_ns, None));
+    }
+
+    /// When the watched-for frame was shown, if it was.
+    pub fn watched(&self) -> Option<Instant> {
+        self.state.lock().unwrap().watch.and_then(|w| w.1)
+    }
+
+    pub fn connections(&self) -> u64 {
+        self.state.lock().unwrap().connections
+    }
+
+    /// Waits until the receiver reports Connected.
+    fn wait_connected(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        while !s.connected {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("never connected: {:?}", s.status));
+            }
+            s = self.changed.wait_timeout(s, left).unwrap().0;
+        }
+        Ok(())
+    }
+}
+
+impl FrameSink for LiveSink {
+    fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, _: &ColorInfo, _: Transfer) {
+        let now = engine::clock::now();
+        let at = Instant::now();
+        let index = pattern::read_stamp(frame).map(u64::from);
+        let mut s = self.state.lock().unwrap();
+        if !s.connected {
+            s.window.shown_disconnected += 1;
+        }
+        let Some(index) = index else {
+            s.window.unreadable += 1;
+            return;
+        };
+        let slot = *s.slot(index);
+        if slot.key != index + 1 {
+            s.window.unreadable += 1;
+            return;
+        }
+        if slot.shown {
+            s.window.repeated += 1;
+            return;
+        }
+        s.slot(index).shown = true;
+        s.window.shown += 1;
+        if s.conn_highest.is_some_and(|h| index < h) {
+            s.window.reordered += 1;
+        }
+        s.conn_highest = s.conn_highest.max(Some(index));
+        s.newest_shown = s.newest_shown.max(Some(index));
+        s.first_shown.get_or_insert(index);
+        s.window
+            .latency_ms
+            .push(now.saturating_sub(slot.pushed_ns) as f64 / 1e6);
+        s.window
+            .video_offset
+            .add((timestamp_ns as f64 - slot.timestamp_ns as f64) / 1e6);
+        if let Some((from, seen @ None)) = &mut s.watch
+            && slot.pushed_ns >= *from
+        {
+            *seen = Some(at);
+        }
+    }
+
+    fn audio(&self, frame: &AudioFrame<'_>) {
+        let received = audio::read(frame);
+        let mut s = self.state.lock().unwrap();
+        s.window.audio_packets += 1;
+        let n = match received {
+            Received::Intact(n) => n,
+            Received::Damaged(n) => {
+                s.window.audio_damaged += 1;
+                n
+            }
+            Received::Unreadable => {
+                s.window.audio_unreadable += 1;
+                return;
+            }
+        };
+        match s.audio_next {
+            Some(next) if n < next => {
+                s.window.audio_reordered += 1;
+                return;
+            }
+            Some(next) => s.window.audio_gaps += n - next,
+            None => {}
+        }
+        s.audio_next = Some(n + 1);
+        let truth = s.audio_t0 + audio::offset_ns(n);
+        s.window
+            .audio_offset
+            .add((frame.timestamp_ns as f64 - truth as f64) / 1e6);
+        if let Some((pn, pts)) = s.audio_previous
+            && n == pn + 1
+        {
+            let spacing = (audio::offset_ns(n) - audio::offset_ns(pn)) as f64;
+            let step = (frame.timestamp_ns as f64 - pts as f64 - spacing).abs() / 1e6;
+            s.window.audio_max_step_ms = s.window.audio_max_step_ms.max(step);
+        }
+        s.audio_previous = Some((n, frame.timestamp_ns));
+    }
+
+    fn clear(&self) {
+        self.state.lock().unwrap().connected = false;
+    }
+
+    fn status(&self, status: &Status) {
+        let mut s = self.state.lock().unwrap();
+        if matches!(status, Status::Connected { .. }) {
+            s.connected = true;
+            s.connections += 1;
+            s.conn_highest = None;
+            s.audio_next = None;
+            s.audio_previous = None;
+        }
+        s.status = Some(status.clone());
+        self.changed.notify_all();
+    }
+}
+
+/// The picture being sent: its format and size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    pub format: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Sender, link, receiver and the push schedule.
+pub struct Live {
+    pub scenario: Scenario,
+    discovery: Arc<Discovery>,
+    pub sink: Arc<LiveSink>,
+    pub faults: Option<Arc<Faults>>,
+    // Field order is drop order: the receiver goes first, then the link,
+    // then the sender.
+    receiver: Option<Receiver>,
+    link: Option<Link>,
+    sender: Option<Sender>,
+    pub picture: Picture,
+    patterns: Vec<(Picture, Pattern)>,
+    encoder: Option<(VideoEncoder, VideoInfo)>,
+    /// Timestamp of each frame by index, for packets the encoder returns
+    /// later.
+    encoded_at: Vec<(u64, u64)>,
+    start: Instant,
+    t0: u64,
+    interval: Duration,
+    next_video: u64,
+    next_audio: u64,
+    /// Added to every video timestamp: a source whose clock restarted.
+    pub video_offset_ns: i64,
+    /// Video timestamps move by up to this much either way.
+    pub jitter_ns: u64,
+    jitter_state: u64,
+    pub pushed_frames: u64,
+}
+
+impl Live {
+    /// Starts a sender and a receiver for `scenario`, through a link at
+    /// `link_mbps` if given (with `faults`, always: chaos needs one).
+    pub fn start(
+        scenario: &Scenario,
+        discovery: &Arc<Discovery>,
+        link_mbps: Option<f64>,
+        chaos: bool,
+    ) -> Result<Live, String> {
+        let t0 = engine::clock::now();
+        let mut live = Live {
+            scenario: scenario.clone(),
+            discovery: discovery.clone(),
+            sink: LiveSink::new(t0),
+            faults: None,
+            receiver: None,
+            link: None,
+            sender: None,
+            picture: Picture {
+                format: scenario.format,
+                width: scenario.width,
+                height: scenario.height,
+            },
+            patterns: Vec::new(),
+            encoder: None,
+            encoded_at: vec![(u64::MAX, 0); 256],
+            start: Instant::now(),
+            t0,
+            interval: Duration::from_secs_f64(1.0 / f64::from(scenario.fps)),
+            next_video: 0,
+            next_audio: 0,
+            video_offset_ns: 0,
+            jitter_ns: 0,
+            jitter_state: 0x9E37_79B9_7F4A_7C15,
+            pushed_frames: 0,
+        };
+        live.start_sender()?;
+        let upstream = ([127, 0, 0, 1], live.sender_port()).into();
+        if chaos {
+            let faults = Faults::new(upstream);
+            live.link = Some(
+                Link::with_faults(faults.clone(), link_mbps.unwrap_or(CHAOS_LINK_MBPS))
+                    .map_err(|e| format!("link: {e}"))?,
+            );
+            live.faults = Some(faults);
+        } else if let Some(mbps) = link_mbps {
+            live.link = Some(Link::start(upstream, mbps).map_err(|e| format!("link: {e}"))?);
+        }
+        live.start_receiver()?;
+        live.open_encoder()?;
+        // Push from now on; the schedule starts here.
+        live.start = Instant::now();
+        live.t0 = engine::clock::now();
+        live.sink.state.lock().unwrap().audio_t0 = live.t0;
+        Ok(live)
+    }
+
+    fn sender_port(&self) -> u16 {
+        self.sender.as_ref().map_or(0, Sender::port)
+    }
+
+    fn start_sender(&mut self) -> Result<(), String> {
+        let s = &self.scenario;
+        let sender = Sender::start(
+            SenderConfig {
+                id: format!("harness-{}", s.name),
+                name: format!("harness {}", s.name),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: s.encoder.map_or(Codec::Jpeg, |e| e.codec().0),
+                quality: s.quality,
+                has_video: true,
+                audio_tracks: 1,
+            },
+            &self.discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("sender: {e}"))?;
+        self.sender = Some(sender);
+        Ok(())
+    }
+
+    fn start_receiver(&mut self) -> Result<(), String> {
+        let port = self.link.as_ref().map_or(self.sender_port(), Link::port);
+        let receiver = Receiver::start(
+            ReceiverConfig {
+                id: "harness-receiver".into(),
+                name: "harness receiver".into(),
+                target: Target::Manual(format!("127.0.0.1:{port}")),
+                bind: None,
+                pairing: None,
+                audio_track: 0,
+            },
+            self.sink.clone(),
+            self.discovery.clone(),
+        )
+        .map_err(|e| format!("receiver: {e}"))?;
+        self.receiver = Some(receiver);
+        Ok(())
+    }
+
+    /// Waits for the handshake on both ends.
+    pub fn wait_connected(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        self.sink.wait_connected(timeout)?;
+        while self
+            .sender
+            .as_ref()
+            .is_some_and(|s| s.receiver_count() == 0)
+        {
+            if Instant::now() > deadline {
+                return Err("the sender never saw the receiver".into());
+            }
+            self.tick(Instant::now() + Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// A fresh FFmpeg encoder for the current picture, for H.264/HEVC
+    /// scenarios: its first packet is a keyframe.
+    fn open_encoder(&mut self) -> Result<(), String> {
+        let Some(e) = self.scenario.encoder else {
+            return Ok(());
+        };
+        self.drain_encoder();
+        let encoder = VideoEncoder::new(&EncodeConfig {
+            codec: e.codec().1,
+            encoder: e.name.into(),
+            width: self.picture.width,
+            height: self.picture.height,
+            fps: self.scenario.fps,
+            bitrate_bps: i64::from(e.mbps) * 1_000_000,
+            options: e
+                .options
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        })?;
+        let info = VideoInfo {
+            width: self.picture.width,
+            height: self.picture.height,
+            color: crate::scenario::color(),
+            transfer: Transfer::Sdr,
+            extradata: encoder.extradata().to_vec(),
+        };
+        self.encoder = Some((encoder, info));
+        Ok(())
+    }
+
+    /// Sends what the encoder still holds and closes it.
+    fn drain_encoder(&mut self) {
+        if let Some((mut encoder, info)) = self.encoder.take()
+            && let Ok(packets) = encoder.finish()
+        {
+            for p in packets {
+                self.push_packet(&info, &p.data, p.keyframe, p.pts as u64);
+            }
+        }
+    }
+
+    fn push_packet(&self, info: &VideoInfo, data: &[u8], keyframe: bool, index: u64) {
+        let (key, timestamp) = self.encoded_at[index as usize % self.encoded_at.len()];
+        if key != index {
+            return;
+        }
+        if let Some(sender) = &self.sender {
+            sender.push_packet(info, data, keyframe, timestamp);
+        }
+    }
+
+    /// Stops the receiver and starts a new one, as when OBS reloads the
+    /// source.
+    pub fn restart_receiver(&mut self) -> Result<(), String> {
+        self.receiver.take();
+        self.start_receiver()
+    }
+
+    /// Stops the sender and starts a new one on another port, as when OBS
+    /// restarts the output; the link follows it.
+    pub fn restart_sender(&mut self) -> Result<(), String> {
+        self.drain_encoder();
+        self.sender.take();
+        self.start_sender()?;
+        if let Some(faults) = &self.faults {
+            faults.set_upstream(([127, 0, 0, 1], self.sender_port()).into());
+        }
+        self.open_encoder()
+    }
+
+    /// Sends `picture` from the next frame on.
+    pub fn set_picture(&mut self, picture: Picture) -> Result<(), String> {
+        if picture == self.picture {
+            return Ok(());
+        }
+        self.drain_encoder();
+        self.picture = picture;
+        self.open_encoder()
+    }
+
+    /// Frees the test card in every picture but the current one: harness
+    /// memory, not the engine's.
+    pub fn forget_other_patterns(&mut self) {
+        let current = self.picture;
+        self.patterns.retain(|(p, _)| *p == current);
+    }
+
+    /// Now on the push clock.
+    pub fn now_ns(&self) -> u64 {
+        engine::clock::now()
+    }
+
+    /// Time since the schedule started.
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    /// Pushes video and audio as they fall due until `until`. A frame more
+    /// than one interval overdue is skipped, as OBS skips a frame it
+    /// rendered too late; audio is never skipped.
+    pub fn tick(&mut self, until: Instant) {
+        loop {
+            let video_due = self.start + self.interval * self.next_video as u32;
+            let audio_due = self.start + Duration::from_nanos(audio::offset_ns(self.next_audio));
+            let due = video_due.min(audio_due);
+            if due > until {
+                wait(until);
+                return;
+            }
+            wait(due);
+            if audio_due <= video_due {
+                self.push_audio();
+            } else {
+                if Instant::now().saturating_duration_since(video_due) < self.interval {
+                    self.push_video();
+                }
+                self.next_video += 1;
+            }
+        }
+    }
+
+    fn push_audio(&mut self) {
+        let n = self.next_audio;
+        self.next_audio += 1;
+        if let Some(sender) = &self.sender {
+            audio::push(sender, n, self.t0 + audio::offset_ns(n));
+        }
+    }
+
+    fn push_video(&mut self) {
+        let index = self.next_video;
+        let now = engine::clock::now();
+        let jitter = if self.jitter_ns == 0 {
+            0
+        } else {
+            // xorshift: jitter needs no seed of its own.
+            let mut x = self.jitter_state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.jitter_state = x;
+            (x % (2 * self.jitter_ns + 1)) as i64 - self.jitter_ns as i64
+        };
+        let timestamp = now.saturating_add_signed(self.video_offset_ns + jitter);
+        self.sink.pushed(index, now, timestamp);
+        self.pushed_frames += 1;
+        let picture = self.picture;
+        let scene = self.scenario.scene;
+        let pattern = match self.patterns.iter().position(|(p, _)| *p == picture) {
+            Some(i) => &mut self.patterns[i].1,
+            None => {
+                self.patterns.push((
+                    picture,
+                    Pattern::new(scene, picture.format, picture.width, picture.height),
+                ));
+                &mut self.patterns.last_mut().expect("just pushed").1
+            }
+        };
+        let frame = pattern.frame(index);
+        match &mut self.encoder {
+            None => {
+                if let Some(sender) = &self.sender {
+                    sender.push_video(&frame, timestamp, &crate::scenario::color());
+                }
+            }
+            Some((encoder, info)) => {
+                let slots = self.encoded_at.len();
+                self.encoded_at[index as usize % slots] = (index, timestamp);
+                match encoder.encode(&frame, index as i64) {
+                    Ok(packets) => {
+                        let info = info.clone();
+                        for p in packets {
+                            self.push_packet(&info, &p.data, p.keyframe, p.pts as u64);
+                        }
+                    }
+                    Err(e) => eprintln!("harness: encode failed: {e}"),
+                }
+            }
+        }
+    }
+
+    /// The engine's statistics and queues right now.
+    pub fn probe(&self) -> Probe {
+        let stats = self.receiver.as_ref().and_then(Receiver::stats);
+        Probe {
+            mbit_per_s: stats.as_ref().map(|s| s.mbit_per_s),
+            receive_ms: stats.as_ref().map(|s| s.receive_ms),
+            sender_queue_ms: self
+                .sender
+                .as_ref()
+                .and_then(|s| s.receivers().iter().map(|r| r.queued_ms).max()),
+            sender_dropped: self.sender.as_ref().map_or(0, Sender::dropped_frames),
+            engine_audio_gaps: stats.as_ref().map(|s| s.audio_gaps),
+            rss: rss_bytes(),
+        }
+    }
+}
+
+/// `--chaos` runs over a gigabit link unless `--link` says otherwise: the
+/// bandwidth fault needs a rate to cut.
+pub const CHAOS_LINK_MBPS: f64 = 940.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Probe {
+    pub mbit_per_s: Option<f64>,
+    pub receive_ms: Option<f64>,
+    pub sender_queue_ms: Option<u32>,
+    pub sender_dropped: u64,
+    pub engine_audio_gaps: Option<u64>,
+    pub rss: Option<u64>,
+}
+
+/// Sleeps until `until`; a millisecond late is fine here.
+fn wait(until: Instant) {
+    if let Some(left) = until.checked_duration_since(Instant::now()) {
+        std::thread::sleep(left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_read_with_or_without_a_unit() {
+        assert_eq!(parse_duration("8h"), Ok(Duration::from_secs(8 * 3600)));
+        assert_eq!(parse_duration("30m"), Ok(Duration::from_secs(1800)));
+        assert_eq!(parse_duration("90"), Ok(Duration::from_secs(90)));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("5d").is_err());
+    }
+}

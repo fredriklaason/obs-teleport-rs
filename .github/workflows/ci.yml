@@ -113,6 +113,10 @@ jobs:
           cargo harness --seconds 3 --check --load 0 --out harness-report
           --only jpeg-1080p60 --only jpeg-1080p60-paired --only game-1080p60
           --only jpeg-overlay-alpha --only slow-receiver
+      # A minute of the long-run mode, so its code path keeps working; the
+      # nightly soak workflow runs it for an hour. Its checks need minutes
+      # of data, so it reports without --check.
+      - run: cargo harness --soak 60s --only game-1080p60 --load 0 --out harness-report/soak
       - if: always()
         uses: actions/upload-artifact@v4
         with:

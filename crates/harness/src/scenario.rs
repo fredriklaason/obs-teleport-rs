@@ -53,7 +53,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    fn codec(&self) -> (Codec, VideoCodec) {
+    pub fn codec(&self) -> (Codec, VideoCodec) {
         if self.name.starts_with("hevc") {
             (Codec::Hevc, VideoCodec::Hevc)
         } else {
@@ -67,7 +67,7 @@ fn format_name<S: serde::Serializer>(format: &PixelFormat, s: S) -> Result<S::Ok
 }
 
 impl Scenario {
-    fn expects_drops(&self) -> bool {
+    pub fn expects_drops(&self) -> bool {
         self.slow_sink_ms.is_some()
     }
 
@@ -366,7 +366,7 @@ pub struct Percentiles {
 }
 
 impl Percentiles {
-    fn of(mut values: Vec<f64>) -> Self {
+    pub fn of(mut values: Vec<f64>) -> Self {
         if values.is_empty() {
             return Percentiles::default();
         }
@@ -569,7 +569,7 @@ fn sample_indices(total: u64, fps: u32) -> Vec<u32> {
     wanted.into_iter().map(|i| i as u32).collect()
 }
 
-fn color() -> ColorInfo {
+pub fn color() -> ColorInfo {
     // BT.709 limited, as OBS sends it; the receiver only passes it on.
     ColorInfo {
         matrix: [

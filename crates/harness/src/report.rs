@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::pattern::Rgba;
-use crate::scenario::{Outcome, Sample, Scenario};
+use crate::scenario::{Check, Outcome, Sample, Scenario};
 
 /// Report layout version: bump when a field changes meaning.
 pub const REPORT_VERSION: u32 = 1;
@@ -718,6 +718,54 @@ pub fn html(report: &Report) -> String {
     }
     h += "</body></html>\n";
     h
+}
+
+/// `3600` as "1 h", `90` as "1 min 30 s": for the long-run modes' titles.
+pub fn human_duration(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    let mut parts = Vec::new();
+    if h > 0 {
+        parts.push(format!("{h} h"));
+    }
+    if m > 0 {
+        parts.push(format!("{m} min"));
+    }
+    if s > 0 || parts.is_empty() {
+        parts.push(format!("{s} s"));
+    }
+    parts.join(" ")
+}
+
+/// A pass/fail list for `--soak` and `--chaos`.
+pub fn checks_markdown(checks: &[Check]) -> String {
+    let mut md = String::new();
+    for c in checks {
+        let _ = writeln!(
+            md,
+            "- {} {}: {}",
+            if c.ok { "pass" } else { "**FAIL**" },
+            c.name,
+            c.detail
+        );
+    }
+    md
+}
+
+/// `summary.md`, `report.json` and an `index.html` that shows the summary,
+/// for `--soak` and `--chaos`.
+pub fn write_long_run(out: &Path, summary: &str, json: &impl Serialize) -> Result<(), String> {
+    let html = format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Teleport RS harness</title><style>{STYLE}</style><body><pre style='white-space:pre-wrap'>{}</pre><p class=muted>report.json has every number.</p></body></html>",
+        esc(summary)
+    );
+    std::fs::write(
+        out.join("report.json"),
+        serde_json::to_string_pretty(json).unwrap_or_default(),
+    )
+    .and_then(|()| std::fs::write(out.join("summary.md"), summary))
+    .and_then(|()| std::fs::write(out.join("index.html"), html))
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

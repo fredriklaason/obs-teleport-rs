@@ -5,7 +5,15 @@
 //! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
 //!               [--load <cores>] [--link <Mbit/s>] [--baseline <report.json>] [--check]
 //!               [--fail-on-regression] [--list]
+//! cargo harness --soak <duration> [--only <scenario>] [--link <Mbit/s>] [--check]
+//! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
 //! ```
+//!
+//! - `--soak` streams one scenario (default `game-1440p60`) for hours and
+//!   appends a row per minute to `soak.csv` (see `soak.rs`).
+//! - `--chaos` streams each scenario (default `game-1080p60`, plus
+//!   `h264-game-1080p60` where VideoToolbox exists) for the duration while
+//!   seeded faults fire (see `chaos.rs`).
 //!
 //! - `--load` keeps that many cores busy in child processes while scenarios
 //!   run (default 1), the way OBS's own rendering does on a streaming
@@ -24,15 +32,18 @@
 //! With `GITHUB_STEP_SUMMARY` set, the summary is appended to the job page.
 
 mod audio;
+mod chaos;
 mod link;
+mod live;
 mod pattern;
 mod report;
 mod scenario;
+mod soak;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::Discovery;
 
@@ -48,6 +59,9 @@ struct Args {
     list: bool,
     /// Frames to keep as `<scenario>/clip/*.png`, 0 for none.
     clip: usize,
+    soak: Option<Duration>,
+    chaos: Option<Duration>,
+    seed: Option<u64>,
 }
 
 /// Child processes that each keep a core busy, stopped on drop. A child
@@ -109,6 +123,9 @@ fn parse() -> Result<Args, String> {
         fail_on_regression: false,
         list: false,
         clip: 0,
+        soak: None,
+        chaos: None,
+        seed: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -142,6 +159,15 @@ fn parse() -> Result<Args, String> {
             "--check" => args.check = true,
             "--fail-on-regression" => args.fail_on_regression = true,
             "--list" => args.list = true,
+            "--soak" => args.soak = Some(live::parse_duration(&value()?)?),
+            "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
+            "--seed" => {
+                args.seed = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--seed takes a whole number".to_string())?,
+                );
+            }
             other => {
                 return Err(format!(
                     "unknown argument {other}; see crates/harness/src/main.rs"
@@ -167,6 +193,36 @@ fn commit() -> Option<String> {
     Some(if dirty { format!("{sha}-dirty") } else { sha })
 }
 
+/// Writes a `--soak` or `--chaos` report and picks the exit code: 2 if the
+/// run could not stream at all, 1 for failed checks with `--check`.
+fn finish_long_run(
+    args: &Args,
+    summary: &str,
+    json: &impl serde::Serialize,
+    failed: usize,
+    errored: bool,
+) -> ExitCode {
+    if let Err(e) = report::write_long_run(&args.out, summary, json) {
+        eprintln!("harness: writing the report: {e}");
+        return ExitCode::from(2);
+    }
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = f.write_all(summary.as_bytes());
+        }
+    }
+    print!("{summary}");
+    eprintln!("harness: report in {}", args.out.display());
+    if errored {
+        ExitCode::from(2)
+    } else if args.check && failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--spin") {
         spin();
@@ -178,10 +234,33 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.soak.is_some() && args.chaos.is_some() {
+        eprintln!("harness: --soak and --chaos are separate runs");
+        return ExitCode::from(2);
+    }
+    // The long-run modes pick their own defaults.
+    let default_only: Vec<String> = if !args.only.is_empty() {
+        Vec::new()
+    } else if args.soak.is_some() {
+        vec!["game-1440p60".into()]
+    } else if args.chaos.is_some() {
+        vec!["game-1080p60".into(), "h264-game-1080p60".into()]
+    } else {
+        Vec::new()
+    };
+    let only = if default_only.is_empty() {
+        &args.only
+    } else {
+        &default_only
+    };
     let scenarios: Vec<_> = scenario::all()
         .into_iter()
-        .filter(|s| args.only.is_empty() || args.only.iter().any(|o| o == s.name))
+        .filter(|s| only.is_empty() || only.iter().any(|o| o == s.name))
         .collect();
+    if args.soak.is_some() && scenarios.len() > 1 {
+        eprintln!("harness: --soak runs one scenario; give one --only");
+        return ExitCode::from(2);
+    }
     if args.list || scenarios.is_empty() {
         for s in scenario::all() {
             println!("{:22} {}", s.name, s.description);
@@ -215,6 +294,60 @@ fn main() -> ExitCode {
     if let Err(e) = std::fs::create_dir_all(&args.out) {
         eprintln!("harness: {}: {e}", args.out.display());
         return ExitCode::from(2);
+    }
+
+    if let Some(duration) = args.soak {
+        // Frame stamps carry 24 bits: 77 hours at 60 fps.
+        if duration > Duration::from_secs(72 * 3600) {
+            eprintln!("harness: --soak runs at most 72h; the frame stamp has 24 bits");
+            return ExitCode::from(2);
+        }
+        let _load = Load::start(args.load);
+        let s = &scenarios[0];
+        eprintln!("harness: soak {} for {:?}…", s.name, duration);
+        let report = soak::run(
+            s,
+            duration,
+            &discovery,
+            args.link_mbps,
+            &args.out,
+            commit(),
+            args.load,
+        );
+        let summary = soak::summary_markdown(&report);
+        let failed = report.checks.iter().filter(|c| !c.ok).count();
+        return finish_long_run(&args, &summary, &report, failed, report.error.is_some());
+    }
+    if let Some(duration) = args.chaos {
+        let _load = Load::start(args.load);
+        let seed = args.seed.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |d| d.as_secs())
+        });
+        let mut runs = Vec::new();
+        for s in &scenarios {
+            eprintln!("harness: chaos {} for {duration:?}, seed {seed}…", s.name);
+            runs.push(chaos::run(
+                s,
+                duration,
+                seed,
+                &discovery,
+                args.link_mbps,
+                &args.out,
+            ));
+        }
+        let report = chaos::ChaosReport {
+            mode: "chaos",
+            seed,
+            commit: commit(),
+            link_mbps: args.link_mbps.unwrap_or(live::CHAOS_LINK_MBPS),
+            busy_cores: args.load,
+            scenarios: runs,
+        };
+        let summary = chaos::summary_markdown(&report);
+        let errored = report.scenarios.iter().any(|s| s.error.is_some());
+        return finish_long_run(&args, &summary, &report, report.failed_checks(), errored);
     }
 
     let mut results = Vec::new();
