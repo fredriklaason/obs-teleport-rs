@@ -13,6 +13,8 @@ cargo harness --link 940                        # over gigabit Ethernet (see bel
 cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
 cargo harness --clip 120                        # also keep 120 received frames in a row
+cargo harness --soak 8h --link 940              # one scenario for hours (see "Long runs")
+cargo harness --chaos 20m --seed 7              # faults every few seconds (see "Long runs")
 ```
 
 The report goes to `harness-report/` (gitignored):
@@ -168,6 +170,111 @@ exceeds both a percentage and an absolute floor (for example latency p95:
 25 % and 2 ms), so jitter on small numbers is ignored. Quality is compared in
 dB (0.5 dB). `--fail-on-regression` exits 1 on any "worse".
 
+## Long runs
+
+A scenario run lasts seconds; streams last hours. Two modes cover that.
+Both share the sender, receiver and link of a scenario run, push from one
+thread on the same schedule (a video frame more than one interval late is
+skipped, as OBS skips it; audio is never skipped), and keep nothing per
+frame for the whole run: each frame's push time and timestamp sit in a
+ring of 16,384 slots keyed by its stamp, and what arrives is tallied into
+windows. A frame counts as lost once it is 120 frames behind the newest
+shown, or 600 behind the newest pushed, without being shown. The frame
+stamp has 24 bits, so `--soak` refuses more than 72 h.
+
+Both write `summary.md`, `report.json` and an `index.html` showing the
+summary to `--out`, and exit 1 with `--check` if a check fails, 2 if the
+stream never started.
+
+### `--soak <duration>`
+
+`cargo harness --soak 1h --link 940 --only game-1440p60` streams one
+scenario (default `game-1440p60`) for `8h`, `30m`, `90s` or plain seconds,
+and appends a row per minute to `soak.csv`, flushed, so a killed run keeps
+every finished minute:
+
+- latency p50 / p95 / p99 / max (push to hand-off);
+- frames pushed, shown, lost, reordered, repeated, unreadable, shown while
+  disconnected, and dropped by the sender;
+- Mbit/s (mean of the engine's 1 s readings), resident memory, the
+  sender's queue peak for the receiver, the receiver's median
+  arrival-to-hand-off time;
+- clock offset: what the receiver maps a timestamp to, minus the true
+  capture time (one process has one clock, so any offset is the
+  estimator's error), the minute's mean and largest;
+- audio packets, packets missing between received ones (and the engine's
+  own gap count), damaged and reordered packets, the largest timestamp
+  step, and audio-to-video drift: the minute's mean video offset minus
+  its mean audio offset.
+
+The checks, with their limits as constants at the top of
+`crates/harness/src/soak.rs`:
+
+| Check | Limit |
+|---|---|
+| No frame lost, reordered, repeated or unreadable (loss allowed in `slow-receiver`) | 0 |
+| Worst minute's p95 against the median minute p95 of the first 5 minutes | 1.5 × or +5 ms, whichever is more; judged after 5 minutes |
+| Resident memory slope after minute 10, least squares over a sample every 10 s | ≤ 8 MiB/h; judged with 10 minutes of trend |
+| Clock offset error, largest | ≤ 2 ms |
+| Audio complete, in order and sample-exact | 0 missing, damaged or reordered |
+| Audio timestamp step; audio-to-video drift per minute | < 1 ms; ≤ 1 ms |
+
+The slope, not the difference between two readings, judges memory: the
+allocator moves resident memory by a few MiB either way, and a leak shows
+as a trend. CI runs a 60 s soak so the code keeps working (too short for
+the latency and memory checks); `.github/workflows/soak.yml` runs an hour
+every night over `--link 940` and uploads `soak-report`. It never gates a
+push. It runs `game-1080p60`: a 4-vCPU runner has no headroom for 1440p60
+JPEG in one process.
+
+### `--chaos <duration> [--seed N]`
+
+`cargo harness --chaos 20m` streams each scenario for the duration
+(default `game-1080p60`, and `h264-game-1080p60` where VideoToolbox
+exists; `--only` picks others) and fires a fault every 2 to 6 s, drawn
+from a generator seeded with `--seed` (default: the time, printed). The
+same seed draws the same faults with the same parameters; when they fire
+follows the clock.
+
+Chaos always runs through the link, at `--link` or 940 Mbit/s, which
+relays whole protocol messages so it can break them. Faults:
+
+| Fault | What happens |
+|---|---|
+| `link-cut` | The link sends half of the next video message and closes both sides |
+| `link-stall` | No sender byte passes for 200 ms to 2 s |
+| `link-slow` | The link carries 30 % of its rate for 2 to 5 s |
+| `receiver-restart` | The `Receiver` is dropped and a new one started |
+| `sender-restart` | The `Sender` is dropped and a new one started on another port; the link follows it (and H.264/HEVC opens a new encoder) |
+| `resolution` | The picture changes between the scenario's size, 1280×720 and 960×540 |
+| `pixel-format` | NV12, I420 and BGRA with alpha (JPEG only: the FFmpeg encoder takes NV12) |
+| `timestamp-restart` | Video timestamps jump back 10 to 30 s (never below 1 s: early in a run, less), or forward to the clock again |
+| `timestamp-jitter` | Video timestamps move by up to ±2 ms for 3 s |
+
+For the whole run the sender's clock runs 100 ppm fast or slow (picked by
+the seed): the link rewrites every sender-clock time it relays (video,
+part and audio timestamps, and the sender's times in each Pong), so the
+receiver sees a drifting sender with no hook in the engine.
+
+After each fault (or its end, for one that lasts), a frame pushed after it
+must be shown within 3 s, plus the 2 s keyframe interval for H.264/HEVC.
+Throughout, frames are shown in order within a connection and once, none
+between a disconnect and the next connect, audio that arrives is
+sample-exact and in order, and after a quiet spell at the end resident
+memory is within 48 MiB of where it was after warming up. Frames and audio
+lost around a fault are reported, not failed. The report lists, per fault,
+how often it fired and its recovery p50 and max, and every failure with
+its seed and time; `chaos-<scenario>.jsonl` has every fault as it
+happened.
+
+Counter wraparound: the engine has no sequence number on the wire.
+Timestamps are u64 nanoseconds (584 years); connection generations, frame
+and drop counts are u64 and only count up; Noise nonces are u64 per
+connection, about 10,000 a second at most. None can wrap in a stream, so
+chaos does not start them near their maximum. The harness's own frame
+stamp (24 bits, 77 h at 60 fps) and audio packet index (exact below 2²⁴,
+99 h) are the limits that matter, and `--soak` stays under them.
+
 ## For agents
 
 Read `summary.md` first, then `report.json` for details. Look at the PNGs:
@@ -180,7 +287,8 @@ harness before and after with `--baseline` and report the deltas.
 - H.264/HEVC come from FFmpeg's encoders standing in for OBS's: Apple's on
   macOS, NVIDIA's where FFmpeg has NVENC. AMD and Intel are not covered.
 - Localhost, or a rate-limited relay with `--link`: no packet loss or
-  jitter.
+  jitter. `--chaos` stalls, slows and cuts the link, but TCP still
+  delivers every byte it carries.
 - Audio is checked through the engine only. `cargo xtask smoke` covers the
   plugin's audio glue in real libobs: a tone goes from an engine sender into
   a Teleport RS source, through OBS to a Teleport RS (Audio) filter on it, and
