@@ -9,4 +9,4 @@ publish.workspace = true
 [dependencies]
 blake2 = "0.11"
 getrandom = "0.4"
-snow = "0.10"
+snow = { version = "0.10", features = ["ring-accelerated"] }

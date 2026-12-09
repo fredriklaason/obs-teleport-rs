@@ -17,6 +17,16 @@ Deliberately out of reach, to show where the limits are:
 | Bits at equal or better quality | 135 Mbit/s at 35.9 dB (1080p60) | −25 % |
 | 10 minutes of 1080p60 | not measured | 0 lost, 0 reordered |
 
+The project's main use is games, so from the game scene on, the headline
+numbers are `game-1080p60` (the shipped defaults: NV12, quality 90,
+paired) and `game-4k60`. The test card's history stays below for
+comparison.
+
+Status after the game scene: 1080p60 p95 2.5 ms, 4K60 p95 5.1 ms, bits
+unchanged, and **the 10-minute run is met**: 36,000 of 36,000 frames at
+1080p60, none missing, reordered or repeated (p95 2.1 ms, worst frame
+45 ms).
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
@@ -26,6 +36,26 @@ Load 1 (one core kept busy) unless stated.
 | 1.0.0 | 8.0 ms | 28.6 ms | 135 | 36 % | Each frame encoded and decoded whole on one core (4K60: the new code with strips off; 1.0.0 had no 4K60 scenario) |
 | Strips | 2.4 ms | 7.0 ms | 135 | 45 % | 8 strips per frame, coded at once, stitched with restart markers; quality identical |
 | Faster cuts, 16 strips | 1.7 ms | 5.4 ms | 135 | 45 % | The receiver finds restart markers with a vectorised search and copies strips on their own threads; up to 16 strips |
+
+Game scene (`game-1080p60` is paired, so it includes encryption):
+
+| Step | game-1080p60 p95 | game-4k60 p95 | game-1080p60 Mbit/s | game-1080p60 CPU | Notes |
+|---|---|---|---|---|---|
+| Game scene added | 2.8 ms | 5.2 ms | 166 | 66 % | Strips as above; about 335 KB per 1080p frame, more than the card's 280 KB |
+| ring for Noise | 2.5 ms | 5.1 ms | 161 | 65 % | `snow`'s ring backend: same cipher and wire format; `jpeg-1080p60-paired` 2.8 → 2.2 ms |
+
+JPEG quality on the game scene, load 1:
+
+| Quality | 1080p60 p95 | 1080p60 Mbit/s | 1080p60 PSNR | 4K60 p95 | 4K60 Mbit/s |
+|---|---|---|---|---|---|
+| 80 | 2.2 ms | 105 | 32.7 dB | 4.0 ms | 306 |
+| 85 | 2.4 ms | 125 | 33.9 dB | 4.3 ms | 365 |
+| 90 (default) | 2.8 ms | 166 | 35.7 dB | 5.2 ms | 480 |
+| 95 | 3.3 ms | 236 | 39.4 dB | 6.5 ms | 751 |
+
+The default stays 90: 85 saves 25 % of the bits but only 0.4 ms, and 1080p60
+at 90 fits a wired gigabit link with room to spare. 4K60 at 90 needs most of
+one; above 90 the bits grow fastest, which is what the sender's warning says.
 
 ## Findings
 
@@ -44,6 +74,33 @@ Load 1 (one core kept busy) unless stated.
   time in libjpeg-turbo's entropy decoder (4K: about 2 ms per 280 KB strip
   on one core). Finding the cuts took 0.7 ms at 4K with a byte loop; with
   `memchr` it is negligible.
+- **Arithmetic coding** (libjpeg-turbo decodes it, so it would stay
+  compatible) cuts 1080p60 from 135 to 87 Mbit/s at the same PSNR, −36 %.
+  But it costs 7× the CPU (322 % at 1080p60) and p95 rises to 7.7 ms; at
+  4K60 it cannot keep up. Not worth it for a LAN link.
+- **Encryption** (paired mode, ChaCha20-Poly1305 via `snow`) runs at about
+  0.9 GB/s on one core: 0.3 ms to encrypt a 1080p frame and 0.3 ms to
+  decrypt it, one after the other. That is most of the gap between
+  `jpeg-1080p60` and `jpeg-1080p60-paired`.
+- **Games and motion.** JPEG codes every frame alone, so motion costs
+  nothing; detail does (foliage, grain, particles, HUD text). The game scene
+  pans 22 px per frame, off the 8-pixel block grid, so no two frames
+  match, and is busier than the card. H.264/HEVC are where motion costs
+  bits; their defaults (no B-frames, zero-latency tune, keyframe every
+  second, constant bitrate) already suit games, and the harness cannot
+  measure them (they need OBS's encoders).
+- **A game that uses every core.** With all 18 cores kept busy
+  (`--load 16` to `--load 24`), nothing was lost, and strips still halve
+  the median against whole-frame coding (game scene p50 4.7 vs 13.0 ms).
+  But p95 swings between 15 and 35 ms either way: encode and decode stay
+  near 2 ms each, and the rest is threads waiting to be scheduled between
+  hand-offs. Raising thread QoS made no consistent difference. Fewer
+  thread hand-offs is the next latency lever.
+- **Buffered output.** The receiver hands OBS frames with their capture
+  time, and OBS shows them at that time (the low-latency switch turns this
+  off). For a gaming PC sending to a streaming PC, that keeps fast pans
+  smooth and audio in sync, which matters more than a few milliseconds
+  when viewers are seconds behind. Default stays buffered.
 - **Strip count.** On 12 performance cores, 12 and 16 strips beat 8 at the
   same CPU (1080p60 p95 2.2 → 1.8 ms, 4K60 6.5 → 5.2 ms); 16 is no worse
   than 12.
