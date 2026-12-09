@@ -1,0 +1,86 @@
+name: Problem report
+description: Stutter, freezes, no picture, no sound, a crash, or anything else that went wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying Teleport RS. The OBS logs from both computers answer most questions, so please attach them (step 1 below).
+  - type: textarea
+    id: logs
+    attributes:
+      label: OBS logs from both computers
+      description: |
+        On each computer, right after the problem: Help → Log Files → Upload Current Log File, then paste the link here.
+        If OBS has been restarted since, use Help → Log Files → Show Log Files and attach the log from that session instead.
+      placeholder: |
+        Sending PC: https://obsproject.com/logs/...
+        Receiving PC: https://obsproject.com/logs/...
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw or heard, when it started, roughly what time, and whether it fixed itself. A screenshot or clip helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Teleport RS version
+      description: The OBS log says it, in the line "version … loaded".
+      placeholder: "1.2.2"
+    validations:
+      required: true
+  - type: input
+    id: systems
+    attributes:
+      label: Computers and OBS versions
+      placeholder: "Sending: Windows 11, OBS 32.0.2. Receiving: Windows 11, OBS 32.0.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How you send
+      options:
+        - "Whole output (Tools → Teleport RS → Send this OBS's output)"
+        - "Teleport RS filter on a source (or its Video / Audio variant)"
+        - "Teleport RS (Any Source) on a scene or source"
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: codec
+    attributes:
+      label: Codec
+      options:
+        - JPEG
+        - HEVC
+        - H.264
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: picture
+    attributes:
+      label: Resolution, frame rate and JPEG Quality or bitrate
+      placeholder: "1440p60, JPEG Quality 90"
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network between the computers
+      options:
+        - Wired gigabit through a switch or router
+        - Wired 2.5 GbE or faster
+        - Direct cable between the computers
+        - Wi-Fi on one or both
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: What the game or capture was, other plugins in use, anything you already tried.

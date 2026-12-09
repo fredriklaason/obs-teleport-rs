@@ -197,9 +197,10 @@ senders.
 minute per connection with latency, frame rate, bitrate, drops and audio
 gaps, and a summary when the connection ends (about 13 KB per hour). After a stream, use
 Help → Log Files → Upload Current Log File in OBS on both computers and
-attach both links to an
-[issue](https://github.com/fredriklaason/obs-teleport-rs/issues). If OBS was
-restarted since, use Show Log Files and pick the log from that session.
+paste both links into a
+[problem report](https://github.com/fredriklaason/obs-teleport-rs/issues/new?template=bug_report.yml),
+which also asks for the codec, resolution and network. If OBS was restarted
+since, use Show Log Files and pick the log from that session.
 
 ## Picture
 
