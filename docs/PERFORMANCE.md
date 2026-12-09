@@ -149,6 +149,7 @@ Game scene (`game-1080p60` runs the defaults: paired until the Open default, the
 | Game scene added | 2.8 ms | 5.2 ms | 166 | 3.7 % | Strips as above; about 335 KB per 1080p frame, more than the card's 280 KB |
 | ring for Noise | 2.5 ms | 5.1 ms | 161 | 3.6 % | `snow`'s ring backend: same cipher and wire format; `jpeg-1080p60-paired` 2.8 → 2.2 ms |
 | Open default, fewer hand-offs | 1.9 ms | 5.2 ms | 161 | 3.2 % | Open is the default now, so the scenario no longer encrypts. One encode thread sends each frame itself; one decode thread presents each itself (no orderer, no presenter). `jpeg-1080p60` 1.7 → 1.6 ms; `slow-receiver` p50 48 → 37 ms |
+| NV12 luma read in place | 1.5 ms | 3.7 ms | 317 | 3.4 % | 2026-12-09, against 1.2.0 (1.7 / 3.8 ms), median of three interleaved runs; Mbit/s is the true rate (see ¹). NV12's luma goes to the encoder without a copy: game-1440p60 encode 0.88 → 0.72 ms, p95 2.3 → 2.1 ms, over gigabit 10.6 → 10.4 ms. game-4k60 is I420, which the change does not touch, so its 0.1 ms is the noise |
 
 JPEG quality on the game scene, load 1:
 
