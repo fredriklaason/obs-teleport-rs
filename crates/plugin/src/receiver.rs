@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use engine::media::FrameRef;
@@ -53,9 +54,20 @@ struct Choice {
     audio_track: u8,
 }
 
+/// How long a connection streams before its video reaches OBS. OBS paces a
+/// buffered async source from the first frame it gets, holding every later
+/// frame as long as that one was late (`ready_async_frame`), and the first
+/// frames of a connection are late while the decoder starts and the clock
+/// settles (within a second). Measured in real libobs: 28-42 ms held
+/// without this, 9 ms with it.
+const SETTLE_NS: u64 = 1_000_000_000;
+
 /// Where the engine delivers media: straight into the OBS source.
 struct Sink {
     source: SourceRef,
+    /// When this connection's first video frame arrived (OBS clock); 0
+    /// before it.
+    first_video_ns: AtomicU64,
     status: Mutex<Option<Status>>,
     /// Address of the current connection, for `save`.
     connected: Mutex<Option<SocketAddr>>,
@@ -73,6 +85,18 @@ impl FrameSink for Sink {
         color: &ColorInfo,
         transfer: Transfer,
     ) {
+        let now = obs::os_gettime_ns();
+        let first =
+            match self
+                .first_video_ns
+                .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => now,
+                Err(first) => first,
+            };
+        if now.saturating_sub(first) < SETTLE_NS {
+            return;
+        }
         bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
     }
 
@@ -88,10 +112,14 @@ impl FrameSink for Sink {
     }
 
     fn clear(&self) {
+        self.first_video_ns.store(0, Ordering::Relaxed);
         self.source.clear();
     }
 
     fn status(&self, status: &Status) {
+        if matches!(status, Status::Connected { .. }) {
+            self.first_video_ns.store(0, Ordering::Relaxed);
+        }
         *lock(&self.connected) = match status {
             Status::Connected { addr, .. } => Some(*addr),
             _ => None,
@@ -228,6 +256,7 @@ impl InputSource for Receiver {
             lifecycle: Lifecycle::new(),
             sink: Arc::new(Sink {
                 source,
+                first_video_ns: AtomicU64::new(0),
                 status: Mutex::new(None),
                 connected: Mutex::new(None),
             }),

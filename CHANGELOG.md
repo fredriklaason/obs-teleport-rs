@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Receiving sources show video about 15-25 ms sooner. OBS paces a buffered
+  async source from the first frame it gets, holding every later frame as
+  long as that one was late, and the first frames after connecting are
+  late while the decoder starts and the clock settles: OBS held frames
+  28-42 ms, different per connection. The source now hands OBS video once
+  a connection has streamed for 1 s, and OBS holds frames 12-19 ms. The
+  picture appears up to a second later after connecting.
+- `cargo xtask smoke` measures, on macOS, what OBS adds around Teleport RS:
+  how long the receiving OBS holds a frame before rendering it, and how
+  long the sending OBS takes to hand a rendered frame to an output (about
+  21 ms). See docs/PERFORMANCE.md.
 - Any Source with "Keep Transparency" no longer crushes blacks and clips
   whites. OBS renders the source at 0..255 but labelled it limited range
   (OBS's default), so the receiver stretched 16..235 to 0..255.
