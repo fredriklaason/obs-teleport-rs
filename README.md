@@ -20,9 +20,10 @@
 
 <p align="center">
   <a href="https://github.com/fredriklaason/obs-teleport-rs/releases/latest"><strong>Download</strong></a>
+  &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
-  &nbsp;·&nbsp; <a href="#performance">Performance</a>
   &nbsp;·&nbsp; <a href="#troubleshooting">Troubleshooting</a>
+  &nbsp;·&nbsp; <a href="#performance">Performance</a>
 </p>
 
 Built for two-PC streaming: play on one computer, stream from the other,
@@ -45,68 +46,6 @@ Works with OBS Studio 32.0 or newer on Windows (x64, arm64), macOS (Apple
 silicon and Intel) and Linux (x86_64, aarch64). Both computers need Teleport
 RS. It is a Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport)
 and does not connect to the original plugin.
-
-## Picture
-
-The test harness's game-like scene at 1080p60, as the receiver got it
-over the default JPEG at quality 90:
-
-<p align="center">
-  <img src="assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">
-</p>
-
-The animation is scaled down and recompressed for this page. At full size,
-a 1440p frame as sent and as received, 1:1, and their difference ×8
-(black is identical); 36.5 dB PSNR:
-
-| Sent | Received | Difference ×8 |
-|---|---|---|
-| ![Sent 1440p crop](assets/readme/game-1440p60-source.png) | ![Received 1440p crop](assets/readme/game-1440p60-received.png) | ![Difference ×8](assets/readme/game-1440p60-difference.png) |
-
-## Performance
-
-JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
-(18 cores, one kept busy as OBS's rendering would). Latency runs from the
-frame entering the sender to the decoded frame reaching OBS on the
-receiver. CPU is both ends together, as Task Manager or Activity Monitor's CPU
-load shows it: % of the whole machine, all 18 cores.
-
-| Stream | Latency p50 / p95 | Bitrate | CPU |
-|---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **1.2 / 1.5 ms** | 317 Mbit/s | 3.5 % |
-| 1080p60, test card | 0.9 / 1.2 ms | 265 Mbit/s | 2.8 % |
-| 1080p60, encrypted (Paired) | 1.2 / 1.5 ms | 269 Mbit/s | 3.0 % |
-| 1440p60, game-like scene | **1.7 / 2.6 ms** | 517 Mbit/s | 5.6 % |
-| 4K60, game-like scene | **2.9 / 4.5 ms** | 963 Mbit/s | 10.7 % |
-| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
-
-- **Parallel JPEG**: each frame is coded in strips at once and stitched
-  into one standard JPEG.
-- **Strip streaming**: each strip goes on the wire as soon as it is coded
-  and is decoded as soon as it lands, so encoding, the network and
-  decoding overlap.
-- **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
-  arrived, in order, none repeated.
-- **Busy machines**: with every core loaded, as under a game, 1080p60
-  p95 stays at 10–15 ms and nothing is dropped. On a 4-vCPU Linux CI
-  runner, 1080p60 p95 is 5–6 ms.
-- **Bounded memory**: a sender holds at most four raw frames (12 MB at
-  1080p) plus 500 ms of encoded video per receiver; a receiver decodes
-  into one reused frame. A slow receiver drops frames instead of queueing.
-- **Picture quality**: 35.8 dB PSNR on the game scene at quality 90 (the
-  default), 42.9 dB for overlay alpha.
-
-On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
-(about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
-`--link 940` the harness measures 6.4 and 10.0 ms p50 end to end
-(1440p60: 10.4 ms p95), and over 2.5 GbE 1440p60 measures 4.5 / 4.9 ms
-p50 / p95. 4K60 at
-quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
-or use HEVC. HEVC from Apple's hardware encoder at 1440p60 measures
-9.2 / 10.6 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
-encoder's own time. Every number comes from `cargo harness`
-([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Install
 
@@ -228,6 +167,68 @@ Help → Log Files → Upload Current Log File in OBS on both computers and
 attach both links to an
 [issue](https://github.com/fredriklaason/obs-teleport-rs/issues). If OBS was
 restarted since, use Show Log Files and pick the log from that session.
+
+## Picture
+
+The test harness's game-like scene at 1080p60, as the receiver got it
+over the default JPEG at quality 90:
+
+<p align="center">
+  <img src="assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">
+</p>
+
+The animation is scaled down and recompressed for this page. At full size,
+a 1440p frame as sent and as received, 1:1, and their difference ×8
+(black is identical); 36.5 dB PSNR:
+
+| Sent | Received | Difference ×8 |
+|---|---|---|
+| ![Sent 1440p crop](assets/readme/game-1440p60-source.png) | ![Received 1440p crop](assets/readme/game-1440p60-received.png) | ![Difference ×8](assets/readme/game-1440p60-difference.png) |
+
+## Performance
+
+JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
+(18 cores, one kept busy as OBS's rendering would). Latency runs from the
+frame entering the sender to the decoded frame reaching OBS on the
+receiver. CPU is both ends together, as Task Manager or Activity Monitor's CPU
+load shows it: % of the whole machine, all 18 cores.
+
+| Stream | Latency p50 / p95 | Bitrate | CPU |
+|---|---|---|---|
+| 1080p60, game-like scene in a fast pan | **1.2 / 1.5 ms** | 317 Mbit/s | 3.5 % |
+| 1080p60, test card | 0.9 / 1.2 ms | 265 Mbit/s | 2.8 % |
+| 1080p60, encrypted (Paired) | 1.2 / 1.5 ms | 269 Mbit/s | 3.0 % |
+| 1440p60, game-like scene | **1.7 / 2.6 ms** | 517 Mbit/s | 5.6 % |
+| 4K60, game-like scene | **2.9 / 4.5 ms** | 963 Mbit/s | 10.7 % |
+| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
+
+- **Parallel JPEG**: each frame is coded in strips at once and stitched
+  into one standard JPEG.
+- **Strip streaming**: each strip goes on the wire as soon as it is coded
+  and is decoded as soon as it lands, so encoding, the network and
+  decoding overlap.
+- **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
+  arrived, in order, none repeated.
+- **Busy machines**: with every core loaded, as under a game, 1080p60
+  p95 stays at 10–15 ms and nothing is dropped. On a 4-vCPU Linux CI
+  runner, 1080p60 p95 is 5–6 ms.
+- **Bounded memory**: a sender holds at most four raw frames (12 MB at
+  1080p) plus 500 ms of encoded video per receiver; a receiver decodes
+  into one reused frame. A slow receiver drops frames instead of queueing.
+- **Picture quality**: 35.8 dB PSNR on the game scene at quality 90 (the
+  default), 42.9 dB for overlay alpha.
+
+On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
+(about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
+`--link 940` the harness measures 6.4 and 10.0 ms p50 end to end
+(1440p60: 10.4 ms p95), and over 2.5 GbE 1440p60 measures 4.5 / 4.9 ms
+p50 / p95. 4K60 at
+quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
+or use HEVC. HEVC from Apple's hardware encoder at 1440p60 measures
+9.2 / 10.6 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
+encoder's own time. Every number comes from `cargo harness`
+([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Development
 
