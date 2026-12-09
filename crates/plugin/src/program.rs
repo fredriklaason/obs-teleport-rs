@@ -7,7 +7,6 @@
 //! OBS locks its output settings (the dialog's warning says so).
 
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use engine::SenderConfig;
@@ -73,8 +72,8 @@ struct Route {
     /// Whether we asked each output to capture. OBS's `active` stays true
     /// until a stop's end thread finishes, so it cannot tell a restart is
     /// needed.
-    raw_capturing: Arc<AtomicBool>,
-    encoded_capturing: Arc<AtomicBool>,
+    raw_capturing: Arc<Mutex<bool>>,
+    encoded_capturing: Arc<Mutex<bool>>,
     sender: Slot,
     /// What the encoded output encodes with on its next start.
     encoding: Mutex<Option<Encoding>>,
@@ -101,8 +100,8 @@ impl Route {
                 _encoded: encoded,
                 canvas,
             })),
-            raw_capturing: Arc::new(AtomicBool::new(false)),
-            encoded_capturing: Arc::new(AtomicBool::new(false)),
+            raw_capturing: Arc::new(Mutex::new(false)),
+            encoded_capturing: Arc::new(Mutex::new(false)),
             sender: Slot::new(),
             encoding: Mutex::new(None),
             stream: Mutex::new(None),
@@ -203,15 +202,20 @@ impl Route {
 
 /// Starts or stops `output`'s capture. `capturing` records our request, so a
 /// receiver that arrives while a stop is still finishing restarts capture:
-/// `obs_output_start` waits for the stop.
-fn capture(key: &str, output: OutputRef, capturing: &AtomicBool, on: bool) {
+/// `obs_output_start` waits for the stop. It is held across the start or
+/// stop, so a sender's receiver count and a settings change cannot
+/// interleave and leave the output running with no one to send to.
+fn capture(key: &str, output: OutputRef, capturing: &Mutex<bool>, on: bool) {
+    let mut capturing = lock(capturing);
     if on {
-        if !capturing.swap(true, Ordering::AcqRel) && !output.start() {
-            capturing.store(false, Ordering::Release);
-            obs::log!(Level::Warning, "{key}: output could not start");
+        if !*capturing {
+            *capturing = output.start();
+            if !*capturing {
+                obs::log!(Level::Warning, "{key}: output could not start");
+            }
         }
     } else {
-        capturing.store(false, Ordering::Release);
+        *capturing = false;
         output.stop();
     }
 }
