@@ -12,5 +12,10 @@ memchr = "2"
 # Static libjpeg-turbo built from source (needs cmake; nasm on x86_64), never a system copy.
 turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "require-simd"] }
 
+[features]
+# H.264/HEVC encoding through FFmpeg, for the harness. The plugin encodes
+# with OBS's encoders and leaves this off.
+encode = []
+
 [build-dependencies]
 bindgen = "0.73"

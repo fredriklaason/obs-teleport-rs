@@ -593,7 +593,7 @@ pub fn html(report: &Report) -> String {
         let o = &s.outcome;
         let _ = write!(
             h,
-            "<h2 id='{n}'>{n}</h2><p>{}</p><p class=muted>{:?} {}×{} at {} fps · quality {} · {} · {} sent, {} received, {} missing, {} dropped by the sender · push p95 {:.2} ms</p>",
+            "<h2 id='{n}'>{n}</h2><p>{}</p><p class=muted>{:?} {}×{} at {} fps · quality {} · {} · {} sent, {} received, {} missing, {} skipped at start, {} dropped by the sender · push p95 {:.2} ms</p>",
             esc(sc.description),
             sc.format,
             sc.width,
@@ -608,6 +608,7 @@ pub fn html(report: &Report) -> String {
             o.sent,
             o.received,
             o.missing,
+            o.skipped_at_start,
             o.sender_dropped,
             o.push_ms.p95,
             n = sc.name,

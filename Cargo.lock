@@ -592,6 +592,7 @@ version = "1.1.1"
 dependencies = [
  "engine",
  "libc",
+ "media",
  "png",
  "serde",
  "serde_json",

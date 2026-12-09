@@ -25,8 +25,9 @@ pub(crate) mod types {
     include!(concat!(env!("OUT_DIR"), "/ffmpeg_types.rs"));
 }
 
-/// FFmpeg 8's types, only to compare against [`types`].
-mod types8 {
+/// FFmpeg 8's types, to compare against [`types`], and for the encoder's
+/// settings, whose fields moved in FFmpeg 8.
+pub(crate) mod types8 {
     include!(concat!(env!("OUT_DIR"), "/ffmpeg_types8.rs"));
 }
 
@@ -75,7 +76,14 @@ const _: () = {
         thread_count, hw_device_ctx, get_format);
     same_fields!(AVFrame: data, linesize, width, height, format);
     same_fields!(AVPacket: data, size);
+    // The harness's encoder (`encode.rs`); its AVCodecContext settings moved
+    // in FFmpeg 8, so it writes them through the loaded version's layout.
+    same_fields!(AVFrame: pts);
+    same_fields!(AVPacket: pts, flags);
     same_values!(
+        AV_CODEC_FLAG_GLOBAL_HEADER,
+        AV_PKT_FLAG_KEY,
+        AVCOL_RANGE_MPEG,
         AV_CODEC_FLAG_LOW_DELAY,
         AV_INPUT_BUFFER_PADDING_SIZE,
         FF_THREAD_SLICE,
@@ -101,6 +109,8 @@ const _: () = {
 };
 
 pub(crate) struct Ffmpeg {
+    /// libavcodec's major version, one of [`SUPPORTED`].
+    pub avcodec_major: u32,
     pub avcodec: Avcodec,
     pub avutil: Avutil,
     /// Dependencies loaded first so the libraries' `@rpath` references
@@ -216,6 +226,7 @@ fn load_one(candidate: &Candidate) -> Result<Ffmpeg, String> {
         ));
     }
     Ok(Ffmpeg {
+        avcodec_major: found.0,
         avcodec,
         avutil,
         _preloaded: preloaded,

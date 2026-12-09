@@ -11,10 +11,11 @@ use std::path::PathBuf;
 
 const AVCODEC_FUNCTIONS: &str = "avcodec_version|avcodec_find_decoder|avcodec_alloc_context3|\
 avcodec_free_context|avcodec_open2|avcodec_send_packet|avcodec_receive_frame|\
-avcodec_flush_buffers|av_packet_alloc|av_packet_free";
+avcodec_flush_buffers|av_packet_alloc|av_packet_free|avcodec_find_encoder_by_name|\
+avcodec_send_frame|avcodec_receive_packet|av_packet_unref";
 const AVUTIL_FUNCTIONS: &str = "avutil_version|av_frame_alloc|av_frame_free|av_frame_unref|\
 av_hwdevice_ctx_create|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref|av_malloc|av_free|\
-av_strerror";
+av_strerror|av_dict_set|av_dict_free";
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -41,8 +42,8 @@ fn main() {
     // same offset and value in the FFmpeg 8 types.
     for (version, file) in [("7", "ffmpeg_types.rs"), ("8", "ffmpeg_types8.rs")] {
         base(version)
-            .allowlist_type("AV(CodecContext|Packet|Frame|BufferRef|HWDeviceType|PixelFormat|CodecID|Codec|ColorTransferCharacteristic)")
-            .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_INPUT_BUFFER_PADDING_SIZE|FF_THREAD_SLICE")
+            .allowlist_type("AV(CodecContext|Packet|Frame|BufferRef|HWDeviceType|PixelFormat|CodecID|Codec|ColorTransferCharacteristic|ColorRange)")
+            .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG_GLOBAL_HEADER|AV_PKT_FLAG_KEY|AV_INPUT_BUFFER_PADDING_SIZE|FF_THREAD_SLICE")
             .blocklist_function(".*")
             .generate()
             .expect("FFmpeg type bindings")

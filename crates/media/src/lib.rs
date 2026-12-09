@@ -6,6 +6,8 @@
 
 mod convert;
 mod crew;
+#[cfg(feature = "encode")]
+pub mod encode;
 mod ffmpeg;
 pub mod format;
 mod frame;
