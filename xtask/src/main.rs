@@ -943,6 +943,303 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         ))
     }
 
+    /// Measures what OBS adds around Teleport RS, in real libobs. An engine
+    /// sender streams 1080p60 frames whose brightness counts them; a
+    /// Teleport RS source shows them on OBS's output; a raw video callback,
+    /// the path the program sender's output takes, sees each composited
+    /// frame; an engine receiver on the same stream gives the engine's own
+    /// hand-off time. Reports, per "Show frames as soon as they arrive"
+    /// setting: push → hand-off (engine), push → the render tick that shows
+    /// the frame (receiving OBS), and tick → raw output (sending OBS).
+    /// Informational: fails only if OBS shows nothing.
+    ///
+    /// # Safety
+    /// libobs is running with the plugin loaded; runs after
+    /// `h264_through_videotoolbox`, which starts video.
+    #[cfg(target_os = "macos")]
+    unsafe fn obs_latency(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat, Plane};
+        use engine::proto::{Codec, ColorInfo, Transfer};
+        use engine::{
+            AudioFrame, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig, Status, Target,
+        };
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  OBS around Teleport RS";
+        const FRAMES: usize = 300;
+        const LEVELS: usize = 40;
+        let level = |i: usize| (16 + (i % LEVELS) * 5) as u8;
+        let decode = |y: u8| ((i32::from(y) - 14).max(0) / 5).min(LEVELS as i32 - 1) as usize;
+
+        /// `struct video_data`.
+        #[repr(C)]
+        struct VideoData {
+            data: [*mut u8; 8],
+            linesize: [u32; 8],
+            timestamp: u64,
+        }
+        type Gettime = unsafe extern "C" fn() -> u64;
+        type GetVideo = unsafe extern "C" fn() -> *mut c_void;
+        type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
+        type RawCallback = unsafe extern "C" fn(*mut c_void, *mut VideoData);
+        type AddRaw = unsafe extern "C" fn(*const c_void, RawCallback, *mut c_void);
+        type RemoveRaw = unsafe extern "C" fn(RawCallback, *mut c_void);
+
+        static GETTIME: OnceLock<Gettime> = OnceLock::new();
+        fn obs_now() -> u64 {
+            // SAFETY: os_gettime_ns, set before this is first called.
+            unsafe { GETTIME.get().expect("set first")() }
+        }
+        // SAFETY: each alias is the symbol's signature in the OBS 32 headers.
+        let (gettime, get_video, set_output_source, add_raw, remove_raw): (
+            Gettime,
+            GetVideo,
+            SetOutputSource,
+            AddRaw,
+            RemoveRaw,
+        ) = unsafe {
+            (
+                func(lib, b"os_gettime_ns")?,
+                func(lib, b"obs_get_video")?,
+                func(lib, b"obs_set_output_source")?,
+                func(lib, b"obs_add_raw_video_callback")?,
+                func(lib, b"obs_remove_raw_video_callback")?,
+            )
+        };
+        // SAFETY: libobs is running.
+        if unsafe { get_video() }.is_null() {
+            return Ok(format!("{NAME}: skipped, OBS has no video"));
+        }
+        let _ = GETTIME.set(gettime);
+        // Engine timestamps in OBS's clock, as in the plugin, so push times
+        // and OBS's render ticks compare directly.
+        engine::clock::set(obs_now);
+
+        /// (now, frame timestamp, centre luma) per output frame.
+        type Shown = Mutex<Vec<(u64, u64, u8)>>;
+        unsafe extern "C" fn on_frame(param: *mut c_void, frame: *mut VideoData) {
+            // SAFETY: libobs passes a valid NV12 1920×1080 frame; `param` is
+            // the `Shown` registered below, alive until removed.
+            unsafe {
+                let frame = &*frame;
+                let y = *frame.data[0].add(540 * frame.linesize[0] as usize + 960);
+                let shown = &*(param as *const Shown);
+                shown.lock().unwrap().push((obs_now(), frame.timestamp, y));
+            }
+        }
+        let shown: Box<Shown> = Box::default();
+        let param = std::ptr::from_ref::<Shown>(&shown)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `shown` outlives the callback, removed before it drops.
+        unsafe { add_raw(std::ptr::null(), on_frame, param) };
+
+        #[derive(Default)]
+        struct Handoffs(Mutex<Vec<(u64, u8)>>);
+        impl FrameSink for Handoffs {
+            fn video(&self, frame: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                let y = frame.planes()[0].data[frame.planes()[0].linesize * 540 + 960];
+                self.0.lock().unwrap().push((engine::clock::now(), y));
+            }
+            fn audio(&self, _: &AudioFrame<'_>) {}
+            fn clear(&self) {}
+            fn status(&self, _: &Status) {}
+        }
+
+        // BT.709, limited range: what OBS would pass for such a frame.
+        let color = ColorInfo {
+            matrix: [
+                1.164_384, 0.0, 1.792_741, -0.972_945, 1.164_384, -0.213_249, -0.532_909,
+                0.301_483, 1.164_384, 2.112_402, 0.0, -1.133_402, 0.0, 0.0, 0.0, 1.0,
+            ],
+            range_min: [16.0 / 255.0; 3],
+            range_max: [235.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0],
+            full_range: false,
+        };
+        let (w, h) = (1920usize, 1080usize);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let lumas: Vec<Vec<u8>> = (0..LEVELS).map(|i| vec![level(i); w * h]).collect();
+
+        let pct = |mut v: Vec<f64>| -> String {
+            if v.is_empty() {
+                return "n/a".into();
+            }
+            v.sort_by(f64::total_cmp);
+            format!(
+                "{:.1} / {:.1}",
+                v[v.len() / 2],
+                v[(v.len() * 95 / 100).min(v.len() - 1)]
+            )
+        };
+        let ms = |ns: i64| ns as f64 / 1e6;
+
+        let mut lines = Vec::new();
+        for unbuffered in [false, true] {
+            let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+            let sender = Sender::start(
+                SenderConfig {
+                    id: "smoke-latency".into(),
+                    name: "smoke latency".into(),
+                    port: 0,
+                    bind: None,
+                    pairing: None,
+                    codec: Codec::Jpeg,
+                    quality: 90,
+                    has_video: true,
+                    audio_tracks: 0,
+                },
+                &discovery,
+                |_| {},
+            )
+            .map_err(|e| format!("latency sender: {e}"))?;
+            let address = format!("127.0.0.1:{}", sender.port());
+            let handoffs = Arc::new(Handoffs::default());
+            let probe = Receiver::start(
+                ReceiverConfig {
+                    id: "smoke-latency-probe".into(),
+                    name: "smoke latency probe".into(),
+                    target: Target::Manual(address.clone()),
+                    bind: None,
+                    pairing: None,
+                    audio_track: 0,
+                },
+                handoffs.clone(),
+                discovery.clone(),
+            )
+            .map_err(|e| format!("latency probe: {e}"))?;
+            let address_c = CString::new(address).expect("no NUL");
+            // SAFETY: libobs is running; every pointer passed is one libobs
+            // just returned and has not released.
+            let source = unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_string)(settings, c"manual-address".as_ptr(), address_c.as_ptr());
+                (api.data_set_bool)(settings, c"unbuffered".as_ptr(), unbuffered);
+                let source = (api.create_private)(
+                    c"obs-teleport-rs-source".as_ptr(),
+                    c"smoke latency receiver".as_ptr(),
+                    settings,
+                );
+                (api.data_release)(settings);
+                set_output_source(0, source);
+                source
+            };
+
+            // Connect, settle the clocks, then measure.
+            let push = |i: usize| {
+                let planes = [
+                    Plane {
+                        data: &lumas[i % LEVELS],
+                        linesize: w,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                ];
+                let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
+                    .expect("valid frame");
+                let at = engine::clock::now();
+                sender.push_video(&frame, at, &color);
+                at
+            };
+            let start = Instant::now();
+            let interval = Duration::from_nanos(16_666_667);
+            for i in 0..120 {
+                std::thread::sleep(
+                    (start + interval * i as u32).saturating_duration_since(Instant::now()),
+                );
+                push(i);
+            }
+            shown.lock().unwrap().clear();
+            handoffs.0.lock().unwrap().clear();
+            // An odd phase against OBS's ticks, as a real sender has.
+            std::thread::sleep(Duration::from_micros(4_321));
+            let start = Instant::now();
+            let mut pushed = Vec::with_capacity(FRAMES);
+            for i in 0..FRAMES {
+                std::thread::sleep(
+                    (start + interval * i as u32).saturating_duration_since(Instant::now()),
+                );
+                pushed.push(push(i));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            // SAFETY: as above; the output channel lets go of the source.
+            unsafe {
+                set_output_source(0, std::ptr::null_mut());
+                (api.source_release)(source);
+            }
+            drop(probe);
+            drop(sender);
+
+            // Which push each record shows: the latest with its brightness
+            // pushed at or before it.
+            let which = |y: u8, at: u64| {
+                let k = decode(y);
+                (0..FRAMES)
+                    .rev()
+                    .find(|&i| i % LEVELS == k && pushed[i] <= at)
+                    .filter(|&i| at - pushed[i] < 600_000_000)
+            };
+            let mut handoff = vec![None; FRAMES];
+            for &(at, y) in handoffs.0.lock().unwrap().iter() {
+                if let Some(i) = which(y, at) {
+                    handoff[i].get_or_insert(at);
+                }
+            }
+            let mut first = vec![None; FRAMES];
+            let records = shown.lock().unwrap().clone();
+            for &(now, tick, y) in &records {
+                if let Some(i) = which(y, tick.max(now)) {
+                    first[i].get_or_insert((tick, now));
+                }
+            }
+            let shown_count = first.iter().filter(|f| f.is_some()).count();
+            if shown_count == 0 {
+                return Err(format!(
+                    "{NAME}: OBS showed none of {FRAMES} frames ({} output frames)",
+                    records.len()
+                ));
+            }
+            let engine_ms: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| handoff[i].map(|at| ms(at as i64 - pushed[i] as i64)))
+                .collect();
+            let to_tick: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| first[i].map(|(tick, _)| ms(tick as i64 - pushed[i] as i64)))
+                .collect();
+            let wait: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| match (first[i], handoff[i]) {
+                    (Some((tick, _)), Some(at)) => Some(ms(tick as i64 - at as i64)),
+                    _ => None,
+                })
+                .collect();
+            let readback: Vec<f64> = records
+                .iter()
+                .map(|&(now, tick, _)| ms(now as i64 - tick as i64))
+                .collect();
+            let total: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| first[i].map(|(_, now)| ms(now as i64 - pushed[i] as i64)))
+                .collect();
+            lines.push(format!(
+                "{NAME}, {}: {shown_count}/{FRAMES} frames shown; p50 / p95 ms: engine push → hand-off {}, hand-off → OBS render tick {}, push → tick {}, tick → raw output {}, push → raw output {}",
+                if unbuffered { "unbuffered" } else { "buffered (default)" },
+                pct(engine_ms),
+                pct(wait),
+                pct(to_tick),
+                pct(readback),
+                pct(total),
+            ));
+        }
+        // SAFETY: registered above with the same pair; `shown` drops after.
+        unsafe { remove_raw(on_frame, param) };
+        drop(shown);
+        Ok(lines.join("\n"))
+    }
+
     // SAFETY: the calls follow libobs's required order; strings are valid.
     unsafe {
         if !startup(c"en-US".as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
@@ -997,6 +1294,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     {
                         let _ = reset_video;
                         Ok(String::from("  H.264 through OBS's encoder: macOS only"))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        obs_latency(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  OBS around Teleport RS: macOS only"))
                     }
                 }))
                 .collect::<Result<Vec<_>, _>>()
