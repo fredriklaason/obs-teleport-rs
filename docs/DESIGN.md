@@ -270,8 +270,14 @@ out darker on the receiver.
   cache. Logged once per episode, not per packet.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`.
-- The receiver caps its decode queue at 500 ms. Upstream's 5 s warning becomes a
-  hard limit that drops to the newest keyframe or JPEG.
+- The receiver never waits for busy decoders. It keeps reading and drops video
+  when the decode queue is full (a codec stream then drops to the next
+  keyframe), and skips a decoded frame more than 50 ms late when a newer one is
+  ready. A joiner's cached group is the exception: it waits, so it decodes
+  whole. Reading on means a slow receiver does not push back on the sender
+  over a fast link: socket buffers would otherwise hold seconds of video that
+  nothing can skip. When the network is the bottleneck, the sender's queue
+  limit above drops instead.
 
 ## 9. OBS integration and lifetime rules (`crates/obs`, `crates/plugin`)
 
