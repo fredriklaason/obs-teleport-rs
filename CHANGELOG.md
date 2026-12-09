@@ -6,6 +6,8 @@
   connected. The status line was the label of a row, which OBS does not
   wrap, so its length pushed every setting into a narrow column on the
   right. The latency explanation moved to the Refresh button's tooltip.
+- Help tooltips (the "?" next to a setting) wrap. They were plain text,
+  which Qt shows as one line, wider than the screen for most of them.
 - A sender restarted under the same name (as OBS does when its codec
   changes) is listed once in a receiver's Stream list, not twice. The
   new announcement was checked for a name clash while the old one was
