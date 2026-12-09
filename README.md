@@ -56,15 +56,18 @@ load shows it: % of the whole machine, all 18 cores.
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **1.4 / 2.1 ms** | 322 Mbit/s | 3.4 % |
-| 1080p60, test card | 1.2 / 1.6 ms | 265 Mbit/s | 2.6 % |
-| 1080p60, encrypted (Paired) | 1.7 / 2.3 ms | 269 Mbit/s | 2.9 % |
-| 1440p60, game-like scene | **1.9 / 2.4 ms** | 508 Mbit/s | 5.3 % |
-| 4K60, game-like scene | **3.6 / 5.4 ms** | 963 Mbit/s | 10.5 % |
+| 1080p60, game-like scene in a fast pan | **1.2 / 1.5 ms** | 317 Mbit/s | 3.5 % |
+| 1080p60, test card | 0.9 / 1.2 ms | 265 Mbit/s | 2.8 % |
+| 1080p60, encrypted (Paired) | 1.2 / 1.5 ms | 269 Mbit/s | 3.0 % |
+| 1440p60, game-like scene | **1.7 / 2.6 ms** | 517 Mbit/s | 5.6 % |
+| 4K60, game-like scene | **2.9 / 4.5 ms** | 963 Mbit/s | 10.7 % |
 | 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
 
-- **Parallel JPEG**: each frame is coded in up to 16 strips at once and
-  stitched into one standard JPEG.
+- **Parallel JPEG**: each frame is coded in strips at once and stitched
+  into one standard JPEG.
+- **Strip streaming**: each strip goes on the wire as soon as it is coded
+  and is decoded as soon as it lands, so encoding, the network and
+  decoding overlap.
 - **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
   arrived, in order, none repeated.
 - **Busy machines**: with every core loaded, as under a game, 1080p60
@@ -78,7 +81,9 @@ load shows it: % of the whole machine, all 18 cores.
 
 On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
 (about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
-`--link 940` the harness measures 7.0 and 11.0 ms p50 end to end. 4K60 at
+`--link 940` the harness measures 6.4 and 10.0 ms p50 end to end
+(1440p60: 10.4 ms p95), and over 2.5 GbE 1440p60 measures 4.5 / 4.9 ms
+p50 / p95. 4K60 at
 quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
 or use HEVC. HEVC from Apple's hardware encoder at 1440p60 measures
 9.2 / 10.6 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
