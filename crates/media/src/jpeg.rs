@@ -11,10 +11,19 @@
 //! plane: [`Encoder::encode_alpha`] makes it (or nothing for an opaque frame),
 //! [`Decoder::decode_alpha`] adds it to a decoded frame as I40A, I42A, YUVA
 //! or BGRA.
+//!
+//! A frame can also travel in parts, one strip each, to cut latency:
+//! [`Encoder::encode_parts`] hands each part over as soon as its strip and
+//! those above it are coded, and [`PartDecoder`] decodes each strip as its
+//! part arrives, on a few decode threads of its own.
 
+use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::fmt;
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
@@ -55,6 +64,11 @@ pub enum Error {
     /// An alpha JPEG that is not greyscale or not the colour image's size,
     /// or a colour image that cannot take alpha.
     AlphaMismatch,
+    /// A part that does not follow its frame: out of order, or not framed
+    /// as that part of a striped JPEG must be.
+    BadPart,
+    /// The frame was given up before all its parts decoded.
+    Abandoned,
 }
 
 impl fmt::Display for Error {
@@ -89,6 +103,8 @@ impl fmt::Display for Error {
             Error::Codec(message) => write!(f, "libjpeg-turbo: {message}"),
             Error::UnsupportedFormat(format) => write!(f, "JPEG cannot encode {format:?}"),
             Error::AlphaMismatch => f.write_str("alpha JPEG does not match the colour image"),
+            Error::BadPart => f.write_str("JPEG part out of order or malformed"),
+            Error::Abandoned => f.write_str("frame abandoned before all its parts decoded"),
         }
     }
 }
@@ -106,6 +122,15 @@ impl From<turbojpeg::Error> for Error {
 /// time, so a slow core never holds more than one.
 const MAX_STRIPS: usize = 16;
 
+/// Strips per crew thread when a frame travels in parts: smaller strips
+/// leave sooner and decode sooner after the last one arrives, at the same
+/// total coding time. Measured at 1440p60 over gigabit on 18 cores (45
+/// strips of two MCU rows): 16 strips 10.3 ms p50, 32 10.0, 45 9.9, 90
+/// 10.0 with more CPU.
+const PARTS_PER_THREAD: usize = 4;
+/// Most parts a frame is cut into.
+const MAX_PARTS: usize = 64;
+
 /// The threads that code strips, or None on a one-core machine (frames are
 /// then coded whole).
 fn crew() -> Option<&'static Crew> {
@@ -119,6 +144,11 @@ fn crew() -> Option<&'static Crew> {
 /// Strips to cut a frame into: one per thread, the caller included.
 fn strips_wanted() -> usize {
     crew().map_or(1, |crew| crew.helpers() + 1)
+}
+
+/// Strips to cut a frame that travels in parts into.
+fn parts_wanted() -> usize {
+    (strips_wanted() * PARTS_PER_THREAD).min(MAX_PARTS)
 }
 
 /// Runs `code` on each (lane, item) pair, on the crew when there are
@@ -288,9 +318,7 @@ fn compress(
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let (strips, interval) = strips::plan(width, height, source.mcu(), strips_wanted());
-    while lanes.len() < strips.len() {
-        lanes.push(Lane::new()?);
-    }
+    add_lanes(lanes, strips.len())?;
     if strips.len() == 1 {
         let lane = &mut lanes[0];
         source.compress(lane, width, strips[0], quality)?;
@@ -307,6 +335,78 @@ fn compress(
         return Err(Error::Codec("could not join JPEG strips".into()));
     }
     Ok(())
+}
+
+fn add_lanes(lanes: &mut Vec<Lane>, count: usize) -> Result<(), Error> {
+    while lanes.len() < count {
+        lanes.push(Lane::new()?);
+    }
+    Ok(())
+}
+
+/// Compresses `source` in strips into `out` like [`compress`], handing each
+/// part to `emit` in order as soon as it is in `out`.
+fn compress_parts(
+    lanes: &mut Vec<Lane>,
+    source: &Source<'_>,
+    (width, height): (usize, usize),
+    quality: u8,
+    out: &mut Vec<u8>,
+    emit: &mut dyn FnMut(Part<'_>),
+) -> Result<(), Error> {
+    let (strips, interval) = strips::plan(width, height, source.mcu(), parts_wanted());
+    let count = strips.len();
+    add_lanes(lanes, count)?;
+    // A lane is locked by the thread coding its strip, then by this one to
+    // append it; never by both at once.
+    let lanes: Vec<Mutex<(&mut Lane, Result<(), Error>)>> = lanes[..count]
+        .iter_mut()
+        .map(|lane| Mutex::new((lane, Ok(()))))
+        .collect();
+    let lock = |k: usize| lanes[k].lock().unwrap_or_else(PoisonError::into_inner);
+    let work = |k: usize| {
+        let mut slot = lock(k);
+        let (lane, result) = &mut *slot;
+        *result = source.compress(lane, width, strips[k], quality);
+    };
+    out.clear();
+    let mut failure = None;
+    let mut ready = |k: usize| {
+        if failure.is_some() {
+            return;
+        }
+        let slot = lock(k);
+        let start = out.len();
+        if let Err(e) = &slot.1 {
+            failure = Some(e.clone());
+        } else if !strips::append_part(out, &slot.0.output, k, count, interval, height) {
+            failure = Some(Error::Codec("could not join JPEG strips".into()));
+        } else {
+            emit(Part {
+                index: k as u16,
+                last: k + 1 == count,
+                data: &out[start..],
+            });
+        }
+    };
+    match crew() {
+        Some(crew) if count > 1 => crew.for_each_in_order(count, &work, &mut ready),
+        _ => (0..count).for_each(|k| {
+            work(k);
+            ready(k);
+        }),
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// One part of a frame that travels in parts: a strip's bytes of the
+/// stitched JPEG (see [`strips`]). In order, the parts are the whole JPEG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part<'a> {
+    /// 0 for the first part, which carries the header.
+    pub index: u16,
+    pub last: bool,
+    pub data: &'a [u8],
 }
 
 impl Encoder {
@@ -327,44 +427,28 @@ impl Encoder {
         quality: u8,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        if !(1..=100).contains(&quality) {
-            return Err(Error::InvalidQuality(quality));
-        }
-        // The turbojpeg crate panics on strides that do not fit a C int.
-        for (plane, p) in frame.planes().iter().enumerate() {
-            if i32::try_from(p.linesize).is_err() {
-                return Err(Error::LinesizeTooLarge {
-                    plane,
-                    linesize: p.linesize,
-                });
-            }
-        }
         let Encoder { lanes, scratch, .. } = self;
-        let source = match frame.format() {
-            PixelFormat::Rgba => packed(frame, turbojpeg::PixelFormat::RGBA),
-            PixelFormat::Bgra => packed(frame, turbojpeg::PixelFormat::BGRA),
-            PixelFormat::Bgrx => packed(frame, turbojpeg::PixelFormat::BGRX),
-            PixelFormat::Bgr3 => packed(frame, turbojpeg::PixelFormat::BGR),
-            PixelFormat::Y800 => packed(frame, turbojpeg::PixelFormat::GRAY),
-            format @ (PixelFormat::P010 | PixelFormat::I010) => {
-                return Err(Error::UnsupportedFormat(format));
-            }
-            PixelFormat::I420 | PixelFormat::I40a => {
-                Source::Planes(convert::planar(frame, Subsamp::Sub2x2, scratch))
-            }
-            PixelFormat::I422 | PixelFormat::I42a => {
-                Source::Planes(convert::planar(frame, Subsamp::Sub2x1, scratch))
-            }
-            PixelFormat::I444 | PixelFormat::Yuva => {
-                Source::Planes(convert::planar(frame, Subsamp::None, scratch))
-            }
-            PixelFormat::Nv12 => Source::Planes(convert::nv12(frame, scratch)),
-            PixelFormat::Yuy2 => Source::Planes(convert::packed_422(frame, convert::YUY2, scratch)),
-            PixelFormat::Uyvy => Source::Planes(convert::packed_422(frame, convert::UYVY, scratch)),
-            PixelFormat::Yvyu => Source::Planes(convert::packed_422(frame, convert::YVYU, scratch)),
-        };
+        let source = source(frame, quality, scratch)?;
         let size = (frame.width() as usize, frame.height() as usize);
         compress(lanes, &source, size, quality, out)
+    }
+
+    /// Compresses `frame` like [`encode`](Self::encode), in more strips, and
+    /// calls `emit` with each [`Part`] in order as soon as it is coded, while
+    /// later strips are still being coded. `out` ends up holding the whole
+    /// JPEG, the parts back to back. On error some parts may have been
+    /// emitted, never the last.
+    pub fn encode_parts(
+        &mut self,
+        frame: &FrameRef<'_>,
+        quality: u8,
+        out: &mut Vec<u8>,
+        emit: &mut dyn FnMut(Part<'_>),
+    ) -> Result<(), Error> {
+        let Encoder { lanes, scratch, .. } = self;
+        let source = source(frame, quality, scratch)?;
+        let size = (frame.width() as usize, frame.height() as usize);
+        compress_parts(lanes, &source, size, quality, out, emit)
     }
 
     /// Compresses `frame`'s alpha as a greyscale JPEG into `out`. Returns
@@ -418,6 +502,49 @@ impl Encoder {
         compress(lanes, &source, (width, height), quality, out)?;
         Ok(true)
     }
+}
+
+/// What `frame` compresses from, after checking `quality` and its strides.
+fn source<'a>(
+    frame: &FrameRef<'a>,
+    quality: u8,
+    scratch: &'a mut Scratch,
+) -> Result<Source<'a>, Error> {
+    if !(1..=100).contains(&quality) {
+        return Err(Error::InvalidQuality(quality));
+    }
+    // The turbojpeg crate panics on strides that do not fit a C int.
+    for (plane, p) in frame.planes().iter().enumerate() {
+        if i32::try_from(p.linesize).is_err() {
+            return Err(Error::LinesizeTooLarge {
+                plane,
+                linesize: p.linesize,
+            });
+        }
+    }
+    Ok(match frame.format() {
+        PixelFormat::Rgba => packed(frame, turbojpeg::PixelFormat::RGBA),
+        PixelFormat::Bgra => packed(frame, turbojpeg::PixelFormat::BGRA),
+        PixelFormat::Bgrx => packed(frame, turbojpeg::PixelFormat::BGRX),
+        PixelFormat::Bgr3 => packed(frame, turbojpeg::PixelFormat::BGR),
+        PixelFormat::Y800 => packed(frame, turbojpeg::PixelFormat::GRAY),
+        format @ (PixelFormat::P010 | PixelFormat::I010) => {
+            return Err(Error::UnsupportedFormat(format));
+        }
+        PixelFormat::I420 | PixelFormat::I40a => {
+            Source::Planes(convert::planar(frame, Subsamp::Sub2x2, scratch))
+        }
+        PixelFormat::I422 | PixelFormat::I42a => {
+            Source::Planes(convert::planar(frame, Subsamp::Sub2x1, scratch))
+        }
+        PixelFormat::I444 | PixelFormat::Yuva => {
+            Source::Planes(convert::planar(frame, Subsamp::None, scratch))
+        }
+        PixelFormat::Nv12 => Source::Planes(convert::nv12(frame, scratch)),
+        PixelFormat::Yuy2 => Source::Planes(convert::packed_422(frame, convert::YUY2, scratch)),
+        PixelFormat::Uyvy => Source::Planes(convert::packed_422(frame, convert::UYVY, scratch)),
+        PixelFormat::Yvyu => Source::Planes(convert::packed_422(frame, convert::YVYU, scratch)),
+    })
 }
 
 /// Packed RGB as an RGB-colourspace 4:4:4 JPEG, or Y800 as greyscale, read
@@ -548,7 +675,7 @@ impl fmt::Debug for Decoder {
 /// when it was stitched and the crew runs, else the whole image.
 fn pieces(jpeg: &[u8], height: usize) -> (Vec<Strip>, Option<Cuts>) {
     match crew().and_then(|_| strips::split(jpeg)) {
-        Some(cuts) => (cuts.strips.clone(), Some(cuts)),
+        Some(cuts) => (cuts.head.strips.clone(), Some(cuts)),
         None => (vec![Strip { y: 0, rows: height }], None),
     }
 }
@@ -586,83 +713,209 @@ fn cut<'a>(
     runs
 }
 
-/// Runs `decode` for each (lane, strip) item, starting lanes as needed.
-fn run_lanes<T: Send>(
-    lanes: &mut Vec<DecodeLane>,
-    work: Vec<T>,
-    decode: impl Fn(&mut DecodeLane, T) -> Result<(), Error> + Sync,
-) -> Result<(), Error> {
-    while lanes.len() < work.len() {
-        lanes.push(DecodeLane::new()?);
-    }
-    each_lane(lanes, work, decode)
+/// How a decoded image lies in its buffer.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    /// Interleaved `format` pixels, rows `pitch` apart.
+    Rows {
+        width: usize,
+        pitch: usize,
+        format: turbojpeg::PixelFormat,
+    },
+    /// Planes laid out by [`yuv_layout`]: one for greyscale, three for YCbCr.
+    Planes {
+        subsamp: Subsamp,
+        layout: [PlaneLayout; MAX_PLANES],
+    },
 }
 
-/// Decodes `jpeg` into interleaved `pixels` (`format`, rows `pitch` apart).
-fn decode_rows(
-    lanes: &mut Vec<DecodeLane>,
-    jpeg: &[u8],
-    pixels: &mut [u8],
-    (width, height, pitch): (usize, usize, usize),
-    format: turbojpeg::PixelFormat,
-) -> Result<(), Error> {
-    let (strips, cuts) = pieces(jpeg, height);
-    let runs = cut(pixels, pitch, &strips, |s| s.rows);
-    let work: Vec<_> = strips.into_iter().zip(runs).enumerate().collect();
-    run_lanes(lanes, work, |lane, (k, (strip, run))| {
-        let image = Image {
-            pixels: run,
+/// Where one strip decodes to: its rows of the image.
+enum Target<'a> {
+    Rows {
+        run: &'a mut [u8],
+        width: usize,
+        pitch: usize,
+        rows: usize,
+        format: turbojpeg::PixelFormat,
+    },
+    Planes {
+        runs: Vec<&'a mut [u8]>,
+        strides: [usize; 3],
+        rows: [usize; 3],
+    },
+}
+
+/// Cuts `pixels`, an image of `shape`, into the rows each strip decodes to.
+fn targets<'a>(shape: &Shape, pixels: &'a mut [u8], strips: &[Strip]) -> Vec<Target<'a>> {
+    match *shape {
+        Shape::Rows {
             width,
             pitch,
-            height: strip.rows,
             format,
-        };
-        let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
-        lane.packed.decompress(data, image)?;
-        Ok(())
-    })
+        } => cut(pixels, pitch, strips, |s| s.rows)
+            .into_iter()
+            .zip(strips)
+            .map(|(run, strip)| Target::Rows {
+                run,
+                width,
+                pitch,
+                rows: strip.rows,
+                format,
+            })
+            .collect(),
+        Shape::Planes { subsamp, layout } => {
+            let (planes, chroma_down) = if subsamp == Subsamp::Gray {
+                (1, 1)
+            } else {
+                (3, subsamp.height())
+            };
+            // Planes lie back to back: cut the buffer at each plane's offset.
+            let mut regions = Vec::with_capacity(planes);
+            let mut rest = pixels;
+            for p in 1..planes {
+                let (region, tail) = rest.split_at_mut(layout[p].offset - layout[p - 1].offset);
+                regions.push(region);
+                rest = tail;
+            }
+            regions.push(rest);
+            let mut runs: Vec<Vec<&mut [u8]>> = strips.iter().map(|_| Vec::new()).collect();
+            for (p, region) in regions.into_iter().enumerate() {
+                let down = if p == 0 { 1 } else { chroma_down };
+                let pieces = cut(region, layout[p].linesize, strips, |s| s.rows / down);
+                for (k, piece) in pieces.into_iter().enumerate() {
+                    runs[k].push(piece);
+                }
+            }
+            let strides = [layout[0].linesize, layout[1].linesize, layout[2].linesize];
+            runs.into_iter()
+                .zip(strips)
+                .map(|(runs, strip)| {
+                    let luma = strip.rows.next_multiple_of(chroma_down);
+                    Target::Planes {
+                        runs,
+                        strides,
+                        rows: [luma, luma / chroma_down, luma / chroma_down],
+                    }
+                })
+                .collect()
+        }
+    }
 }
 
-/// Decodes `jpeg` into the planes of `pixels` laid out by [`yuv_layout`].
-fn decode_planes(
+impl DecodeLane {
+    /// Decodes `jpeg`, one strip (or a whole image), into `target`.
+    fn decode(
+        packed: &mut Decompressor,
+        planes: &mut PlanesDecompressor,
+        jpeg: &[u8],
+        target: Target<'_>,
+    ) -> Result<(), Error> {
+        match target {
+            Target::Rows {
+                run,
+                width,
+                pitch,
+                rows,
+                format,
+            } => {
+                let image = Image {
+                    pixels: run,
+                    width,
+                    pitch,
+                    height: rows,
+                    format,
+                };
+                packed.decompress(jpeg, image)?;
+                Ok(())
+            }
+            Target::Planes {
+                mut runs,
+                strides,
+                rows,
+            } => planes.decode(jpeg, &mut runs, strides, rows),
+        }
+    }
+}
+
+/// Decodes `jpeg` into `pixels`, an image of `shape` and `height` rows, in
+/// parallel strips when it was stitched.
+fn decode_image(
     lanes: &mut Vec<DecodeLane>,
     jpeg: &[u8],
     pixels: &mut [u8],
     height: usize,
-    subsamp: Subsamp,
-    layout: &[PlaneLayout; MAX_PLANES],
+    shape: &Shape,
 ) -> Result<(), Error> {
-    let (planes, chroma_down) = if subsamp == Subsamp::Gray {
-        (1, 1)
-    } else {
-        (3, subsamp.height())
-    };
     let (strips, cuts) = pieces(jpeg, height);
-    // Planes lie back to back: cut the buffer at each plane's offset.
-    let mut regions = Vec::with_capacity(planes);
-    let mut rest = pixels;
-    for p in 1..planes {
-        let (region, tail) = rest.split_at_mut(layout[p].offset - layout[p - 1].offset);
-        regions.push(region);
-        rest = tail;
+    let work: Vec<_> = targets(shape, pixels, &strips)
+        .into_iter()
+        .enumerate()
+        .collect();
+    while lanes.len() < work.len() {
+        lanes.push(DecodeLane::new()?);
     }
-    regions.push(rest);
-    let mut runs: Vec<Vec<&mut [u8]>> = strips.iter().map(|_| Vec::new()).collect();
-    for (p, region) in regions.into_iter().enumerate() {
-        let down = if p == 0 { 1 } else { chroma_down };
-        let pieces = cut(region, layout[p].linesize, &strips, |s| s.rows / down);
-        for (k, piece) in pieces.into_iter().enumerate() {
-            runs[k].push(piece);
-        }
-    }
-    let strides = [layout[0].linesize, layout[1].linesize, layout[2].linesize];
-    let work: Vec<_> = strips.into_iter().zip(runs).enumerate().collect();
-    run_lanes(lanes, work, |lane, (k, (strip, mut planes))| {
-        let luma = strip.rows.next_multiple_of(chroma_down);
-        let rows = [luma, luma / chroma_down, luma / chroma_down];
+    each_lane(lanes, work, |lane, (k, target)| {
         let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
-        lane.planes.decode(data, &mut planes, strides, rows)
+        DecodeLane::decode(&mut lane.packed, &mut lane.planes, data, target)
     })
+}
+
+/// Checks a JPEG's header before anything grows, and lays `out` out for
+/// it: I420, I422 or I444 for YCbCr, Y800 for greyscale, Bgrx for RGB.
+/// Returns how the image lies in the pixels it returns.
+fn prepare<'a>(
+    header: &turbojpeg::DecompressHeader,
+    out: &'a mut OwnedFrame,
+) -> Result<(Shape, &'a mut [u8]), Error> {
+    let (width, height) = (header.width, header.height);
+    let max = MAX_DIMENSION as usize;
+    if !(1..=max).contains(&width) || !(1..=max).contains(&height) {
+        return Err(Error::InvalidDimensions { width, height });
+    }
+    if width * height > MAX_DECODE_PIXELS {
+        return Err(Error::TooManyPixels { width, height });
+    }
+    if header.is_lossless || header.is_progressive {
+        return Err(Error::UnsupportedCoding);
+    }
+    let known_subsamp = matches!(
+        header.subsamp,
+        Subsamp::None | Subsamp::Sub2x1 | Subsamp::Sub2x2
+    );
+    let format = match header.colorspace {
+        Colorspace::Gray => PixelFormat::Y800,
+        Colorspace::RGB if known_subsamp => PixelFormat::Bgrx,
+        Colorspace::YCbCr => match header.subsamp {
+            Subsamp::None => PixelFormat::I444,
+            Subsamp::Sub2x1 => PixelFormat::I422,
+            Subsamp::Sub2x2 => PixelFormat::I420,
+            _ => return Err(Error::UnsupportedSubsampling),
+        },
+        Colorspace::RGB => return Err(Error::UnsupportedSubsampling),
+        Colorspace::CMYK | Colorspace::YCCK => return Err(Error::UnsupportedColorspace),
+    };
+    // Both dimensions are at most MAX_DIMENSION, so they fit in u32.
+    let (frame_width, frame_height) = (width as u32, height as u32);
+    if format == PixelFormat::Bgrx {
+        let pitch = (width * 4).next_multiple_of(DECODE_ALIGN);
+        let mut layout = [PlaneLayout::default(); MAX_PLANES];
+        layout[0] = PlaneLayout {
+            offset: 0,
+            linesize: pitch,
+        };
+        let pixels = out.prepare(format, frame_width, frame_height, layout, pitch * height);
+        let shape = Shape::Rows {
+            width,
+            pitch,
+            format: turbojpeg::PixelFormat::BGRX,
+        };
+        return Ok((shape, pixels));
+    }
+    let subsamp = header.subsamp;
+    let len = turbojpeg::yuv_pixels_len(width, DECODE_ALIGN, height, subsamp)?;
+    let layout = yuv_layout(width, height, subsamp);
+    let pixels = out.prepare(format, frame_width, frame_height, layout, len);
+    Ok((Shape::Planes { subsamp, layout }, pixels))
 }
 
 impl Decoder {
@@ -726,7 +979,12 @@ impl Decoder {
         let Decoder { lanes, alpha, .. } = self;
         if format == PixelFormat::Bgrx {
             alpha.resize(w * h, 0);
-            decode_rows(lanes, jpeg, alpha, (w, h, w), turbojpeg::PixelFormat::GRAY)?;
+            let shape = Shape::Rows {
+                width: w,
+                pitch: w,
+                format: turbojpeg::PixelFormat::GRAY,
+            };
+            decode_image(lanes, jpeg, alpha, h, &shape)?;
             let pitch = layout[0].linesize;
             let pixels = out.prepare(with_alpha, width, height, layout, 0);
             for y in 0..h {
@@ -756,71 +1014,419 @@ impl Decoder {
         };
         let offset = layout[3].offset;
         let pixels = out.prepare(with_alpha, width, height, layout, offset + pitch * h);
-        decode_rows(
+        let shape = Shape::Rows {
+            width: w,
+            pitch,
+            format: turbojpeg::PixelFormat::GRAY,
+        };
+        decode_image(
             lanes,
             jpeg,
             &mut pixels[offset..offset + pitch * h],
-            (w, h, pitch),
-            turbojpeg::PixelFormat::GRAY,
+            h,
+            &shape,
         )
     }
 
     fn decode_into(&mut self, jpeg: &[u8], out: &mut OwnedFrame) -> Result<(), Error> {
         let header = self.decompressor.read_header(jpeg)?;
-        let (width, height) = (header.width, header.height);
-        let max = MAX_DIMENSION as usize;
-        if !(1..=max).contains(&width) || !(1..=max).contains(&height) {
-            return Err(Error::InvalidDimensions { width, height });
-        }
-        if width * height > MAX_DECODE_PIXELS {
-            return Err(Error::TooManyPixels { width, height });
-        }
-        if header.is_lossless || header.is_progressive {
-            return Err(Error::UnsupportedCoding);
-        }
-        let known_subsamp = matches!(
-            header.subsamp,
-            Subsamp::None | Subsamp::Sub2x1 | Subsamp::Sub2x2
-        );
-        let format = match header.colorspace {
-            Colorspace::Gray => PixelFormat::Y800,
-            Colorspace::RGB if known_subsamp => PixelFormat::Bgrx,
-            Colorspace::YCbCr => match header.subsamp {
-                Subsamp::None => PixelFormat::I444,
-                Subsamp::Sub2x1 => PixelFormat::I422,
-                Subsamp::Sub2x2 => PixelFormat::I420,
-                _ => return Err(Error::UnsupportedSubsampling),
-            },
-            Colorspace::RGB => return Err(Error::UnsupportedSubsampling),
-            Colorspace::CMYK | Colorspace::YCCK => return Err(Error::UnsupportedColorspace),
-        };
-        // Both dimensions are at most MAX_DIMENSION, so they fit in u32.
-        let (frame_width, frame_height) = (width as u32, height as u32);
-        let Decoder { lanes, .. } = self;
-
-        if format == PixelFormat::Bgrx {
-            let pitch = (width * 4).next_multiple_of(DECODE_ALIGN);
-            let mut layout = [PlaneLayout::default(); MAX_PLANES];
-            layout[0] = PlaneLayout {
-                offset: 0,
-                linesize: pitch,
-            };
-            let pixels = out.prepare(format, frame_width, frame_height, layout, pitch * height);
-            return decode_rows(
-                lanes,
-                jpeg,
-                pixels,
-                (width, height, pitch),
-                turbojpeg::PixelFormat::BGRX,
-            );
-        }
-
-        let subsamp = header.subsamp;
-        let len = turbojpeg::yuv_pixels_len(width, DECODE_ALIGN, height, subsamp)?;
-        let layout = yuv_layout(width, height, subsamp);
-        let pixels = out.prepare(format, frame_width, frame_height, layout, len);
-        decode_planes(lanes, jpeg, pixels, height, subsamp, &layout)
+        let (shape, pixels) = prepare(&header, out)?;
+        decode_image(&mut self.lanes, jpeg, pixels, header.height, &shape)
     }
+}
+
+/// Called once when a frame that arrived in parts is done: with the frame,
+/// and the time its decoding took after its last part was added, or why it
+/// was not decoded ([`Error::Abandoned`] when it was given up).
+pub type Done = Box<dyn FnOnce(OwnedFrame, Result<Duration, Error>) + Send>;
+
+/// Starts frames that arrive in parts (see [`Encoder::encode_parts`]).
+/// Keep one per receiving connection; its handle is reused.
+pub struct PartDecoder {
+    /// Reads and checks headers.
+    decompressor: Decompressor,
+}
+
+impl fmt::Debug for PartDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartDecoder").finish_non_exhaustive()
+    }
+}
+
+impl PartDecoder {
+    pub fn new() -> Result<PartDecoder, Error> {
+        Ok(PartDecoder {
+            decompressor: Decompressor::new()?,
+        })
+    }
+
+    /// Starts decoding a frame into `frame` from its first part, checking
+    /// its header as [`Decoder::decode`] does, and decodes the first strip
+    /// at once on the decode threads. Add the rest with
+    /// [`PartedFrame::add`]. `done` is called exactly once, on whichever
+    /// thread finishes the frame; when the part is refused it is called
+    /// here, and this returns None.
+    pub fn start(
+        &mut self,
+        part: Vec<u8>,
+        last: bool,
+        frame: OwnedFrame,
+        done: impl FnOnce(OwnedFrame, Result<Duration, Error>) + Send + 'static,
+    ) -> Option<PartedFrame> {
+        let header = match self.decompressor.read_header(&part) {
+            Ok(header) => header,
+            Err(e) => {
+                // A failed read can leave the handle mid-header.
+                if let Ok(fresh) = Decompressor::new() {
+                    self.decompressor = fresh;
+                }
+                done(frame, Err(e.into()));
+                return None;
+            }
+        };
+        let Some(head) = strips::Head::read(&part) else {
+            done(frame, Err(Error::BadPart));
+            return None;
+        };
+        let inner = Arc::new(Inner {
+            remaining: AtomicUsize::new(head.strips.len()),
+            head,
+            first: part,
+            frame: Mutex::new(Some(frame)),
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(State {
+                done: Some(Box::new(done)),
+                error: None,
+                last_added: None,
+            }),
+        });
+        let prepared = {
+            let mut frame = lock(&inner.frame);
+            let frame = frame.as_mut().expect("the frame is in place until done");
+            prepare(&header, frame).map(|(shape, pixels)| {
+                // SAFETY: the pixels stay where they are, alive, until the
+                // frame leaves `inner`, which happens only once every target
+                // made from them is gone (see `Inner::remaining`). Targets
+                // cover disjoint rows, and nothing else touches the frame
+                // meanwhile.
+                let pixels: &'static mut [u8] = unsafe { &mut *std::ptr::from_mut(pixels) };
+                targets(&shape, pixels, &inner.head.strips)
+            })
+        };
+        let targets = match prepared {
+            Ok(targets) => targets,
+            Err(e) => {
+                lock(&inner.state).error = Some(e);
+                inner.finished(inner.head.strips.len());
+                return None;
+            }
+        };
+        let mut parted = PartedFrame {
+            targets: targets.into_iter().map(Some).collect(),
+            inner,
+            next: 0,
+        };
+        parted.submit(0, last, None).ok()?;
+        Some(parted)
+    }
+}
+
+/// A frame decoding as its parts arrive. Dropping it before its last part
+/// was added gives it up ([`Error::Abandoned`]).
+pub struct PartedFrame {
+    inner: Arc<Inner>,
+    /// Each strip's rows until its part is added.
+    targets: Vec<Option<Target<'static>>>,
+    /// The part expected next.
+    next: usize,
+}
+
+impl fmt::Debug for PartedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartedFrame")
+            .field("next", &self.next)
+            .field("parts", &self.targets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartedFrame {
+    /// Adds the next part, and decodes its strip on the decode threads. A
+    /// part out of order, or not framed as this part of the frame, gives
+    /// the frame up and returns [`Error::BadPart`].
+    pub fn add(&mut self, index: u16, last: bool, part: Vec<u8>) -> Result<(), Error> {
+        if usize::from(index) != self.next || self.next == 0 {
+            self.give_up();
+            return Err(Error::BadPart);
+        }
+        self.submit(self.next, last, Some(part))
+    }
+
+    /// Whether every part was added.
+    pub fn is_complete(&self) -> bool {
+        self.next == self.targets.len()
+    }
+
+    /// A handle that can give this frame up from elsewhere.
+    pub fn canceller(&self) -> Canceller {
+        Canceller(self.inner.clone())
+    }
+
+    /// Queues strip `k`, from `part` (None: the first part).
+    fn submit(&mut self, k: usize, last: bool, part: Option<Vec<u8>>) -> Result<(), Error> {
+        let bytes = part.as_deref().unwrap_or(&self.inner.first);
+        let range = self.inner.head.data(bytes, k, last).map(|data| {
+            let start = data.as_ptr() as usize - bytes.as_ptr() as usize;
+            start..start + data.len()
+        });
+        let target = range
+            .is_some()
+            .then(|| self.targets.get_mut(k).and_then(Option::take))
+            .flatten();
+        let (Some(target), Some(range)) = (target, range) else {
+            self.give_up();
+            return Err(Error::BadPart);
+        };
+        self.next = k + 1;
+        if last {
+            lock(&self.inner.state).last_added = Some(Instant::now());
+        }
+        DecodeThreads::submit(Task {
+            frame: self.inner.clone(),
+            k,
+            part,
+            range,
+            target,
+        });
+        Ok(())
+    }
+
+    /// Gives up the strips whose parts were not added.
+    fn give_up(&mut self) {
+        self.inner.cancel();
+        let left = self.targets.iter_mut().filter_map(Option::take).count();
+        self.next = self.targets.len();
+        self.inner.finished(left);
+    }
+}
+
+impl Drop for PartedFrame {
+    fn drop(&mut self) {
+        if !self.is_complete() {
+            self.give_up();
+        }
+    }
+}
+
+/// Gives a [`PartedFrame`] up after its last part was added, e.g. because
+/// it is late and a newer frame has started.
+#[derive(Clone)]
+pub struct Canceller(Arc<Inner>);
+
+impl fmt::Debug for Canceller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Canceller").finish_non_exhaustive()
+    }
+}
+
+impl Canceller {
+    /// Gives the frame up: strips not yet decoded are skipped and `done`
+    /// gets [`Error::Abandoned`]. False when the frame was already done.
+    pub fn cancel(&self) -> bool {
+        self.0.cancel()
+    }
+}
+
+/// What a frame's strips share while they decode.
+struct Inner {
+    head: strips::Head,
+    /// The first part: the header and strip 0.
+    first: Vec<u8>,
+    /// The frame, taken out once to hand to `done`. The strips write into
+    /// its pixels through their targets meanwhile, without this lock.
+    frame: Mutex<Option<OwnedFrame>>,
+    /// Strips not yet decoded or given up. The one that brings it to zero
+    /// finishes the frame; every target is dropped before it counts down.
+    remaining: AtomicUsize,
+    /// Skip what is left: set with `state` locked.
+    cancelled: AtomicBool,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// Taken once, when the frame is done.
+    done: Option<Done>,
+    /// The first decode error.
+    error: Option<Error>,
+    last_added: Option<Instant>,
+}
+
+impl Inner {
+    fn cancel(&self) -> bool {
+        let state = lock(&self.state);
+        if state.done.is_none() {
+            return false;
+        }
+        self.cancelled.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Counts `strips` as finished, and finishes the frame after the last.
+    fn finished(&self, strips: usize) {
+        if strips == 0 || self.remaining.fetch_sub(strips, Ordering::AcqRel) != strips {
+            return;
+        }
+        let (done, result) = {
+            let mut state = lock(&self.state);
+            let Some(done) = state.done.take() else {
+                return;
+            };
+            let result = match state.error.take() {
+                Some(e) => Err(e),
+                None if self.cancelled.load(Ordering::Relaxed) => Err(Error::Abandoned),
+                None => Ok(state.last_added.map_or(Duration::ZERO, |at| at.elapsed())),
+            };
+            (done, result)
+        };
+        let frame = lock(&self.frame).take().unwrap_or_default();
+        done(frame, result);
+    }
+}
+
+/// One strip to decode.
+struct Task {
+    frame: Arc<Inner>,
+    k: usize,
+    /// The strip's part; None for the first, kept in `frame`.
+    part: Option<Vec<u8>>,
+    /// The strip's entropy-coded data in its part.
+    range: std::ops::Range<usize>,
+    target: Target<'static>,
+}
+
+impl Task {
+    fn run(self, lane: &mut Option<DecodeLane>) {
+        let Task {
+            frame,
+            k,
+            part,
+            range,
+            target,
+        } = self;
+        let result = if frame.cancelled.load(Ordering::Relaxed) {
+            drop(target);
+            Ok(())
+        } else {
+            let result = match lane {
+                Some(lane) => {
+                    let data = &part.as_deref().unwrap_or(&frame.first)[range];
+                    frame.head.write(&frame.first, k, data, &mut lane.jpeg);
+                    let DecodeLane {
+                        packed,
+                        planes,
+                        jpeg,
+                    } = lane;
+                    catch_unwind(AssertUnwindSafe(|| {
+                        DecodeLane::decode(packed, planes, jpeg, target)
+                    }))
+                    .unwrap_or_else(|_| Err(Error::Codec("strip decoder panicked".into())))
+                }
+                None => {
+                    drop(target);
+                    Err(Error::Codec("no decoder".into()))
+                }
+            };
+            if result.is_err() {
+                // A failed decode can leave a handle mid-header.
+                *lane = DecodeLane::new().ok();
+            }
+            result
+        };
+        if let Err(e) = result {
+            {
+                let mut state = lock(&frame.state);
+                state.error.get_or_insert(e);
+            }
+            frame.cancelled.store(true, Ordering::Relaxed);
+        }
+        frame.finished(1);
+    }
+}
+
+/// Strip decoders shared by every [`PartDecoder`] in the process. Parts
+/// arrive at network pace, so these threads wait on a queue of their own
+/// rather than on the encoder's crew, whose threads must never wait on the
+/// network.
+struct DecodeThreads {
+    queue: Mutex<VecDeque<Task>>,
+    ready: Condvar,
+}
+
+impl DecodeThreads {
+    /// The threads, started on first use; None on a one-core machine or when
+    /// none could start.
+    fn get() -> Option<&'static DecodeThreads> {
+        static THREADS: OnceLock<Option<&'static DecodeThreads>> = OnceLock::new();
+        *THREADS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            if cores < 2 {
+                return None;
+            }
+            let threads: &'static DecodeThreads = Box::leak(Box::new(DecodeThreads {
+                queue: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+            }));
+            let started = (0..cores.min(MAX_STRIPS))
+                .filter(|i| {
+                    std::thread::Builder::new()
+                        .name(format!("teleport-jpeg-part-{i}"))
+                        .spawn(move || threads.serve())
+                        .is_ok()
+                })
+                .count();
+            (started > 0).then_some(threads)
+        })
+    }
+
+    /// Decodes `task` on a decode thread, or here on a one-core machine.
+    fn submit(task: Task) {
+        match DecodeThreads::get() {
+            Some(threads) => {
+                lock(&threads.queue).push_back(task);
+                threads.ready.notify_one();
+            }
+            None => {
+                thread_local! {
+                    static LANE: std::cell::RefCell<Option<DecodeLane>> =
+                        std::cell::RefCell::new(DecodeLane::new().ok());
+                }
+                LANE.with_borrow_mut(|lane| task.run(lane));
+            }
+        }
+    }
+
+    fn serve(&self) {
+        let mut lane = DecodeLane::new().ok();
+        loop {
+            let task = {
+                let mut queue = lock(&self.queue);
+                loop {
+                    if let Some(task) = queue.pop_front() {
+                        break task;
+                    }
+                    queue = self
+                        .ready
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            task.run(&mut lane);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Plane offsets and strides that `tj3DecompressToYUV8` writes for `align`
