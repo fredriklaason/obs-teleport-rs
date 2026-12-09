@@ -5,7 +5,7 @@
 //! a pool of JPEG encoders and one orderer that restores capture order. All of
 //! them are joined when the [`Sender`] drops.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ use proto::{
 
 use crate::clock;
 use crate::discovery::{Announcer, Discovery};
-use crate::util::{Episode, lock, worker_count};
+use crate::util::{Episode, lock};
 
 /// How much media a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -105,22 +105,19 @@ struct Shared {
     frames_allocated: AtomicUsize,
     /// Encode time, exponentially averaged over about 16 frames, in µs.
     encode_us: AtomicU64,
-    next_seq: AtomicU64,
     dropped: AtomicU64,
     busy: Episode,
 }
 
 struct Job {
-    seq: u64,
     timestamp_ns: u64,
     frame: OwnedFrame,
 }
 
-struct Encoded {
-    seq: u64,
-    timestamp_ns: u64,
-    bytes: Option<Arc<Vec<u8>>>,
-}
+/// Frames in flight: one encoding, one waiting. Each frame is encoded in
+/// strips across the cores (`media::jpeg`), so one encode thread keeps up,
+/// and frames leave in capture order with no thread to reorder them.
+const FRAMES_IN_FLIGHT: usize = 2;
 
 impl Sender {
     /// Starts listening and announcing. `on_receivers` is called with the
@@ -140,8 +137,6 @@ impl Sender {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
 
-        let workers = worker_count();
-        let pool = workers * 2;
         let stream_info = StreamInfo {
             codec: config.codec,
             video: None,
@@ -160,28 +155,19 @@ impl Sender {
             conn_threads: Mutex::new(Vec::new()),
             sockets: Mutex::new(HashMap::new()),
             next_socket: AtomicU64::new(0),
-            free: bounded(pool),
+            free: bounded(FRAMES_IN_FLIGHT),
             frames_allocated: AtomicUsize::new(0),
             encode_us: AtomicU64::new(0),
-            next_seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             busy: Episode::new("dropping frames: encoders busy"),
         });
 
-        let (jobs_tx, jobs_rx) = bounded::<Job>(pool);
-        let (done_tx, done_rx) = bounded::<Encoded>(pool);
+        let (jobs_tx, jobs_rx) = bounded::<Job>(FRAMES_IN_FLIGHT);
         let mut threads = Vec::new();
-        for i in 0..workers {
-            let (shared, jobs, done) = (shared.clone(), jobs_rx.clone(), done_tx.clone());
-            threads.push(spawn(&format!("teleport-encode-{i}"), move || {
-                encode_worker(&shared, &jobs, &done)
-            })?);
-        }
-        drop(done_tx);
         {
             let shared = shared.clone();
-            threads.push(spawn("teleport-order", move || {
-                order_worker(&shared, &done_rx)
+            threads.push(spawn("teleport-encode", move || {
+                encode_worker(&shared, &jobs_rx)
             })?);
         }
         {
@@ -268,13 +254,12 @@ impl Sender {
         };
         owned.copy_from(frame);
         let job = Job {
-            seq: shared.next_seq.fetch_add(1, Ordering::Relaxed),
             timestamp_ns,
             frame: owned,
         };
         if let Some(jobs) = &self.jobs {
-            // Never full: at most `pool` frames exist and the channel holds
-            // `pool` jobs. It only fails while shutting down.
+            // Never full: at most `FRAMES_IN_FLIGHT` frames exist and the
+            // channel holds as many jobs. It only fails while shutting down.
             match jobs.try_send(job) {
                 Ok(()) => shared.busy.clear(&shared.config.name),
                 Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
@@ -477,7 +462,8 @@ impl Shared {
     }
 }
 
-fn encode_worker(shared: &Shared, jobs: &Receiver<Job>, done: &Tx<Encoded>) {
+/// Encodes frames in capture order and sends each as soon as it is done.
+fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     let mut encoder = match media::jpeg::Encoder::new() {
         Ok(encoder) => encoder,
         Err(e) => {
@@ -489,8 +475,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>, done: &Tx<Encoded>) {
     let mut alpha = Vec::new();
     for job in jobs.iter() {
         let started = std::time::Instant::now();
-        // A panic must not lose the sequence number, or the orderer waits on
-        // it forever (docs/DESIGN.md D7).
+        // A panic costs the frame, not the sender (docs/DESIGN.md D7).
         let encode = std::panic::AssertUnwindSafe(|| {
             job.frame.as_frame_ref().and_then(|frame| {
                 jpeg.clear();
@@ -555,31 +540,8 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>, done: &Tx<Encoded>) {
             None
         });
         let _ = shared.free.0.try_send(job.frame);
-        if done
-            .send(Encoded {
-                seq: job.seq,
-                timestamp_ns: job.timestamp_ns,
-                bytes,
-            })
-            .is_err()
-        {
-            return;
-        }
-    }
-}
-
-/// Restores capture order across parallel encoders. Every sequence number
-/// reaches the orderer exactly once (failed encodes arrive with no bytes).
-fn order_worker(shared: &Shared, done: &Receiver<Encoded>) {
-    let mut next = 0u64;
-    let mut pending: BTreeMap<u64, Encoded> = BTreeMap::new();
-    for encoded in done.iter() {
-        pending.insert(encoded.seq, encoded);
-        while let Some(encoded) = pending.remove(&next) {
-            if let Some(bytes) = encoded.bytes {
-                shared.broadcast(Item::video(encoded.timestamp_ns, true, bytes));
-            }
-            next += 1;
+        if let Some(bytes) = bytes {
+            shared.broadcast(Item::video(job.timestamp_ns, true, bytes));
         }
     }
 }

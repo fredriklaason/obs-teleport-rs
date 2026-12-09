@@ -509,14 +509,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         unsafe {
             let settings = (api.data_create)();
             (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+            // Paired, so the smoke covers the encrypted path end to end.
+            (api.data_set_string)(settings, c"security".as_ptr(), c"paired".as_ptr());
             let sender = (api.create_private)(
                 c"obs-teleport-rs-filter".as_ptr(),
                 c"smoke sender".as_ptr(),
                 settings,
             );
             (api.data_release)(settings);
-            // Paired by default: the sender generated a code into its
-            // settings, and the receiver needs it.
+            // The sender generated a code into its settings, and the
+            // receiver needs it.
             let sender_settings = (api.source_settings)(sender);
             let code = CStr::from_ptr((api.data_get_string)(
                 sender_settings,

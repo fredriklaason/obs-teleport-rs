@@ -2,10 +2,20 @@
 
 ## Unreleased
 
+- Senders default to Open mode (unencrypted), for sending between your own
+  machines on a home LAN. Choose Paired in the sender's settings to
+  encrypt. A 1.0.0 sender left on the default becomes Open after the
+  update, and its receivers that hold a pairing code refuse it until the
+  code is cleared or the sender is set back to Paired.
+
 - JPEG frames encode and decode in up to 16 strips at once. With one core
   busy (as on a streaming machine), 1080p60 latency p95 drops from 8.0 ms
   to 1.7 ms and 4K60 from about 29 ms to 5 ms. The stream is still one
   standard JPEG per frame, so 1.0.0 receivers decode it unchanged.
+- One encode thread per sender and one decode thread per receiver send and
+  show each frame as soon as it is ready, with no threads to restore order:
+  two fewer hand-offs per frame. With every core busy (as under a game),
+  1080p60 p95 drops from 11–23 ms to 10–15 ms.
 - Paired mode encrypts with ring's ChaCha20-Poly1305 (same cipher and
   wire format): 1080p60 paired latency p95 2.8 → 2.2 ms.
 - `cargo harness --load N` keeps N cores busy while measuring (default 1);

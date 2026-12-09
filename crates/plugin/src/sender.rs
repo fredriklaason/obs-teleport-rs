@@ -57,8 +57,8 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
     );
     props
         .add_list(SECURITY, "Security")
-        .item("Paired (encrypted)", PAIRED)
         .item("Open (unencrypted, trusted networks only)", OPEN)
+        .item("Paired (encrypted)", PAIRED)
         .on_modified(|_, props, settings| {
             let paired = settings.string(SECURITY) != OPEN;
             if let Some(code) = props.get(PAIRING_CODE) {
@@ -103,7 +103,7 @@ pub fn sender_defaults(settings: DataRef<'_>) {
     settings.set_default_bool(ADVANCED, false);
     settings.set_default_int(PORT, 0);
     settings.set_default_string(INTERFACE, "");
-    settings.set_default_string(SECURITY, PAIRED);
+    settings.set_default_string(SECURITY, OPEN);
     settings.set_default_string(PAIRING_CODE, "");
 }
 

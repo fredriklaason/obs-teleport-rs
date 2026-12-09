@@ -53,13 +53,6 @@ impl Episode {
     }
 }
 
-/// Worker threads for JPEG encode or decode: half the cores, 1..=8.
-pub(crate) fn worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(1, 8))
-        .unwrap_or(2)
-}
-
 /// Turns on TCP keepalive with short timers, so a peer that vanishes (power
 /// loss, cable pulled) is noticed within about 5 s rather than the OS default
 /// of hours. Media flows continuously, so idle probes cost nothing.
