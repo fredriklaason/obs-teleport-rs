@@ -61,6 +61,20 @@ the encoder. Two roads:
   delay is the target. Apple's is 9 ms at 1440p through FFmpeg; NVIDIA's
   low-latency presets, which most gaming PCs have, are unmeasured.
 
+JPEG road, measured on 2026-12-09 (game-1440p60, Apple M5 Pro):
+
+| Lever | Bytes | Latency over gigabit | Cost | Verdict |
+|---|---|---|---|---|
+| Arithmetic coding, in strips | −10 % (459 Mbit/s) | n/a | encode 7.2 ms, decode 6.8 ms, about 8 cores | no: the restart every strip resets its statistics, so most of the −36 % seen on whole frames is lost |
+| Optimized Huffman tables | −8 % at most (968 → 888 KB per frame, per-strip tables) | about −0.7 ms | one table shared by all strips, so two passes and the libjpeg API instead of TurboJPEG | not yet: small win for a large change |
+| Decoding strips as they arrive | none | about 0 with 16 strips, −0.6 ms with 64 | receiver rework; senders must cut more strips | no: each strip already takes the whole 0.8 ms decode on its own core, so the last strip still costs 0.8 ms after it arrives |
+| 2.5 GbE instead of gigabit | none | 11.0 → 5.6 ms p50 (6.4 p95) | the user's network | the biggest JPEG lever by far |
+
+At quality 90 a 1440p game frame is about 1 MB, and on gigabit that alone
+is 9 ms. No JPEG change measured here takes off more than about 1 ms, so
+the 4 ms goal on gigabit rests on the hardware road. With JPEG it is in
+reach only on a faster link: about 5.6 ms p50 on 2.5 GbE today.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
