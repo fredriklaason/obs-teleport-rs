@@ -6,7 +6,8 @@
   keyframe. Opening a hardware decoder can take a few hundred milliseconds
   (about 230 ms for NVIDIA's on Linux); the receiver dropped the frames
   that arrived meanwhile and then waited up to a whole keyframe interval,
-  now 2 s. It now waits for the decoder until it has shown a picture.
+  now 2 s. It now waits for the decoder until it has caught up with the
+  frames that arrived meanwhile.
 - Harness: sampled frames are copied as they arrive and compared after the
   run. Converting them in the receiver stalled it for about 17 ms three
   times a run, which showed as latency spikes at 2.5, 5 and 7.5 s.
