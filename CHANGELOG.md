@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Audio is checked end to end. The receiver's log line and session summary
+  count audio gaps (lost or re-timed packets) and say when a stream has no
+  audio. Every harness scenario now sends OBS-format audio and checks each
+  packet arrives in order and sample-exact, including while video is
+  dropping. The OBS smoke test sends a tone through a Teleport RS source and
+  a Teleport RS (Audio) filter in real libobs and checks every sample comes
+  back. All of it passed without code changes to the audio path.
+
 ## 1.1.1 (2026-12-09)
 
 - Clearer settings in OBS. The Tools dialog says what it sends and opens

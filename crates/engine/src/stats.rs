@@ -30,7 +30,16 @@ pub struct Stats {
     pub mbit_per_s: f64,
     /// Frames lost on the receiver plus frames the sender dropped for it.
     pub dropped_frames: u64,
+    /// Audio packets played since the connection started, and how many did
+    /// not follow on from the one before (see [`AUDIO_GAP_NS`]).
+    pub audio_packets: u64,
+    pub audio_gaps: u64,
 }
+
+/// An audio packet that starts more than this before or after the end of
+/// the previous one, by the sender's clock, is a gap: audio was lost or
+/// re-timed upstream, and OBS will fill or cut it.
+const AUDIO_GAP_NS: u64 = 2_000_000;
 
 impl Stats {
     /// One line for the log and the properties status.
@@ -53,6 +62,11 @@ impl Stats {
             " · {:.0} fps in, {:.0} out · {:.0} Mbit/s · {} dropped",
             self.fps_in, self.fps_out, self.mbit_per_s, self.dropped_frames
         );
+        line += &if self.audio_packets == 0 {
+            " · no audio".to_string()
+        } else {
+            format!(" · audio {} gaps", self.audio_gaps)
+        };
         line
     }
 }
@@ -73,6 +87,11 @@ struct Session {
     bytes: u64,
     shown: u64,
     worst_p95_ms: f64,
+    audio_packets: u64,
+    audio_gaps: u64,
+    longest_audio_gap_ns: u64,
+    /// Where the next audio packet should start, by the sender's clock.
+    audio_next_ns: Option<u64>,
 }
 
 #[derive(Default)]
@@ -98,6 +117,24 @@ impl Recorder {
         {
             self.arrivals.pop_front();
         }
+    }
+
+    /// One audio packet of the played track handed to OBS at `now`;
+    /// `timestamp_ns` is its capture time on the sender's clock.
+    pub(crate) fn audio(&mut self, now: u64, timestamp_ns: u64, frames: u32, sample_rate: u32) {
+        let session = &mut self.session;
+        session.started.get_or_insert(now);
+        session.audio_packets += 1;
+        if let Some(next) = session.audio_next_ns
+            && timestamp_ns.abs_diff(next) > AUDIO_GAP_NS
+        {
+            session.audio_gaps += 1;
+            session.longest_audio_gap_ns = session
+                .longest_audio_gap_ns
+                .max(timestamp_ns.saturating_sub(next));
+        }
+        let duration = u64::from(frames) * 1_000_000_000 / u64::from(sample_rate.max(1));
+        session.audio_next_ns = Some(timestamp_ns + duration);
     }
 
     pub(crate) fn dropped(&mut self) {
@@ -146,8 +183,18 @@ impl Recorder {
         });
         let seconds = now.saturating_sub(started) as f64 / 1e9;
         let dropped = self.dropped + self.sender.map_or(0, |s| s.dropped_frames);
+        let audio = if session.audio_packets == 0 {
+            "no audio".to_string()
+        } else {
+            format!(
+                "audio {} packets, {} gaps (longest {:.0} ms)",
+                session.audio_packets,
+                session.audio_gaps,
+                session.longest_audio_gap_ns as f64 / 1e6
+            )
+        };
         Some(format!(
-            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average",
+            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average, {audio}",
             crate::util::duration(now.saturating_sub(started)),
             session.shown,
             session.received,
@@ -181,6 +228,8 @@ impl Recorder {
             fps_out: self.presented.iter().filter(|p| recent(p.at)).count() as f64,
             mbit_per_s: bytes as f64 * 8.0 / 1e6,
             dropped_frames: self.dropped + self.sender.map_or(0, |s| s.dropped_frames),
+            audio_packets: self.session.audio_packets,
+            audio_gaps: self.session.audio_gaps,
         })
     }
 }
@@ -216,8 +265,25 @@ mod tests {
         assert_eq!(
             recorder.session_summary(2 * MINUTE).as_deref(),
             Some(
-                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average"
+                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio"
             )
+        );
+    }
+
+    #[test]
+    fn audio_that_skips_or_jumps_counts_as_a_gap() {
+        let mut recorder = Recorder::default();
+        // 48 kHz packets of 1024 samples, 21.33 ms apart, with packet 10
+        // missing and packet 20 re-timed 5 ms late.
+        let packet = |n: u64| n * 1024 * SECOND / 48_000;
+        for n in (0..30).filter(|&n| n != 10) {
+            let late = if n == 20 { 5_000_000 } else { 0 };
+            recorder.audio(packet(n), packet(n) + late, 1024, 48_000);
+        }
+        let summary = recorder.session_summary(SECOND).unwrap();
+        assert!(
+            summary.ends_with("audio 29 packets, 3 gaps (longest 21 ms)"),
+            "{summary}"
         );
     }
 }

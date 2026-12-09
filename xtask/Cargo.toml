@@ -6,4 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The smoke test streams audio through OBS and back with the real engine.
+engine = { path = "../crates/engine" }
 libloading = "0.9"

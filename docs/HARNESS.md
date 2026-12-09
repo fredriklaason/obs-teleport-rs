@@ -74,7 +74,17 @@ Checks are correctness and stability rules that hold on any machine:
 encryption matches the mode, ≥ 95 % of frames delivered (or, when
 overloaded, latency stays under a second), no reordering or repeats, every
 stamp readable, PSNR ≥ 35 dB, and latency p95 under 250 ms. `--check` fails on
-them. A scenario can carry a known issue (`Scenario::known_issue`): it is
+them.
+
+Every scenario also sends audio the way OBS's mixer does: 48 kHz stereo in
+1024-sample packets on exact timestamps, from its own thread. Packet `n` is a
+continuous tone whose first sample is `n`, so the receiver names each packet
+and compares it sample for sample. Audio checks: every packet arrives, in
+order, once and bit-exact (also in `slow-receiver`, where video is meant to
+drop); consecutive timestamps, mapped to the receiver's clock, step less than
+1 ms beyond their spacing; and push-to-hand-off latency p95 is under 50 ms.
+Latency counts from the push, not the nominal capture time: macOS wakes a
+sleeping thread up to 5 ms late, and that delay is the harness's. A scenario can carry a known issue (`Scenario::known_issue`): it is
 still reported as FAIL, with the reason, but does not fail `--check`. Remove
 the marker with the fix.
 
@@ -102,7 +112,11 @@ harness before and after with `--baseline` and report the deltas.
 
 - JPEG only. H.264/HEVC need OBS's encoders, which run only inside OBS.
 - Localhost only: no packet loss, jitter or bandwidth limits.
-- Video only; audio is not measured.
+- Audio is checked through the engine only. `cargo xtask smoke` covers the
+  plugin's audio glue in real libobs: a tone goes from an engine sender into
+  a Teleport RS source, through OBS to a Teleport RS (Audio) filter on it, and
+  back to an engine receiver, which checks every sample. OBS's mixer and the
+  Tools dialog's mix taps need OBS's video and UI, so neither run covers them.
 - The 4K scenarios need more than CI's 3- to 5-vCPU runners, where they
   drop frames, so CI leaves them out on both systems.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the

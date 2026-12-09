@@ -269,7 +269,39 @@ const METRICS: &[(&str, &[&str], bool, f64, f64)] = &[
     ("Mbit/s", &["engine", "mbit_per_s"], true, 10.0, 5.0),
     ("CPU %", &["cpu_percent"], true, 25.0, 5.0),
     ("missing frames", &["missing"], true, 0.0, 2.0),
+    (
+        "audio latency p95 ms",
+        &["audio", "latency_ms", "p95"],
+        true,
+        25.0,
+        1.0,
+    ),
+    (
+        "audio timestamp step ms",
+        &["audio", "max_timestamp_step_ms"],
+        true,
+        50.0,
+        0.25,
+    ),
+    (
+        "missing audio packets",
+        &["audio", "missing"],
+        true,
+        0.0,
+        0.5,
+    ),
 ];
+
+/// The audio column: packets through, or what went wrong, and latency.
+pub fn audio_summary(a: &crate::scenario::AudioOutcome) -> String {
+    let faults = a.missing + a.out_of_order + a.repeated + a.damaged + a.unreadable;
+    let through = if faults == 0 {
+        format!("{}/{} exact", a.received, a.sent)
+    } else {
+        format!("{faults} bad of {}", a.sent)
+    };
+    format!("{through}, p95 {:.1} ms", a.latency_ms.p95)
+}
 
 fn lookup(value: &Value, path: &[&str]) -> Option<f64> {
     path.iter().try_fold(value, |v, key| v.get(key))?.as_f64()
@@ -369,14 +401,14 @@ pub fn summary_markdown(report: &Report) -> String {
             .as_ref()
             .map_or(String::new(), |b| format!(" · baseline {b}"))
     );
-    md += "| Scenario | Checks | fps in | Latency p50 / p95 ms | Encode / decode ms | Mbit/s | CPU % | Min PSNR dB | Missing |\n";
-    md += "|---|---|---|---|---|---|---|---|---|\n";
+    md += "| Scenario | Checks | fps in | Latency p50 / p95 ms | Encode / decode ms | Mbit/s | CPU % | Min PSNR dB | Missing | Audio |\n";
+    md += "|---|---|---|---|---|---|---|---|---|---|\n";
     for s in &report.scenarios {
         let o = &s.outcome;
         let e = o.engine.as_ref();
         let _ = writeln!(
             md,
-            "| {} | {} | {:.1} | {:.1} / {:.1} | {} / {} | {} | {} | {} | {} |",
+            "| {} | {} | {:.1} | {:.1} / {:.1} | {} / {} | {} | {} | {} | {} | {} |",
             s.scenario.name,
             status(s, "**FAIL**"),
             o.fps_received,
@@ -388,6 +420,7 @@ pub fn summary_markdown(report: &Report) -> String {
             opt(o.cpu_percent, 0),
             opt(min_psnr(o), 1),
             o.missing,
+            audio_summary(&o.audio),
         );
     }
     for s in &report.scenarios {
@@ -531,13 +564,13 @@ pub fn html(report: &Report) -> String {
             .as_ref()
             .map_or(String::new(), |b| format!(" · compared with {}", esc(b))),
     );
-    h += "<table><tr><th>Scenario<th>Checks<th>fps in<th>Latency p50 / p95 ms<th>Encode / decode ms<th>Mbit/s<th>CPU %<th>Min PSNR dB<th>Missing</tr>";
+    h += "<table><tr><th>Scenario<th>Checks<th>fps in<th>Latency p50 / p95 ms<th>Encode / decode ms<th>Mbit/s<th>CPU %<th>Min PSNR dB<th>Missing<th>Audio</tr>";
     for s in &report.scenarios {
         let o = &s.outcome;
         let e = o.engine.as_ref();
         let _ = write!(
             h,
-            "<tr><td><a href='#{n}'>{n}</a><td class={c}>{p}<td>{:.1}<td>{:.1} / {:.1}<td>{} / {}<td>{}<td>{}<td>{}<td>{}</tr>",
+            "<tr><td><a href='#{n}'>{n}</a><td class={c}>{p}<td>{:.1}<td>{:.1} / {:.1}<td>{} / {}<td>{}<td>{}<td>{}<td>{}<td>{}</tr>",
             o.fps_received,
             o.latency_ms.p50,
             o.latency_ms.p95,
@@ -547,6 +580,7 @@ pub fn html(report: &Report) -> String {
             opt(o.cpu_percent, 0),
             opt(min_psnr(o), 1),
             o.missing,
+            esc(&audio_summary(&o.audio)),
             n = s.scenario.name,
             c = if s.passed { "ok" } else { "bad" },
             p = status(s, "FAIL"),

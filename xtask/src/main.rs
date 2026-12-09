@@ -3,7 +3,8 @@
 //! - `bundle [--release]`: build the plugin and lay it out the way OBS loads it.
 //! - `smoke [--release] [--bundle <path>] [--libobs <path>]`: load the
 //!   bundled plugin (or the bundle or plugin folder at `--bundle`) into a
-//!   headless libobs from an installed OBS and check it registers every type.
+//!   headless libobs from an installed OBS, check it registers every type,
+//!   and stream video and audio through it (see `tone.rs`).
 //! - `package [--target <triple>]`: build a release package for users in
 //!   `dist/` (see `package.rs`).
 //!
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod package;
+mod tone;
 
 const PLUGIN: &str = "obs-teleport-rs";
 
@@ -351,6 +353,17 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type PropertyDescription = unsafe extern "C" fn(*mut c_void) -> *const c_char;
     type DataGetString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char;
     type Shutdown = unsafe extern "C" fn();
+    type ResetAudio = unsafe extern "C" fn(*const AudioInfo) -> bool;
+    type FilterAdd = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+    /// `struct obs_audio_info`.
+    #[repr(C)]
+    struct AudioInfo {
+        samples_per_sec: u32,
+        speakers: c_int,
+    }
+    /// `SPEAKERS_STEREO` in `enum speaker_layout`.
+    const SPEAKERS_STEREO: c_int = 2;
 
     let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("path without NUL");
     let (config_c, binary_c) = (cstr(config), cstr(binary));
@@ -384,6 +397,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         )
     };
     // SAFETY: as above.
+    let reset_audio: ResetAudio = unsafe { func(&lib, b"obs_reset_audio")? };
+    // SAFETY: as above.
     let (source_name, output_name): (DisplayName, DisplayName) = unsafe {
         (
             func(&lib, b"obs_source_get_display_name")?,
@@ -407,6 +422,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             data_set_int: func(&lib, b"obs_data_set_int")?,
             data_set_string: func(&lib, b"obs_data_set_string")?,
             property_description: func(&lib, b"obs_property_description")?,
+            filter_add: func(&lib, b"obs_source_filter_add")?,
         }
     };
 
@@ -425,6 +441,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         data_set_int: DataSetInt,
         data_set_string: DataSetString,
         property_description: PropertyDescription,
+        filter_add: FilterAdd,
     }
 
     /// Checks one registered type's display name.
@@ -580,10 +597,125 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         }
     }
 
+    /// Streams [`tone::PACKETS`] audio packets from an engine sender to a
+    /// Teleport RS source, through OBS to a Teleport RS (Audio) filter on
+    /// it, and to an engine receiver, and checks every sample came back.
+    ///
+    /// # Safety
+    /// libobs is started with audio and the plugin loaded.
+    unsafe fn audio_round_trip(api: &Api) -> Result<String, String> {
+        use engine::proto::Codec;
+        use engine::{Receiver, ReceiverConfig, Sender, SenderConfig, Target};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let sender = Sender::start(
+            SenderConfig {
+                id: "smoke-tone".into(),
+                name: "smoke tone".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 90,
+                has_video: false,
+                audio_tracks: 1,
+            },
+            &discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("tone sender: {e}"))?;
+        let filter_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let source_address = CString::new(format!("127.0.0.1:{}", sender.port())).expect("no NUL");
+
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let (source, filter) = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_string)(
+                settings,
+                c"manual-address".as_ptr(),
+                source_address.as_ptr(),
+            );
+            let source = (api.create_private)(
+                c"obs-teleport-rs-source".as_ptr(),
+                c"smoke audio receiver".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            let settings = (api.data_create)();
+            (api.data_set_int)(settings, c"port".as_ptr(), i64::from(filter_port));
+            let filter = (api.create_private)(
+                c"obs-teleport-rs-audio-filter".as_ptr(),
+                c"smoke audio sender".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            if source.is_null() || filter.is_null() {
+                return Err("could not create the audio source or filter".into());
+            }
+            (api.filter_add)(source, filter);
+            (source, filter)
+        };
+
+        let listener = Arc::new(tone::Listener::default());
+        let result = Receiver::start(
+            ReceiverConfig {
+                id: "smoke-listener".into(),
+                name: "smoke listener".into(),
+                target: Target::Manual(format!("127.0.0.1:{filter_port}")),
+                bind: None,
+                pairing: None,
+                audio_track: 0,
+            },
+            listener.clone(),
+            discovery.clone(),
+        )
+        .map_err(|e| format!("listener: {e}"))
+        .and_then(|receiver| {
+            listener.wait_connected(Duration::from_secs(10))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while sender.receiver_count() == 0 {
+                if std::time::Instant::now() > deadline {
+                    return Err("the Teleport RS source never connected".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The source maps timestamps only after its first clock ping
+            // answer, a moment after it counts as connected.
+            std::thread::sleep(Duration::from_millis(300));
+            tone::send(&sender);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(receiver);
+            listener.verdict()
+        });
+
+        // SAFETY: both were created above and not released; the source
+        // holds its own reference to the filter.
+        unsafe {
+            (api.source_release)(filter);
+            (api.source_release)(source);
+        }
+        result.map(|line| format!("  audio through OBS and back: {line}"))
+    }
+
     // SAFETY: the calls follow libobs's required order; strings are valid.
     unsafe {
         if !startup(c"en-US".as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
             return Err("obs_startup failed".into());
+        }
+        // OBS's mixer format; audio filters see OBS's audio info.
+        let audio = AudioInfo {
+            samples_per_sec: tone::RATE,
+            speakers: SPEAKERS_STEREO,
+        };
+        if !reset_audio(&audio) {
+            shutdown();
+            return Err("obs_reset_audio failed".into());
         }
         let mut module = std::ptr::null_mut();
         let opened = open_module(&mut module, binary_c.as_ptr(), config_c.as_ptr());
@@ -609,6 +741,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                         .map(|(id, hidden)| lifecycle(&api, id, hidden)),
                 )
                 .chain(std::iter::once_with(|| connect(&api)))
+                .chain(std::iter::once_with(|| audio_round_trip(&api)))
                 .collect::<Result<Vec<_>, _>>()
                 .map(|lines| lines.join("\n"))
         };

@@ -732,6 +732,12 @@ fn read_media(
                     continue;
                 }
                 if let Some(timestamp_ns) = shared.to_local(audio.timestamp_ns) {
+                    lock(&shared.stats).audio(
+                        clock::now(),
+                        audio.timestamp_ns,
+                        audio.frames,
+                        audio.sample_rate,
+                    );
                     shared.sink.audio(&AudioFrame {
                         timestamp_ns,
                         sample_rate: audio.sample_rate,

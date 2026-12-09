@@ -1,6 +1,7 @@
 //! One scenario: a sender and a receiver on localhost, the test card pushed
 //! at a fixed rate, and what arrived measured against what was sent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use engine::{
 };
 use serde::Serialize;
 
+use crate::audio::{self, Received};
 use crate::pattern::{self, Pattern, Rgba, Scene};
 
 #[derive(Clone, Debug, Serialize)]
@@ -243,8 +245,36 @@ pub struct Outcome {
     pub alpha_psnr_db: Vec<f64>,
     /// (seconds since the first push, latency ms), at most 1000 points.
     pub latency_series: Vec<[f64; 2]>,
+    pub audio: AudioOutcome,
     pub checks: Vec<Check>,
     pub error: Option<String>,
+}
+
+/// The audio track, sent alongside the video (see `audio`).
+#[derive(Debug, Default, Serialize)]
+pub struct AudioOutcome {
+    pub sent: u64,
+    pub received: u64,
+    /// Packets sent but never handed to the sink.
+    pub missing: u64,
+    pub out_of_order: u64,
+    pub repeated: u64,
+    /// Packets with any sample, the rate or the shape changed.
+    pub damaged: u64,
+    pub unreadable: u64,
+    /// Push to hand-off to the sink, same process clock.
+    pub latency_ms: Percentiles,
+    /// Largest step between consecutive packets' timestamps, after mapping
+    /// to the receiver's clock, beyond the packets' own spacing. OBS hears
+    /// a step as a gap or overlap.
+    pub max_timestamp_step_ms: f64,
+}
+
+struct AudioArrival {
+    received: Received,
+    /// Capture time mapped to the receiver's clock, and hand-off time.
+    timestamp_ns: u64,
+    at_ns: u64,
 }
 
 struct Arrival {
@@ -256,6 +286,7 @@ struct Arrival {
 #[derive(Default)]
 struct SinkState {
     arrivals: Vec<Arrival>,
+    audio: Vec<AudioArrival>,
     /// Indices to keep a copy of; the first frame at or after each.
     wanted: Vec<u32>,
     samples: Vec<(u32, Rgba)>,
@@ -294,7 +325,15 @@ impl FrameSink for Sink {
         }
     }
 
-    fn audio(&self, _: &AudioFrame<'_>) {}
+    fn audio(&self, frame: &AudioFrame<'_>) {
+        let at_ns = engine::clock::now();
+        let received = audio::read(frame);
+        self.state.lock().unwrap().audio.push(AudioArrival {
+            received,
+            timestamp_ns: frame.timestamp_ns,
+            at_ns,
+        });
+    }
 
     fn clear(&self) {}
 
@@ -387,7 +426,7 @@ fn run_inner(
             codec: Codec::Jpeg,
             quality: scenario.quality,
             has_video: true,
-            audio_tracks: 0,
+            audio_tracks: 1,
         },
         discovery,
         |_| {},
@@ -438,17 +477,24 @@ fn run_inner(
     let interval = Duration::from_secs_f64(1.0 / f64::from(scenario.fps));
     let cpu_start = cpu_seconds();
     let start = Instant::now();
+    let t0 = engine::clock::now();
     let mut push_ms = Vec::with_capacity(total as usize);
-    for index in 0..total {
-        let due = start + interval * index as u32;
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+    let audio_stop = AtomicBool::new(false);
+    let audio_pushed = std::thread::scope(|scope| {
+        let audio = scope.spawn(|| audio::send(&sender, start, t0, &audio_stop));
+        for index in 0..total {
+            let due = start + interval * index as u32;
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let frame = pattern.frame(index);
+            let pushed = Instant::now();
+            sender.push_video(&frame, engine::clock::now(), &color());
+            push_ms.push(pushed.elapsed().as_secs_f64() * 1e3);
         }
-        let frame = pattern.frame(index);
-        let pushed = Instant::now();
-        sender.push_video(&frame, engine::clock::now(), &color());
-        push_ms.push(pushed.elapsed().as_secs_f64() * 1e3);
-    }
+        audio_stop.store(true, Ordering::Release);
+        audio.join().expect("audio thread")
+    });
     let elapsed = start.elapsed().as_secs_f64();
     // Let the last frames arrive.
     std::thread::sleep(Duration::from_millis(500));
@@ -508,6 +554,8 @@ fn run_inner(
             .collect();
     }
 
+    measure_audio(&state.audio, &audio_pushed, &mut outcome.audio);
+
     let samples: Vec<Sample> = state
         .samples
         .into_iter()
@@ -525,6 +573,54 @@ fn run_inner(
         }
     }
     Ok(samples)
+}
+
+/// `pushed[n]` is when packet `n` was pushed.
+fn measure_audio(arrivals: &[AudioArrival], pushed: &[u64], o: &mut AudioOutcome) {
+    o.sent = pushed.len() as u64;
+    o.received = arrivals.len() as u64;
+    let mut seen = vec![false; o.sent as usize];
+    let mut highest: Option<u64> = None;
+    let mut previous: Option<(u64, u64)> = None;
+    let mut latency = Vec::with_capacity(arrivals.len());
+    for arrival in arrivals {
+        let n = match arrival.received {
+            Received::Intact(n) => n,
+            Received::Damaged(n) => {
+                o.damaged += 1;
+                n
+            }
+            Received::Unreadable => {
+                o.unreadable += 1;
+                continue;
+            }
+        };
+        match seen.get_mut(n as usize) {
+            Some(true) => o.repeated += 1,
+            Some(slot) => *slot = true,
+            None => {
+                o.unreadable += 1;
+                continue;
+            }
+        }
+        latency.push(arrival.at_ns.saturating_sub(pushed[n as usize]) as f64 / 1e6);
+        if highest.is_some_and(|h| n < h) {
+            o.out_of_order += 1;
+        }
+        highest = highest.max(Some(n));
+        // How far this packet's mapped timestamp moved against the
+        // previous one, beyond the spacing their capture times had.
+        if let Some((pn, pts)) = previous
+            && n > pn
+        {
+            let spacing = (audio::offset_ns(n) - audio::offset_ns(pn)) as f64;
+            let step = arrival.timestamp_ns as f64 - pts as f64 - spacing;
+            o.max_timestamp_step_ms = o.max_timestamp_step_ms.max(step.abs() / 1e6);
+        }
+        previous = Some((n, arrival.timestamp_ns));
+    }
+    o.missing = seen.iter().filter(|s| !**s).count() as u64;
+    o.latency_ms = Percentiles::of(latency);
 }
 
 /// PSNR of RGB and of alpha, in dB (99 for identical).
@@ -613,6 +709,33 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
         "frames arrive in order, once",
         o.out_of_order == 0 && o.repeated == 0,
         format!("{} out of order, {} repeated", o.out_of_order, o.repeated),
+    );
+    let a = &o.audio;
+    check(
+        "audio arrives complete, in order and sample-exact",
+        a.sent > 0
+            && a.missing == 0
+            && a.out_of_order == 0
+            && a.repeated == 0
+            && a.damaged == 0
+            && a.unreadable == 0,
+        format!(
+            "{} of {} packets; {} missing, {} out of order, {} repeated, {} damaged, {} unreadable",
+            a.received, a.sent, a.missing, a.out_of_order, a.repeated, a.damaged, a.unreadable
+        ),
+    );
+    check(
+        "audio timestamps step under 1 ms",
+        a.max_timestamp_step_ms < 1.0,
+        format!("largest step {:.3} ms", a.max_timestamp_step_ms),
+    );
+    check(
+        "audio latency p95 under 50 ms",
+        a.latency_ms.p95 < 50.0,
+        format!(
+            "p50 {:.1} / p95 {:.1} ms",
+            a.latency_ms.p50, a.latency_ms.p95
+        ),
     );
     check(
         "every frame's stamp is readable",

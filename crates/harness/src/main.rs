@@ -19,6 +19,7 @@
 //! Output: `<dir>/index.html`, `report.json`, `summary.md` and frame PNGs.
 //! With `GITHUB_STEP_SUMMARY` set, the summary is appended to the job page.
 
+mod audio;
 mod pattern;
 mod report;
 mod scenario;
@@ -210,13 +211,14 @@ fn main() -> ExitCode {
             .unwrap_or_default();
         let passed = outcome.checks.iter().all(|c| c.ok);
         eprintln!(
-            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing",
+            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing; audio {}",
             s.name,
             if passed { "pass" } else { "FAIL" },
             outcome.fps_received,
             outcome.latency_ms.p50,
             outcome.latency_ms.p95,
-            outcome.missing
+            outcome.missing,
+            report::audio_summary(&outcome.audio),
         );
         results.push(report::ScenarioReport {
             scenario: s.clone(),
