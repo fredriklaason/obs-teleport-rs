@@ -109,6 +109,12 @@ impl View {
         (ovi.output_width, ovi.output_height) = (width, height);
         if let Some(format) = format {
             ovi.output_format = format.to_raw();
+            // OBS copies an RGB mix out as rendered, 0..255; the range
+            // setting only steers its YUV conversion. Left at OBS's default
+            // (partial), receivers would stretch 16..235 to 0..255.
+            if !format.is_yuv() {
+                ovi.range = sys::VIDEO_RANGE_FULL;
+            }
         }
         // SAFETY: valid view and info; OBS copies the info.
         let video = NonNull::new(unsafe { sys::obs_view_add2(self.raw.as_ptr(), &mut ovi) })
