@@ -1,30 +1,28 @@
 # Changelog
 
-## Unreleased
-
-- H.264/HEVC receive works on OBS 33, which ships FFmpeg 8. The plugin
-  accepted only FFmpeg 7 (OBS 32), so on OBS 33 a receiver fell back to
-  JPEG. FFmpeg 7 and 8 share one set of bindings, and the build checks that
-  everything the decoder uses is the same in both.
-
-- `cargo harness`: streams a scrolling test card through the real sender and
-  receiver over localhost in five scenarios. It writes `index.html` (charts
-  and sampled frames with difference heat maps), `report.json` and
-  `summary.md`, checks delivery, order, quality and latency bounds, and
-  compares speed against a baseline report. CI runs it on macOS and Linux
-  and uploads the report. See docs/HARNESS.md.
-- Fixed: a receiver that could not decode or show frames as fast as they
-  arrived built up seconds of delay, because it waited on its decoders and
-  socket buffers held the backlog. It now keeps reading and drops late
-  frames (H.264/HEVC to the next keyframe). In the `slow-receiver` harness
-  scenario, latency p95 went from 2.6 s to 65 ms.
-
 ## 1.0.0 (2026-12-09)
 
 First release. Every phase below is built and tested, and the
 release workflow installs and smokes each package. OBS's graphics paths (the
 program sender, the Any Source filter, hardware encoders) have not been run
 inside the OBS app or between two machines; please report problems.
+
+### Test harness, receiver backpressure and FFmpeg 8 (2026-12-09)
+
+- `cargo harness` streams a scrolling test card through the real sender and
+  receiver over localhost in five scenarios. It writes `index.html` (charts
+  and sampled frames with difference heat maps), `report.json` and
+  `summary.md`, checks delivery, order, quality and latency bounds, and
+  compares speed against a baseline report. CI runs it and uploads the
+  report. See docs/HARNESS.md.
+- A receiver that cannot decode or show frames as fast as they arrive drops
+  late frames (H.264/HEVC to the next keyframe) instead of building up
+  delay. Before, it waited on its decoders and socket buffers held seconds
+  of backlog: in the `slow-receiver` scenario, latency p95 went from 2.6 s
+  to 65 ms.
+- H.264/HEVC receive works on OBS 33, which ships FFmpeg 8, as well as on
+  OBS 32 with FFmpeg 7. Both share one set of bindings, and the build checks
+  that everything the decoder uses is the same in both.
 
 ### Fixes from the P5/P6 review (2026-12-09)
 
