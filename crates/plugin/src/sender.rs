@@ -20,7 +20,7 @@ pub const AUDIO_FILTER_ID: &CStr = c"obs-teleport-rs-audio-filter";
 const IDENTIFIER: &CStr = c"identifier";
 pub const QUALITY: &CStr = c"quality";
 const QUALITY_WARNING: &CStr = c"quality-warning";
-const ADVANCED: &CStr = c"advanced";
+pub const ADVANCED: &CStr = c"advanced";
 const PORT: &CStr = c"port";
 const INTERFACE: &CStr = c"interface";
 /// Stable sender id, generated once and kept in the settings.
@@ -95,6 +95,7 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
                     property.set_visible(settings.bool(ADVANCED));
                 }
             }
+            crate::encoding::show_codec_settings(props, settings);
             true
         });
     props

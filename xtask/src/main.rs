@@ -912,6 +912,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             .map(|(_, l)| l.as_str())
             .collect();
         let rate_control = setting("rate_control:");
+        // The plugin's default Keyframe Interval reaches the encoder.
+        let keyint = setting("keyint:");
         let status = counter.status.lock().unwrap().clone();
         if !encoder("session created with hardware encoding") {
             return Err(format!(
@@ -923,14 +925,20 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 "VideoToolbox rate control {rate_control:?}, warnings {warnings:?}"
             ));
         }
+        if keyint.as_deref() != Some("2 (s)") {
+            return Err(format!(
+                "VideoToolbox keyframe interval {keyint:?}, expected the default 2 s"
+            ));
+        }
         if frames == 0 {
             return Err(format!(
                 "no H.264 frame decoded; receiver status {status:?}"
             ));
         }
         Ok(format!(
-            "{NAME}: hardware session, rate control CBR at {}, {} encoder, {frames} frames decoded",
+            "{NAME}: hardware session, rate control CBR at {}, keyframe every {}, {} encoder, {frames} frames decoded",
             setting("bitrate:").unwrap_or_default(),
+            keyint.unwrap_or_default(),
             setting("vt_encoder_id").unwrap_or_default(),
         ))
     }
