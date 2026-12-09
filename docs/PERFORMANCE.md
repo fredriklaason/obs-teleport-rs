@@ -75,6 +75,16 @@ is 9 ms. No JPEG change measured here takes off more than about 1 ms, so
 the 4 ms goal on gigabit rests on the hardware road. With JPEG it is in
 reach only on a faster link: about 5.6 ms p50 on 2.5 GbE today.
 
+Hardware road, measured on 2026-12-09: no VideoToolbox option moves
+Apple's encoder (6.7 ms H.264, 7.4 ms HEVC per 1440p frame), and OBS's
+own VideoToolbox plugin cannot ask for its real-time or low-latency modes.
+What moved p95 was keyframes: a 1440p keyframe takes 25–35 ms on gigabit.
+With the new 2 s default, HEVC measures 9.2 / 10.6 ms p50 / p95 and H.264
+9.0 / 16.5 ms over gigabit (from 9.5 / 12.7 and 9.4 / 25.5 ms at 1 s).
+Apple's encoder cannot reach 4 ms. NVIDIA's (NVENC) is the open question:
+`h264-nvenc-game-1440p60` and `hevc-nvenc-game-1440p60` are ready, with
+steps for a Windows PC in HARNESS.md.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
@@ -135,9 +145,9 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   nothing; detail does (foliage, grain, particles, HUD text). The game scene
   pans 22 px per frame, off the 8-pixel block grid, so no two frames
   match, and is busier than the card. H.264/HEVC are where motion costs
-  bits; their defaults (no B-frames, zero-latency tune, keyframe every
-  second, constant bitrate) already suit games, and the harness cannot
-  measure them (they need OBS's encoders).
+  bits; their defaults (no B-frames, zero-latency tune, constant bitrate)
+  already suit games. At the time the harness could not measure them; it
+  now stands in FFmpeg's encoders (see the 1440p section).
 - **A game that uses every core.** With all 18 cores kept busy
   (`--load 16` to `--load 24`), nothing was lost, and strips still halve
   the median against whole-frame coding (game scene p50 4.7 vs 13.0 ms).
@@ -172,7 +182,7 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   move latency is keyframe size on the wire: a 1440p keyframe takes 25 to
   35 ms on gigabit, so keyframes every second put H.264's p95 at 26.5 ms.
   Every 4 s: 12.0 ms (10 s: 11.4 ms), with PSNR up 4 dB at the same cap;
-  HEVC 13.1 → 10.2 ms. The plugin keeps 1 s: at 100 Mbps CBR a 4 s group
+  HEVC 13.1 → 10.2 ms. 4 s is not the default: at 100 Mbps CBR a 4 s group
   of pictures (about 50 MB) overflows the sender's 32 MB cache for late
   joiners and recovery, who would then wait up to 4 s for a picture.
   Lowering the bitrate or forcing a keyframe on a receiver's request would

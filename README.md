@@ -51,7 +51,7 @@ and does not connect to the original plugin.
 JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
 (18 cores, one kept busy as OBS's rendering would). Latency runs from the
 frame entering the sender to the decoded frame reaching OBS on the
-receiver. CPU is both ends together, in % of one core.
+receiver. CPU is both ends together, in % of one core (the harness report shows % of the whole machine; ×18 here).
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
@@ -79,7 +79,9 @@ On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
 (about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
 `--link 940` the harness measures 7.0 and 11.0 ms p50 end to end. 4K60 at
 quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
-or use HEVC. Every number comes from `cargo harness`
+or use HEVC. HEVC from Apple's hardware encoder at 1440p60 measures
+9.2 / 10.6 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
+encoder's own time. Every number comes from `cargo harness`
 ([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 

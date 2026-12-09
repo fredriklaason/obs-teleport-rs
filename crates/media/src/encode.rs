@@ -107,7 +107,8 @@ impl VideoEncoder {
                     ctx.rc_max_rate = config.bitrate_bps;
                     ctx.rc_buffer_size =
                         (config.bitrate_bps / i64::from(config.fps.max(1))) as c_int;
-                    ctx.gop_size = config.fps as c_int;
+                    // A keyframe every 2 s, the plugin's default Keyframe Interval.
+                    ctx.gop_size = 2 * config.fps as c_int;
                     ctx.max_b_frames = 0;
                     // Limited range, as OBS sends it (BT.709 limited).
                     ctx.color_range = AVCOL_RANGE_MPEG;

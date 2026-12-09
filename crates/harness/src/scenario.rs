@@ -41,7 +41,8 @@ pub struct Scenario {
 }
 
 /// An FFmpeg encoder standing in for OBS's, with the plugin's settings:
-/// constant bitrate, a keyframe a second, no B-frames.
+/// constant bitrate, a keyframe every 2 s (the default Keyframe Interval),
+/// no B-frames.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Encoder {
     /// FFmpeg's name, like `h264_videotoolbox`.

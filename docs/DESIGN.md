@@ -201,8 +201,9 @@ receiver plays one (its choice, else the lowest sent).
 - **Encoder choice.** The sender picks from available OBS encoder ids in
   preference order, with an override dropdown: NVENC HEVC/H.264 (texture), AMF,
   QSV, VideoToolbox, x264 as last resort. Low-latency settings are forced per
-  encoder id: no B-frames, CBR at the chosen bitrate (default 100 Mbps), keyframe
-  interval 1 s, ultra-low-latency tune where offered. The table of settings keys
+  encoder id: no B-frames, CBR at the chosen bitrate (default 100 Mbps), the
+  Keyframe Interval setting (1, 2 or 4 s; default 2 s), ultra-low-latency tune
+  where offered. The table of settings keys
   per encoder id lives in one module (`plugin::encoding`), checked against OBS
   32.0.4 source. Every encoder also gets `repeat_headers`, so each keyframe
   carries its parameter sets. VideoToolbox has no latency setting and does CBR
@@ -213,11 +214,12 @@ receiver plays one (its choice, else the lowest sent).
   when FFmpeg loads, so a receiver without FFmpeg says so instead of failing
   mid-stream.
 - **Keyframes for late joiners.** OBS has no public "force keyframe" call. The
-  sender keeps a **GOP cache**: every packet since the last keyframe (≤ 1 s,
-  ~13 MB at 100 Mbps; dropped above 32 MiB). A new receiver gets the cache first, decodes it without
+  sender keeps a **GOP cache**: every packet since the last keyframe (≤ 2 s by
+  default, ~25 MB at 100 Mbps; dropped above 32 MiB, so at 4 s and above
+  about 65 Mbps a joiner waits for the next keyframe). A new receiver gets the cache first, decodes it without
   display and starts at the live frame. `KeyframeRequest` after a decode error is
-  answered by resending the cache. A one-second wait is the fallback if the cache
-  is unavailable.
+  answered by resending the cache. Waiting for the next keyframe is the fallback if
+  the cache is unavailable.
 - **Decode (as built).** FFmpeg 7 (`avcodec` 61, `avutil` 59, OBS 32) or
   FFmpeg 8 (62, 60, OBS 33) loaded at runtime: inside OBS from the libraries
   OBS ships, outside it from OBS.app or Homebrew's `ffmpeg@7`/`ffmpeg@8`. One
