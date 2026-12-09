@@ -12,12 +12,46 @@ What it does:
 
 - Sends JPEG, HEVC or H.264 video. HEVC and H.264 use OBS's hardware
   encoders and decode through the FFmpeg that OBS ships.
-- Encrypts with a pairing code by default.
+- Encrypts with a pairing code when you choose Paired mode.
 - Times frames with synced clocks and shows the measured latency.
 - Keeps transparency with JPEG, for overlays.
 - Sends extra canvases and up to six audio tracks from the program.
 
 It has not yet been tested between two machines; see [Status](#status).
+
+## Performance
+
+JPEG, quality 90, sender and receiver over localhost on an Apple M5 Pro
+(18 cores, one kept busy as OBS's rendering would). Latency runs from the
+frame entering the sender to the decoded frame reaching OBS on the
+receiver. CPU is both ends together, in % of one core.
+
+| Stream | Latency p50 / p95 | Bitrate | CPU |
+|---|---|---|---|
+| 1080p60, game-like scene in a fast pan | **1.6 / 1.8 ms** | 161 Mbit/s | 58 % |
+| 1080p60, test card | 1.3 / 1.6 ms | 135 Mbit/s | 44 % |
+| 1080p60, encrypted (Paired) | 1.6 / 1.8 ms | 139 Mbit/s | 48 % |
+| 4K60, game-like scene | **3.8 / 4.2 ms** | 499 Mbit/s | 185 % |
+| 720p60 overlay with transparency | 1.8 / 2.0 ms | 165 Mbit/s | 55 % |
+
+- **5× lower latency than 1.0.0** at 1080p60 (p95 8.0 → 1.6 ms) and 6.5×
+  at 4K60 (28.6 → 4.4 ms). Each frame is coded in up to 16 strips at once
+  and stitched into one standard JPEG, so 1.0.0 receivers still decode it.
+- **No frame lost in 10 minutes**: 36,000 of 36,000 1080p60 frames
+  arrived, in order, none repeated.
+- **Busy machines**: with every core loaded, as under a game, 1080p60
+  p95 stays at 10–15 ms and nothing is dropped. On a 4-vCPU Linux CI
+  runner, 1080p60 p95 is 5–6 ms.
+- **Bounded memory**: a sender holds at most four raw frames (12 MB at
+  1080p) plus 500 ms of encoded video per receiver; a receiver decodes
+  into one reused frame. A slow receiver drops frames instead of queueing.
+- **Picture quality**: 35.8 dB PSNR on the game scene at quality 90 (the
+  default), 42.9 dB for overlay alpha.
+
+On a real LAN, add wire time: a 1080p frame is about 300 KB, 2.5 ms on
+gigabit Ethernet. Every number comes from `cargo harness`
+([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Install
 
