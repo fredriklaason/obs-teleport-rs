@@ -338,6 +338,9 @@ struct Job {
     data: Vec<u8>,
     /// JPEG only: greyscale alpha, empty for none.
     alpha: Vec<u8>,
+    /// H.264/HEVC only, no picture: open the decoder for this stream now,
+    /// so the first keyframe does not wait for it.
+    warm_up: bool,
 }
 
 impl Job {
@@ -742,13 +745,18 @@ fn read_messages(
     // H.264/HEVC after a drop: later frames reference the dropped one, so
     // drop until the next keyframe.
     let mut skip_to_keyframe = false;
+    // The handshake may already have described the stream.
+    warm_up_decoder(shared, decoders, generation);
     loop {
         let message = match proto::read_message(stream).map_err(read_error)? {
             Some(message) => message,
             None => return Ok(()),
         };
         match message {
-            Message::StreamInfo(info) => shared.set_stream_info(info),
+            Message::StreamInfo(info) => {
+                shared.set_stream_info(info);
+                warm_up_decoder(shared, decoders, generation);
+            }
             Message::Video(video) => {
                 let arrived = clock::now();
                 if !video.catch_up {
@@ -781,6 +789,7 @@ fn read_messages(
                     catch_up: video.catch_up,
                     data: video.data,
                     alpha: video.alpha,
+                    warm_up: false,
                 };
                 // Never wait for busy decoders: drop here and keep reading, so
                 // video does not pile up in socket buffers and the sender's
@@ -1161,6 +1170,32 @@ struct OpenDecoder {
 /// current group of pictures.
 /// Decodes H.264/HEVC packets in order and shows each picture as soon as it
 /// is out.
+/// Asks the H.264/HEVC decoder to open for the stream as described, before
+/// its first packet: a hardware decoder can take a few hundred milliseconds
+/// to open (about 230 ms for NVDEC through VA-API).
+fn warm_up_decoder(shared: &Shared, decoders: &Decoders, generation: u64) {
+    let (codec, extradata) = {
+        let stream = lock(&shared.stream);
+        (stream.codec, stream.extradata.clone())
+    };
+    if !matches!(codec, Codec::H264 | Codec::Hevc) {
+        return;
+    }
+    // A full queue means the decoder is already busy with this stream.
+    let _ = decoders.stream.try_send(Job {
+        generation,
+        timestamp_ns: 0,
+        arrived: clock::now(),
+        codec,
+        extradata,
+        keyframe: false,
+        catch_up: true,
+        data: Vec::new(),
+        alpha: Vec::new(),
+        warm_up: true,
+    });
+}
+
 fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     let mut open: Option<OpenDecoder> = None;
     let mut awaiting_keyframe = true;
@@ -1179,6 +1214,18 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                     && o.codec == job.codec
                     && o.extradata == job.extradata
             });
+            if job.warm_up {
+                if !reusable {
+                    // Close the old decoder before opening the next.
+                    drop(open.take());
+                    awaiting_keyframe = true;
+                    open = open_decoder(shared, &job);
+                    failed_open = open
+                        .is_none()
+                        .then(|| (job.generation, job.codec, job.extradata.clone()));
+                }
+                continue;
+            }
             if !reusable {
                 open = None;
                 awaiting_keyframe = true;
