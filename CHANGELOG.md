@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.1.2 (2026-12-09)
 
+- The receiver's clock settles within a second of connecting. The first
+  clock exchange sets the starting offset, and on a busy sender it could be
+  several milliseconds off; at the normal 1 ms/s correction, frames were
+  timed late and the latency readout showed about 0 ms for up to 10 s after
+  each connect. While the first 8 s of exchanges come in, the offset may
+  now move 20 ms/s (0.33 ms per 60 fps frame, so timestamps still only move
+  forward), then 1 ms/s as before.
 - Audio is checked end to end. The receiver's log line and session summary
   count audio gaps (lost or re-timed packets) and say when a stream has no
   audio. Every harness scenario now sends OBS-format audio and checks each
