@@ -1,0 +1,313 @@
+mod common;
+
+use common::{
+    decoded_alpha, decoded_format, decoded_samples, expected_alpha, expected_samples, gradient,
+    psnr, solid_rgb,
+};
+use media::jpeg::{Decoder, Encoder, Error};
+use media::{FrameRef, OwnedFrame, PixelFormat, Plane};
+
+const QUALITY: u8 = 90;
+const MIN_PSNR_DB: f64 = 35.0;
+
+/// Encodes and decodes a gradient in every format with one encoder and one
+/// decoder, and checks each result against the source by PSNR.
+fn assert_round_trips(width: u32, height: u32, padding: usize) {
+    let mut encoder = Encoder::new().unwrap();
+    let mut decoder = Decoder::new().unwrap();
+    let mut jpeg = Vec::new();
+    let mut decoded = OwnedFrame::new();
+    for format in PixelFormat::ALL.into_iter().filter(|f| f.bits() == 8) {
+        let source = gradient(format, width, height, padding);
+        encoder.encode(&source.frame(), QUALITY, &mut jpeg).unwrap();
+        decoder.decode(&jpeg, &mut decoded).unwrap();
+
+        assert_eq!(decoded.format(), Some(decoded_format(format)), "{format:?}");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (width, height),
+            "{format:?}"
+        );
+        let db = psnr(&expected_samples(&source), &decoded_samples(&decoded));
+        println!(
+            "{width}x{height} padding {padding}: {format:?} {db:.1} dB, {} bytes",
+            jpeg.len()
+        );
+        assert!(db >= MIN_PSNR_DB, "{format:?}: {db:.1} dB");
+    }
+}
+
+#[test]
+fn every_format_survives_a_round_trip() {
+    assert_round_trips(64, 48, 0);
+}
+
+#[test]
+fn row_padding_does_not_leak_into_the_image() {
+    assert_round_trips(64, 48, 32);
+}
+
+#[test]
+fn odd_width_and_height_survive_a_round_trip() {
+    assert_round_trips(33, 17, 0);
+    assert_round_trips(33, 17, 7);
+}
+
+#[test]
+fn bgr3_keeps_red_red() {
+    let source = solid_rgb(PixelFormat::Bgr3, 16, 16, [255, 0, 0]);
+    let mut jpeg = Vec::new();
+    Encoder::new()
+        .unwrap()
+        .encode(&source.frame(), QUALITY, &mut jpeg)
+        .unwrap();
+    let mut decoded = OwnedFrame::new();
+    Decoder::new().unwrap().decode(&jpeg, &mut decoded).unwrap();
+
+    let plane = decoded.plane(0).unwrap();
+    let [b, g, r] = [plane.data[0], plane.data[1], plane.data[2]];
+    assert!(
+        r >= 250 && g <= 5 && b <= 5,
+        "BGRX pixel is b={b} g={g} r={r}"
+    );
+}
+
+#[test]
+fn encoder_rejects_quality_outside_1_to_100() {
+    let source = gradient(PixelFormat::I420, 16, 16, 0);
+    let mut encoder = Encoder::new().unwrap();
+    let mut jpeg = Vec::new();
+    for quality in [0, 101] {
+        let result = encoder.encode(&source.frame(), quality, &mut jpeg);
+        assert_eq!(result, Err(Error::InvalidQuality(quality)));
+    }
+}
+
+#[test]
+fn encoder_rejects_a_linesize_beyond_libjpeg_turbo_range() {
+    // One row, so the plane only needs row_bytes despite the huge linesize.
+    let data = [128u8; 1];
+    let linesize = 1usize << 31;
+    let planes = [
+        Plane {
+            data: &data,
+            linesize,
+        },
+        Plane {
+            data: &data,
+            linesize,
+        },
+        Plane {
+            data: &data,
+            linesize,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I444, 1, 1, &planes).unwrap();
+    let result = Encoder::new()
+        .unwrap()
+        .encode(&frame, QUALITY, &mut Vec::new());
+    assert_eq!(result, Err(Error::LinesizeTooLarge { plane: 0, linesize }));
+}
+
+fn valid_jpeg() -> Vec<u8> {
+    let source = gradient(PixelFormat::I420, 64, 48, 0);
+    let mut jpeg = Vec::new();
+    Encoder::new()
+        .unwrap()
+        .encode(&source.frame(), QUALITY, &mut jpeg)
+        .unwrap();
+    jpeg
+}
+
+#[test]
+fn decoder_rejects_truncated_jpeg() {
+    let jpeg = valid_jpeg();
+    let mut decoder = Decoder::new().unwrap();
+    let mut out = OwnedFrame::new();
+    for len in [0, 2, 20, jpeg.len() / 2, jpeg.len() - 2] {
+        let result = decoder.decode(&jpeg[..len], &mut out);
+        assert!(
+            matches!(result, Err(Error::Codec(_))),
+            "{len} bytes: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn decoder_rejects_garbage_bytes() {
+    let garbage: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let result = Decoder::new()
+        .unwrap()
+        .decode(&garbage, &mut OwnedFrame::new());
+    assert!(matches!(result, Err(Error::Codec(_))), "{result:?}");
+}
+
+#[test]
+fn decoder_rejects_dimensions_over_16384_before_allocating() {
+    let mut jpeg = valid_jpeg();
+    // Baseline SOF0 segment: FF C0, length (2), precision (1), height (2), width (2).
+    let sof = jpeg
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC0])
+        .expect("SOF0 marker");
+    jpeg[sof + 7..sof + 9].copy_from_slice(&20_000u16.to_be_bytes());
+
+    let mut out = OwnedFrame::new();
+    let result = Decoder::new().unwrap().decode(&jpeg, &mut out);
+    assert_eq!(
+        result,
+        Err(Error::InvalidDimensions {
+            width: 20_000,
+            height: 48
+        })
+    );
+    assert!(out.as_frame_ref().is_none());
+}
+
+#[test]
+fn decoder_rejects_more_pixels_than_8k_before_allocating() {
+    let mut jpeg = valid_jpeg();
+    let sof = jpeg
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC0])
+        .expect("SOF0 marker");
+    // Each side is within 16384, but together far beyond any real frame.
+    jpeg[sof + 5..sof + 7].copy_from_slice(&16_384u16.to_be_bytes());
+    jpeg[sof + 7..sof + 9].copy_from_slice(&16_384u16.to_be_bytes());
+
+    let mut out = OwnedFrame::new();
+    let result = Decoder::new().unwrap().decode(&jpeg, &mut out);
+    assert_eq!(
+        result,
+        Err(Error::TooManyPixels {
+            width: 16_384,
+            height: 16_384
+        })
+    );
+    assert!(out.as_frame_ref().is_none());
+}
+
+#[test]
+fn decoder_survives_corrupted_bytes_and_decodes_the_next_valid_jpeg() {
+    let jpeg = valid_jpeg();
+    let mut decoder = Decoder::new().unwrap();
+    let mut out = OwnedFrame::new();
+    for position in (0..jpeg.len()).step_by(7) {
+        for value in [0x00, 0xFF, 0x5A] {
+            let mut corrupt = jpeg.clone();
+            corrupt[position] = value;
+            // Must return, not panic or crash.
+            let _ = decoder.decode(&corrupt, &mut out);
+        }
+    }
+    decoder
+        .decode(&jpeg, &mut out)
+        .expect("decoder still works after errors");
+}
+
+#[test]
+fn ten_bit_formats_are_refused_rather_than_misencoded() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut jpeg = Vec::new();
+    for format in [PixelFormat::P010, PixelFormat::I010] {
+        let source = gradient(format, 16, 16, 0);
+        assert!(matches!(
+            encoder.encode(&source.frame(), QUALITY, &mut jpeg),
+            Err(media::jpeg::Error::UnsupportedFormat(f)) if f == format
+        ));
+    }
+}
+
+#[test]
+fn alpha_survives_a_round_trip_in_every_format_that_has_it() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut decoder = Decoder::new().unwrap();
+    let (mut colour, mut alpha) = (Vec::new(), Vec::new());
+    let mut decoded = OwnedFrame::new();
+    for (width, height, padding) in [(64, 48, 0), (33, 17, 7)] {
+        for format in PixelFormat::ALL.into_iter().filter(|f| f.has_alpha()) {
+            let source = gradient(format, width, height, padding);
+            encoder
+                .encode(&source.frame(), QUALITY, &mut colour)
+                .unwrap();
+            assert!(
+                encoder
+                    .encode_alpha(&source.frame(), QUALITY, &mut alpha)
+                    .unwrap(),
+                "{format:?}: alpha was not encoded"
+            );
+            decoder.decode(&colour, &mut decoded).unwrap();
+            decoder.decode_alpha(&alpha, &mut decoded).unwrap();
+
+            let expected_format = decoded_format(format).with_alpha();
+            assert_eq!(decoded.format(), expected_format, "{format:?}");
+            let colour_db = psnr(&expected_samples(&source), &decoded_samples(&decoded));
+            let alpha_db = psnr(&expected_alpha(&source), &decoded_alpha(&decoded));
+            println!(
+                "{width}x{height}: {format:?} colour {colour_db:.1} dB, alpha {alpha_db:.1} dB, {} alpha bytes",
+                alpha.len()
+            );
+            assert!(
+                colour_db >= MIN_PSNR_DB,
+                "{format:?}: colour {colour_db:.1} dB"
+            );
+            assert!(
+                alpha_db >= MIN_PSNR_DB,
+                "{format:?}: alpha {alpha_db:.1} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_opaque_frame_sends_no_alpha() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut alpha = vec![7];
+    let mut source = gradient(PixelFormat::Yuva, 32, 16, 3);
+    for (i, byte) in source.planes[3].iter_mut().enumerate() {
+        // Padding stays garbage: only image samples count.
+        if i % source.linesizes[3] < 32 {
+            *byte = 255;
+        }
+    }
+    assert!(
+        !encoder
+            .encode_alpha(&source.frame(), QUALITY, &mut alpha)
+            .unwrap()
+    );
+    let i420 = gradient(PixelFormat::I420, 32, 16, 0);
+    assert!(
+        !encoder
+            .encode_alpha(&i420.frame(), QUALITY, &mut alpha)
+            .unwrap()
+    );
+    assert_eq!(alpha, [7], "nothing was written");
+}
+
+#[test]
+fn alpha_of_another_size_is_refused_and_the_colour_kept() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut decoder = Decoder::new().unwrap();
+    let (mut colour, mut alpha) = (Vec::new(), Vec::new());
+    let small = gradient(PixelFormat::I40a, 16, 16, 0);
+    encoder
+        .encode_alpha(&small.frame(), QUALITY, &mut alpha)
+        .unwrap();
+    let big = gradient(PixelFormat::I420, 32, 16, 0);
+    encoder.encode(&big.frame(), QUALITY, &mut colour).unwrap();
+    let mut decoded = OwnedFrame::new();
+    decoder.decode(&colour, &mut decoded).unwrap();
+
+    assert_eq!(
+        decoder.decode_alpha(&alpha, &mut decoded),
+        Err(Error::AlphaMismatch)
+    );
+    assert_eq!(decoded.format(), Some(PixelFormat::I420));
+    // A colour JPEG is not alpha either.
+    assert_eq!(
+        decoder.decode_alpha(&colour, &mut decoded),
+        Err(Error::AlphaMismatch)
+    );
+}

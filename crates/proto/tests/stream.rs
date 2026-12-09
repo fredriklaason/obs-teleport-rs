@@ -1,0 +1,225 @@
+//! Reading and writing message streams through the public API.
+
+mod support;
+
+use std::io;
+
+use proto::{
+    Audio, Bye, ByeReason, Codec, EncodeError, Hello, Message, ReadError, StreamInfo, Video,
+    encode, limits, read_message, write_message,
+};
+
+#[test]
+fn every_message_type_round_trips_in_order_and_ends_with_clean_eof() {
+    let mut messages: Vec<Message> = support::golden_messages()
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    messages.extend([
+        Message::Hello(Hello {
+            protocol: 7,
+            plugin_version: String::new(),
+            id: "ünïcode-id".into(),
+            name: "Name with spaces".into(),
+            codecs: vec![Codec::Unknown(200), Codec::Jpeg],
+            auth: proto::announce::Auth::Open,
+        }),
+        Message::StreamInfo(StreamInfo {
+            codec: Codec::Unknown(9),
+            video: None,
+            audio_tracks: 0,
+        }),
+        Message::Video(Video {
+            timestamp_ns: u64::MAX,
+            keyframe: false,
+            catch_up: false,
+            data: Vec::new(),
+            alpha: Vec::new(),
+        }),
+        Message::Audio(Audio {
+            timestamp_ns: 0,
+            track: 2,
+            sample_rate: 44_100,
+            channels: 0,
+            frames: 0,
+            data: Vec::new(),
+        }),
+        Message::Bye(Bye {
+            reason: ByeReason::Other(999),
+        }),
+    ]);
+
+    let mut stream = Vec::new();
+    for message in &messages {
+        write_message(&mut stream, message).unwrap();
+    }
+
+    let mut reader = stream.as_slice();
+    for message in &messages {
+        assert_eq!(read_message(&mut reader).unwrap().as_ref(), Some(message));
+    }
+    assert!(read_message(&mut reader).unwrap().is_none());
+}
+
+#[test]
+fn unknown_message_type_between_known_ones_is_skipped() {
+    let mut stream = support::encoded(&support::hello());
+    stream.extend(support::frame(0x7abc, 5, b"later"));
+    stream.extend(support::encoded(&support::audio()));
+
+    let mut reader = stream.as_slice();
+    assert_eq!(read_message(&mut reader).unwrap(), Some(support::hello()));
+    assert_eq!(read_message(&mut reader).unwrap(), Some(support::audio()));
+    assert!(read_message(&mut reader).unwrap().is_none());
+}
+
+#[test]
+fn empty_stream_is_clean_eof() {
+    assert!(read_message(&mut io::empty()).unwrap().is_none());
+}
+
+#[test]
+fn stream_ending_inside_a_header_is_truncated() {
+    let bytes = support::encoded(&support::hello());
+    let result = read_message(&mut &bytes[..5]);
+    assert!(matches!(result, Err(ReadError::Truncated)), "{result:?}");
+}
+
+#[test]
+fn stream_ending_inside_a_payload_is_truncated() {
+    let bytes = support::encoded(&support::video(vec![7; 100]));
+    let result = read_message(&mut &bytes[..bytes.len() - 1]);
+    assert!(matches!(result, Err(ReadError::Truncated)), "{result:?}");
+}
+
+#[test]
+fn stream_ending_inside_a_skipped_unknown_message_is_truncated() {
+    let bytes = support::frame(0x7abc, 10, b"short");
+    let result = read_message(&mut bytes.as_slice());
+    assert!(matches!(result, Err(ReadError::Truncated)), "{result:?}");
+}
+
+#[test]
+fn audio_whose_data_disagrees_with_channels_times_frames_is_malformed() {
+    // Drop the last sample and shrink the header's length to match, so the
+    // frame is well formed but the audio shape claims one sample more.
+    let mut bytes = support::encoded(&support::audio());
+    bytes.truncate(bytes.len() - 4);
+    let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) - 4;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+
+    let result = read_message(&mut bytes.as_slice());
+    assert!(
+        matches!(result, Err(ReadError::Malformed { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn audio_whose_data_disagrees_with_its_shape_is_not_encoded() {
+    let audio = Message::Audio(Audio {
+        timestamp_ns: 0,
+        track: 2,
+        sample_rate: 48_000,
+        channels: 2,
+        frames: 3,
+        data: vec![0; 20],
+    });
+    let mut out = vec![1, 2, 3];
+    assert!(matches!(
+        encode(&audio, &mut out),
+        Err(EncodeError::Invalid(_))
+    ));
+    assert_eq!(
+        out,
+        [1, 2, 3],
+        "a failed encode leaves the buffer untouched"
+    );
+}
+
+#[test]
+fn video_over_the_limit_is_not_encoded() {
+    let video = support::video(vec![0; limits::VIDEO as usize]);
+    let mut out = Vec::new();
+    assert!(matches!(
+        encode(&video, &mut out),
+        Err(EncodeError::TooLarge { .. })
+    ));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn string_over_the_limit_is_not_encoded() {
+    let hello = Message::Hello(Hello {
+        protocol: 2,
+        plugin_version: String::new(),
+        id: String::new(),
+        name: "x".repeat(limits::STRING + 1),
+        codecs: Vec::new(),
+        auth: proto::announce::Auth::Open,
+    });
+    assert!(matches!(
+        encode(&hello, &mut Vec::new()),
+        Err(EncodeError::Invalid(_))
+    ));
+}
+
+#[test]
+fn write_message_reports_an_unencodable_message_as_invalid_input() {
+    let video = support::video(vec![0; limits::VIDEO as usize]);
+    let mut sink = Vec::new();
+    let err = write_message(&mut sink, &video).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(sink.is_empty());
+}
+
+#[test]
+fn a_sender_reads_only_a_hello_first_and_never_a_media_sized_payload() {
+    // A Video header announcing 60 MiB, within the video limit.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&(60u32 << 20).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    let mut cursor = std::io::Cursor::new(bytes);
+    assert!(matches!(
+        proto::read_hello(&mut cursor),
+        Err(proto::ReadError::Malformed { .. })
+    ));
+    assert_eq!(cursor.position(), 8, "read past the header");
+}
+
+#[test]
+fn audio_on_a_seventh_track_is_malformed_and_not_encoded() {
+    // Header (8 bytes), then timestamp (8), then the track.
+    let mut bytes = support::encoded(&support::audio());
+    bytes[16] = 6;
+    let result = read_message(&mut bytes.as_slice());
+    assert!(
+        matches!(result, Err(ReadError::Malformed { .. })),
+        "{result:?}"
+    );
+
+    let Message::Audio(mut audio) = support::audio() else {
+        unreachable!()
+    };
+    audio.track = 6;
+    assert!(matches!(
+        encode(&Message::Audio(audio), &mut Vec::new()),
+        Err(EncodeError::Invalid(_))
+    ));
+}
+
+#[test]
+fn video_whose_alpha_length_leaves_no_alpha_is_malformed() {
+    // Header (8), timestamp (8), flags, colour length: claim the colour JPEG
+    // takes the whole rest, leaving no alpha.
+    let mut bytes = support::encoded(&support::video_alpha());
+    let rest = (bytes.len() - 8 - 8 - 1 - 4) as u32;
+    bytes[17..21].copy_from_slice(&rest.to_le_bytes());
+    let result = read_message(&mut bytes.as_slice());
+    assert!(
+        matches!(result, Err(ReadError::Malformed { .. })),
+        "{result:?}"
+    );
+}

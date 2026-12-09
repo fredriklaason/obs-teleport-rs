@@ -1,0 +1,5 @@
+#include "libavcodec/avcodec.h"
+#include "libavutil/error.h"
+#include "libavutil/frame.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/pixdesc.h"

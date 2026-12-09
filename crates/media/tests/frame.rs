@@ -1,0 +1,67 @@
+mod common;
+
+use common::gradient;
+use media::{FrameError, FrameRef, OwnedFrame, PixelFormat, Plane};
+
+#[test]
+fn frame_ref_rejects_a_plane_shorter_than_its_rows() {
+    // 4x4 I420: luma needs 4 * 3 + 4 = 16 bytes.
+    let (luma, chroma) = ([0u8; 15], [0u8; 4]);
+    let planes = [
+        Plane {
+            data: &luma,
+            linesize: 4,
+        },
+        Plane {
+            data: &chroma,
+            linesize: 2,
+        },
+        Plane {
+            data: &chroma,
+            linesize: 2,
+        },
+    ];
+    let result = FrameRef::new(PixelFormat::I420, 4, 4, &planes);
+    assert_eq!(
+        result.unwrap_err(),
+        FrameError::PlaneTooShort {
+            plane: 0,
+            len: 15,
+            required: 16
+        }
+    );
+}
+
+#[test]
+fn frame_ref_rejects_a_linesize_narrower_than_a_row() {
+    let data = [0u8; 64];
+    let planes = [Plane {
+        data: &data,
+        linesize: 12,
+    }];
+    let result = FrameRef::new(PixelFormat::Bgra, 4, 4, &planes);
+    assert_eq!(
+        result.unwrap_err(),
+        FrameError::LinesizeTooSmall {
+            plane: 0,
+            linesize: 12,
+            row_bytes: 16
+        }
+    );
+}
+
+#[test]
+fn copy_from_reuses_the_allocation_for_same_size_frames() {
+    let first = gradient(PixelFormat::Nv12, 64, 48, 16);
+    let mut second = gradient(PixelFormat::Nv12, 64, 48, 16);
+    second.planes[0][0] = 7;
+
+    let mut owned = OwnedFrame::new();
+    owned.copy_from(&first.frame());
+    let before = owned.plane(0).unwrap().data.as_ptr();
+    owned.copy_from(&second.frame());
+
+    let luma = owned.plane(0).unwrap();
+    assert_eq!(luma.data.as_ptr(), before);
+    assert_eq!(luma.data[0], 7);
+}

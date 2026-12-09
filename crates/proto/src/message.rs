@@ -1,0 +1,224 @@
+//! Typed messages. Their byte layouts live in `frame.rs`.
+
+/// A media codec a peer can produce or decode.
+///
+/// Ids this version does not know are kept as `Unknown`, never rejected, so a
+/// newer peer's codec list still parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Jpeg,
+    /// H.264 Annex-B access units.
+    H264,
+    /// HEVC Annex-B access units.
+    Hevc,
+    /// A codec id not listed above.
+    Unknown(u8),
+}
+
+impl Codec {
+    pub(crate) fn from_id(id: u8) -> Self {
+        match id {
+            1 => Codec::Jpeg,
+            2 => Codec::H264,
+            3 => Codec::Hevc,
+            other => Codec::Unknown(other),
+        }
+    }
+
+    pub(crate) fn id(self) -> u8 {
+        match self {
+            Codec::Jpeg => 1,
+            Codec::H264 => 2,
+            Codec::Hevc => 3,
+            Codec::Unknown(id) => id,
+        }
+    }
+
+    /// Name used in mDNS TXT records; `None` for unknown codecs.
+    pub(crate) fn name(self) -> Option<&'static str> {
+        match self {
+            Codec::Jpeg => Some("jpeg"),
+            Codec::H264 => Some("h264"),
+            Codec::Hevc => Some("hevc"),
+            Codec::Unknown(_) => None,
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "jpeg" => Some(Codec::Jpeg),
+            "h264" => Some(Codec::H264),
+            "hevc" => Some(Codec::Hevc),
+            _ => None,
+        }
+    }
+}
+
+/// Why a peer closes the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ByeReason {
+    Shutdown,
+    ProtocolMismatch,
+    NoCommonCodec,
+    Overloaded,
+    /// A reason code not listed above.
+    Other(u16),
+}
+
+impl ByeReason {
+    pub(crate) fn from_code(code: u16) -> Self {
+        match code {
+            1 => ByeReason::Shutdown,
+            2 => ByeReason::ProtocolMismatch,
+            3 => ByeReason::NoCommonCodec,
+            4 => ByeReason::Overloaded,
+            other => ByeReason::Other(other),
+        }
+    }
+
+    pub(crate) fn code(self) -> u16 {
+        match self {
+            ByeReason::Shutdown => 1,
+            ByeReason::ProtocolMismatch => 2,
+            ByeReason::NoCommonCodec => 3,
+            ByeReason::Overloaded => 4,
+            ByeReason::Other(code) => code,
+        }
+    }
+}
+
+/// First message in each direction, always in plaintext. A sender lists the
+/// codecs it offers, a receiver the codecs it can decode. A sender with
+/// `auth: Paired` runs the Noise handshake next ([`crate::secure`]), with both
+/// Hellos as the prologue; a receiver's `auth` is informational.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub protocol: u16,
+    pub plugin_version: String,
+    pub id: String,
+    pub name: String,
+    pub codecs: Vec<Codec>,
+    pub auth: crate::announce::Auth,
+}
+
+/// Colour conversion parameters, as OBS passes them with a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorInfo {
+    pub matrix: [f32; 16],
+    pub range_min: [f32; 3],
+    pub range_max: [f32; 3],
+    pub full_range: bool,
+}
+
+/// Transfer function of the video: SDR, or HDR as PQ or HLG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub color: ColorInfo,
+    pub transfer: Transfer,
+    /// Codec parameter sets (Annex-B SPS/PPS, plus VPS for HEVC); empty for
+    /// JPEG.
+    pub extradata: Vec<u8>,
+}
+
+/// Describes the stream that follows. Re-sent whenever any of it changes; the
+/// receiver uses the latest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamInfo {
+    pub codec: Codec,
+    pub video: Option<VideoInfo>,
+    /// Audio tracks the sender sends: bit n is OBS mix n + 1. Zero for none.
+    pub audio_tracks: u8,
+}
+
+/// One encoded video frame. JPEG: every frame is a keyframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Video {
+    /// Capture time on the sender's clock.
+    pub timestamp_ns: u64,
+    pub keyframe: bool,
+    /// Sent from the sender's cache of the current group of pictures so a
+    /// late joiner can decode the live frame: decode, do not show.
+    pub catch_up: bool,
+    pub data: Vec<u8>,
+    /// JPEG only: the alpha plane as a greyscale JPEG of the same size, or
+    /// empty for an opaque frame (docs/DESIGN.md §6, P7).
+    pub alpha: Vec<u8>,
+}
+
+/// One block of f32 planar PCM: `channels` planes of `frames` samples each, so
+/// `data.len() == channels * frames * 4`. Both encoding and reading enforce it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audio {
+    /// Capture time on the sender's clock.
+    pub timestamp_ns: u64,
+    /// OBS mix index, 0..6 (track 1 is 0).
+    pub track: u8,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: u32,
+    pub data: Vec<u8>,
+}
+
+impl Audio {
+    /// The byte length `data` must have, or `None` if it overflows `usize`.
+    pub(crate) fn expected_len(&self) -> Option<usize> {
+        usize::from(self.channels)
+            .checked_mul(usize::try_from(self.frames).ok()?)?
+            .checked_mul(4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bye {
+    pub reason: ByeReason,
+}
+
+/// Clock probe from the receiver: `t1` is its send time on its own clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping {
+    pub t1: u64,
+}
+
+/// Answer to a [`Ping`]: `t1` echoed, `t2` when the sender read the ping and
+/// `t3` when it wrote this answer, both on the sender's clock (docs/DESIGN.md §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pong {
+    pub t1: u64,
+    pub t2: u64,
+    pub t3: u64,
+}
+
+/// What the sender sees of one receiver, sent about once a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderStats {
+    /// Media queued for this receiver, in milliseconds.
+    pub queued_ms: u32,
+    /// Video frames dropped for this receiver since it connected.
+    pub dropped_frames: u64,
+    /// Mean encode time over the last second, in microseconds.
+    pub encode_us: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    Hello(Hello),
+    StreamInfo(StreamInfo),
+    Video(Video),
+    Audio(Audio),
+    Bye(Bye),
+    Ping(Ping),
+    Pong(Pong),
+    SenderStats(SenderStats),
+    /// From a receiver whose decoder failed: resend the current group of
+    /// pictures. Empty payload.
+    KeyframeRequest,
+}

@@ -1,0 +1,194 @@
+# Changelog
+
+## Unreleased
+
+## 1.0.0 (2026-12-09)
+
+First release. Every phase below is built and tested, and the
+release workflow installs and smokes each package. OBS's graphics paths (the
+program sender, the Any Source filter, hardware encoders) have not been run
+inside the OBS app or between two machines; please report problems.
+
+### Fixes from the P5/P6 review (2026-12-09)
+
+- Any Source: deleting a source with the filter while a receiver watched
+  could hang OBS's graphics thread. The filter now holds its own reference
+  to the parent and releases it outside its lock, so the parent is never
+  destroyed inside the view's render or under the filter's lock.
+- Program and canvas senders: a resolution change or canvas reset left the
+  JPEG output pointing at freed video, and the next receiver crashed OBS.
+  The output now takes the current video on every start.
+- Removing a sent canvas could free its video while the output's stop was
+  still running. Outputs are now destroyed (which waits for the stop) before
+  the canvas is released, and always on the settings thread, never inside an
+  output callback.
+- A receiver that connected while the previous one's stop was finishing got
+  no video. Capture now follows the plugin's own request, not OBS's
+  `active` flag.
+- "Automatic" encoder on Intel Macs picks VideoToolbox's hardware H.264/HEVC
+  instead of x264.
+- A receiver that cannot decode the stream asks for keyframes at 1, 2, 4 …
+  30 s intervals instead of every ping, and retries opening a failed decoder
+  only on keyframes.
+
+### P8 Release (2026-12-09)
+
+- `cargo xtask package` builds the user packages in `dist/`: a universal
+  macOS zip (arm64 + x86_64 bundle, ad-hoc signed, `install.command` and
+  `uninstall.command`), Linux tarballs with `install.sh`, and Windows zips
+  plus NSIS installers that install for all users and register an
+  uninstaller.
+- The `release` workflow builds all five packages, installs each one as a
+  user would, loads the installed plugin into OBS's libobs on macOS, Windows
+  x64 and Linux x86_64, uninstalls, and on a `v*` tag drafts a GitHub
+  release with the packages, `SHA256SUMS` and this file's section as notes.
+- `cargo xtask smoke --bundle <path>` smokes an installed or packaged plugin.
+- README: install, use and status sections. `docs/SIGNING.md` covers
+  Gatekeeper, SmartScreen and what publisher signing would take;
+  `docs/RELEASING.md` lists the release steps.
+
+### P7 Alpha (2026-12-09)
+
+- JPEG senders keep transparency: frames in RGBA, BGRA, I40A, I42A or YUVA
+  with any alpha below 255 also send their alpha plane as a greyscale JPEG
+  at the same quality. Opaque frames send nothing extra.
+- Receivers output BGRA for RGB sources and I40A, I42A or YUVA for YUV ones,
+  so overlays key on the receiving side. A damaged alpha JPEG costs the
+  transparency of that frame, not the frame.
+- The Any Source filter has "Keep Transparency": it renders the source as
+  BGRA so a browser overlay or a scene with transparent areas keeps its
+  alpha. Semi-transparent edges may look darker (OBS renders premultiplied).
+- Protocol 7: `Video` flag bit 2 carries the alpha JPEG after the colour one.
+- Tests: alpha round trips in all five formats (about 50 dB), opaque frames
+  send none, mismatched alpha is refused with the colour kept, a transparent
+  frame and an opaque one over loopback, and a truncated alpha payload is
+  malformed.
+
+### P6 Any source, canvases and audio tracks (2026-12-09)
+
+- New filter "Teleport RS (Any Source)": sends what its parent renders, so
+  scenes, Game Capture and other sync sources can be sent. It renders the
+  parent in an `obs_view` at the parent's size, only while a receiver is
+  connected, and follows size changes. JPEG only for now; audio is the
+  parent's own audio when it has any (scenes have none of their own).
+- Tools → Teleport RS lists the other canvases (for example a vertical one).
+  Each ticked canvas is sent as its own stream named "<identifier> (<canvas>)"
+  with the program's codec and security settings. Canvases that appear or go
+  while OBS runs are picked up.
+- Audio tracks: the program and canvas senders send any of OBS's six mixes
+  ("Send Audio Track 1–6", track 1 by default). Receivers have an "Audio
+  Track" setting and play that track, or the sender's lowest track if it does
+  not send it.
+- Protocol 6: `Audio` carries a track index and `StreamInfo` the set of
+  tracks, announced when the sender starts.
+- Tests: track encoding and the seventh-track refusal, a receiver playing its
+  chosen track or falling back, and the headless OBS smoke registers the new
+  filter. Views and canvases are not exercised headless (no graphics); not
+  yet run inside OBS.
+
+### P5 Hardware codec (2026-12-09)
+
+- The program sender has a Codec setting: JPEG (default), HEVC or H.264. HEVC
+  and H.264 use an OBS encoder ("Automatic" prefers VideoToolbox, NVENC, AMF,
+  QSV, then x264) at a constant bitrate (default 100 Mbps), with a keyframe
+  every second, no B-frames and the lowest-latency settings each encoder
+  offers. Audio stays uncompressed, tapped from the mix. The filters stay JPEG
+  until P6.
+- Protocol 5: `StreamInfo` carries the transfer function (SDR, PQ, HLG) and
+  the codec's parameter sets; `Video` flags keyframes and catch-up frames; new
+  `KeyframeRequest`.
+- The sender keeps every packet since the last keyframe. A receiver that
+  joins mid-stream decodes them without showing them and starts on the next
+  live frame. A receiver that falls behind skips to the next keyframe instead
+  of showing broken frames, and after a decode error it asks for the cached
+  group again.
+- Receivers decode H.264 and HEVC with FFmpeg 7, loaded at runtime from OBS's
+  own libraries, in hardware (VideoToolbox, D3D11VA, VA-API) with one software
+  fallback. 10-bit decodes to P010, and PQ/HLG reach OBS as HDR. Without
+  FFmpeg 7 a receiver is JPEG-only, and a sender set to HEVC refuses it with
+  "no common codec".
+- The receiver status names the codec.
+- Tests: FFmpeg decode of H.264, HEVC and 10-bit HEVC fixtures, including a
+  mid-GOP join; HEVC loopback in order; a late joiner sees only live frames;
+  codec refusal; protocol 5 golden fixtures. The headless OBS smoke checks the
+  encoded output registers. Not yet run with a real encoder inside OBS.
+
+### P4 Security (2026-12-09)
+
+- Paired mode is the default. The sender shows a 26-character pairing code;
+  receivers enter it in "Pairing Code". Clearing the sender's field makes a new
+  code and drops connected receivers.
+- Protocol 4: `Hello` carries the sender's mode. In Paired mode a Noise
+  `NNpsk0_25519_ChaChaPoly_BLAKE2s` handshake (`snow`) follows, keyed by the
+  code, with both Hellos as prologue. All later traffic is encrypted in Noise
+  messages of at most 64 KiB.
+- The receiver status says encrypted or unencrypted, asks for a code, or says
+  the sender rejected it. A receiver with a code refuses an Open sender.
+- Hardening from review: a receiver registers only after its first encrypted
+  Ping (a replayed handshake gets nowhere); the first read must be a Hello
+  within 64 KiB; one 5 s deadline covers the whole handshake; at most 16
+  handshakes run at once; non-ASCII characters in a code are refused; an empty
+  transport message no longer reads as end of stream.
+- Tests: code parsing (case, dashes, look-alikes), wrong codes, tampered
+  Hellos, flipped ciphertext bits, encrypted loopback, the downgrade refusal,
+  and the headless OBS smoke now connects in Paired mode.
+
+### P3 Networking (2026-12-09)
+
+- Sender "Interface" (advanced): listen on one address and announce over mDNS
+  only on that interface. Default: all interfaces.
+- Receiver "Connect From" (advanced): connect from one local address.
+- `engine::interfaces()` lists IPv4 and global IPv6 addresses, loopback and
+  link-local excluded.
+- Tests: a sender bound to loopback is unreachable on the LAN address; a bound
+  receiver connects from its address. Not yet checked on a two-NIC host.
+
+### P2 Latency (2026-12-09)
+
+- Protocol 3: `Ping`/`Pong` clock exchange every 500 ms and `SenderStats` once
+  a second. `proto::clock` takes the offset from the fastest exchange in an
+  8 s window and slews at most 1 ms/s; tests cover skew, 80 ppm drift and
+  jitter.
+- The receiver syncs its clock before showing media and maps every sender
+  timestamp onto OBS's clock (`os_gettime_ns`).
+- Receiver properties show latency (capture on the sender to hand-off to OBS
+  here, p50/p95 over a minute) split into transit, receive and decode, plus
+  sender encode time, RTT, fps in/out, bitrate and drops. "Refresh" updates
+  it; it is also logged every 60 s.
+- "Low latency (unbuffered)" receiver toggle.
+- Sender dialogs list connected receivers with queue depth and drops.
+- Not yet measured against a phone camera.
+
+### P1 Parity with upstream 0.8 in Open mode (2026-12-09)
+
+- `proto`: wire protocol v2 (8-byte header, size limits, unknown message types
+  skipped) and the mDNS TXT record, with golden fixtures in `fixtures/proto`.
+- `media`: OBS pixel layouts with real row strides and JPEG encode/decode
+  through statically linked libjpeg-turbo.
+- `engine`: mDNS discovery, a sender with parallel encoders, per-receiver
+  queues that drop video before audio, and a reconnecting receiver with
+  parallel decoders. Loopback tests cover ordering, audio, fan-out, protocol
+  mismatch and prompt shutdown.
+- `obs`: data, properties with closure callbacks, async filters, raw outputs,
+  frontend Tools menu and events, private settings source.
+- Plugin: receiver source (discovered list, refresh, manual address,
+  remembered address, status line), filters for audio+video, video and audio,
+  the program sender under Tools → Teleport RS, settings saved to
+  `obs-teleport-rs.json`.
+- `cargo xtask smoke` now creates every type and connects a receiver source to
+  a sender filter inside headless libobs.
+- CI installs nasm (libjpeg-turbo SIMD) and libclang where needed.
+
+### P0 Bootstrap (2026-12-09)
+
+- Cargo workspace pinned to Rust 1.100.1, GPL-2.0-or-later.
+- `obs-sys`: bindings generated at build time from vendored OBS 32.0.0 headers
+  and simde 0.8.2 `sse2.h`; Windows links libobs with `raw-dylib`.
+- `obs`: OBS log output (message passed as `%s`), FFI panic guard, module
+  exports macro, input-source registration with `Box`-owned instances.
+- Plugin refuses to load on OBS older than 32.0 and registers an empty
+  "Teleport RS" source.
+- `cargo xtask bundle` builds the macOS `.plugin` bundle (ad-hoc signed) or the
+  Linux/Windows plugin folder; `cargo xtask smoke` loads it into a headless
+  libobs from the installed OBS. Verified on macOS arm64 with OBS 32.1.1.
+- GitHub Actions workflow for six targets.

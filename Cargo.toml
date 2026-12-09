@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/obs-sys", "crates/obs", "crates/proto", "crates/media", "crates/engine", "crates/plugin", "xtask"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace.dependencies]
+obs-sys = { path = "crates/obs-sys" }
+obs = { path = "crates/obs" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

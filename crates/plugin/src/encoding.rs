@@ -1,0 +1,242 @@
+//! The program sender's codec choice and the OBS encoder table (docs/DESIGN.md §6).
+//! JPEG frames come from a raw output; H.264 and HEVC from an OBS encoder
+//! started here (outputs live in `program.rs`).
+
+use std::ffi::CStr;
+
+use engine::proto::{Codec, Transfer, VideoInfo};
+use obs::{Data, DataRef, EncoderHandle, Level, OutputRef, Properties, Trc, VideoRef};
+
+use crate::bridge;
+
+pub const CODEC: &CStr = c"codec";
+const ENCODER: &CStr = c"encoder";
+const BITRATE: &CStr = c"bitrate";
+const JPEG: &str = "jpeg";
+const HEVC: &str = "hevc";
+const H264: &str = "h264";
+/// Encoder setting value for "pick the best available".
+const AUTOMATIC: &str = "";
+
+const DEFAULT_BITRATE_MBPS: i64 = 100;
+
+/// Encoder ids to try for "Automatic", hardware first. Ids are OBS 32's
+/// (see `encoder_settings`).
+const PREFERRED: &[(Codec, &[&str])] = &[
+    (
+        Codec::Hevc,
+        &[
+            "com.apple.videotoolbox.videoencoder.ave.hevc",
+            // Intel Macs.
+            "com.apple.videotoolbox.videoencoder.hevc.vcp",
+            "obs_nvenc_hevc_tex",
+            "h265_texture_amf",
+            "obs_qsv11_hevc",
+        ],
+    ),
+    (
+        Codec::H264,
+        &[
+            "com.apple.videotoolbox.videoencoder.ave.avc",
+            "com.apple.videotoolbox.videoencoder.h264.gva",
+            "obs_nvenc_h264_tex",
+            "h264_texture_amf",
+            "obs_qsv11_v2",
+            "obs_x264",
+        ],
+    ),
+];
+
+/// The program sender's codec settings, after the JPEG quality setting.
+pub fn properties<S: 'static>(props: &mut Properties<S>) {
+    props
+        .add_list(CODEC, "Codec")
+        .item("JPEG (any receiver, most bandwidth)", JPEG)
+        .item("HEVC (hardware encoder)", HEVC)
+        .item("H.264 (hardware encoder)", H264)
+        .long_description(
+            "HEVC and H.264 use one of OBS's encoders and need far less bandwidth than JPEG. Receivers must run obs-teleport-rs with FFmpeg available.",
+        )
+        .on_modified(|_, props, settings| {
+            let codec = codec(settings);
+            let encoded = codec != Codec::Jpeg;
+            for (name, visible) in [
+                (crate::sender::QUALITY, !encoded),
+                (ENCODER, encoded),
+                (BITRATE, encoded),
+            ] {
+                if let Some(property) = props.get(name) {
+                    property.set_visible(visible);
+                }
+            }
+            if let Some(list) = props.get(ENCODER) {
+                list.clear_items();
+                list.add_item("Automatic (hardware if available)", AUTOMATIC);
+                for encoder in obs::video_encoder_types() {
+                    if codec_of(&encoder.codec) == Some(codec) {
+                        list.add_item(&encoder.name, &encoder.id);
+                    }
+                }
+            }
+            true
+        });
+    props.add_list(ENCODER, "Encoder");
+    props
+        .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 5)
+        .long_description("Constant bitrate. 100 Mbps suits 1080p60 on a wired LAN.");
+}
+
+pub fn defaults(settings: DataRef<'_>) {
+    settings.set_default_string(CODEC, JPEG);
+    settings.set_default_string(ENCODER, AUTOMATIC);
+    settings.set_default_int(BITRATE, DEFAULT_BITRATE_MBPS);
+}
+
+pub fn codec(settings: DataRef<'_>) -> Codec {
+    match settings.string(CODEC).as_str() {
+        HEVC => Codec::Hevc,
+        H264 => Codec::H264,
+        _ => Codec::Jpeg,
+    }
+}
+
+fn codec_of(obs_codec: &str) -> Option<Codec> {
+    match obs_codec {
+        "hevc" => Some(Codec::Hevc),
+        "h264" => Some(Codec::H264),
+        _ => None,
+    }
+}
+
+/// What the encoded output encodes with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoding {
+    codec: Codec,
+    /// Empty for automatic.
+    encoder: String,
+    bitrate_kbps: i64,
+}
+
+/// The encoding these settings ask for; `None` for JPEG.
+pub fn encoding(settings: DataRef<'_>) -> Option<Encoding> {
+    let codec = codec(settings);
+    (codec != Codec::Jpeg).then(|| Encoding {
+        codec,
+        encoder: settings.string(ENCODER),
+        bitrate_kbps: settings.int(BITRATE).clamp(1, 1_000) * 1_000,
+    })
+}
+
+/// The requested encoder if OBS has it and it fits the codec, else the first
+/// preferred one OBS has.
+fn pick_encoder(encoding: &Encoding) -> Option<String> {
+    let available = obs::video_encoder_types();
+    let fits = |id: &str| {
+        available
+            .iter()
+            .any(|e| e.id == id && codec_of(&e.codec) == Some(encoding.codec))
+    };
+    if encoding.encoder != AUTOMATIC {
+        if fits(&encoding.encoder) {
+            return Some(encoding.encoder.clone());
+        }
+        obs::log!(
+            Level::Warning,
+            "encoder '{}' is unavailable; picking one automatically",
+            encoding.encoder
+        );
+    }
+    let preferred = PREFERRED.iter().find(|(c, _)| *c == encoding.codec)?.1;
+    if let Some(id) = preferred.iter().find(|id| fits(id)) {
+        return Some((*id).to_owned());
+    }
+    available
+        .iter()
+        .find(|e| codec_of(&e.codec) == Some(encoding.codec))
+        .map(|e| e.id.clone())
+}
+
+/// Low-latency settings for encoder `id`: constant bitrate (kbps), a
+/// keyframe every second, no B-frames, parameter sets repeated on keyframes
+/// so a receiver can start at any keyframe. Keys are from OBS 32.0.4's
+/// encoder plugins (obs-x264, mac-videotoolbox, obs-nvenc, texture-amf,
+/// obs-qsv11); unknown keys are ignored.
+fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64) -> Data {
+    let settings = Data::new();
+    let s = settings.view();
+    s.set_string(c"rate_control", "CBR");
+    s.set_int(c"bitrate", bitrate_kbps);
+    s.set_int(c"keyint_sec", 1);
+    s.set_int(c"bf", 0);
+    s.set_bool(c"repeat_headers", true);
+    if id.starts_with("com.apple.videotoolbox") {
+        // Annex B with parameter sets on every keyframe; CBR needs Apple
+        // Silicon on macOS 13+, else OBS falls back to ABR.
+        s.set_bool(c"bframes", false);
+    } else if id.contains("nvenc") {
+        s.set_string(c"preset", "p2");
+        s.set_string(c"tune", "ull");
+        s.set_string(c"multipass", "disabled");
+        s.set_bool(c"lookahead", false);
+    } else if id.contains("amf") {
+        s.set_string(c"preset", "speed");
+        let header = if codec == Codec::Hevc {
+            " header_insertion_mode=idr"
+        } else {
+            ""
+        };
+        s.set_string(c"ffmpeg_opts", &format!("usage=ultralowlatency{header}"));
+    } else if id.starts_with("obs_qsv11") {
+        s.set_int(c"bitrate", bitrate_kbps.min(i64::from(u16::MAX)));
+        s.set_int(c"bframes", 0);
+        s.set_string(c"latency", "ultra-low");
+        s.set_string(c"target_usage", "TU7");
+    } else if id == "obs_x264" {
+        s.set_string(c"preset", "veryfast");
+        s.set_string(c"tune", "zerolatency");
+    }
+    settings
+}
+
+/// Creates the encoder for `encoding` on `video`, attaches it to the stopped
+/// encoded `output` and initializes it. Returns the stream description, or
+/// `None` (logged) if no encoder could start.
+pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) -> Option<VideoInfo> {
+    let Some(id) = pick_encoder(encoding) else {
+        obs::log!(
+            Level::Error,
+            "no {:?} encoder is available; choose another codec",
+            encoding.codec
+        );
+        return None;
+    };
+    let settings = encoder_settings(&id, encoding.codec, encoding.bitrate_kbps);
+    let Some(encoder) = EncoderHandle::video(&id, c"Teleport RS", &settings, video) else {
+        obs::log!(Level::Error, "could not create encoder '{id}'");
+        return None;
+    };
+    output.set_video_encoder(&encoder);
+    drop(encoder);
+    let info = video.info()?;
+    if !output.can_begin_data_capture() || !output.initialize_encoders() {
+        obs::log!(Level::Error, "encoder '{id}' failed to start");
+        return None;
+    }
+    obs::log!(
+        Level::Info,
+        "encoding {:?} with '{id}' at {} kbps",
+        encoding.codec,
+        encoding.bitrate_kbps
+    );
+    Some(VideoInfo {
+        width: info.width,
+        height: info.height,
+        color: bridge::color_info(&info.color),
+        transfer: match video.trc() {
+            Trc::Pq => Transfer::Pq,
+            Trc::Hlg => Transfer::Hlg,
+            Trc::Default => Transfer::Sdr,
+        },
+        extradata: output.video_extra_data().unwrap_or_default(),
+    })
+}

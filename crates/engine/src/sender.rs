@@ -1,0 +1,1072 @@
+//! Sender: accepts receivers, encodes frames off the OBS thread and fans the
+//! encoded bytes out to every receiver (docs/DESIGN.md §4, §8, §9).
+//!
+//! Threads: one acceptor, one handshake/reader and one writer per receiver,
+//! a pool of JPEG encoders and one orderer that restores capture order. All of
+//! them are joined when the [`Sender`] drops.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender as Tx, TrySendError, bounded};
+use media::{FrameRef, OwnedFrame};
+use proto::announce::{Announce, Auth};
+use proto::pairing::PairingCode;
+use proto::secure::Session;
+use proto::{
+    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, SenderStats,
+    StreamInfo, Transfer, Video, VideoInfo,
+};
+
+use crate::clock;
+use crate::discovery::{Announcer, Discovery};
+use crate::util::{Episode, lock, worker_count};
+
+/// How much media a receiver may have queued before its video is dropped.
+const MAX_QUEUED: Duration = Duration::from_millis(500);
+/// Hard cap on queued messages per receiver, whatever their timestamps say.
+const MAX_QUEUED_MESSAGES: usize = 2_000;
+/// Largest group of pictures kept for late joiners (about 1 s at 100 Mbps
+/// plus headroom); a larger one is dropped and joiners wait for a keyframe.
+const MAX_GOP_BYTES: usize = 32 << 20;
+/// A receiver gets the cached group of pictures at most this often.
+const GOP_RESEND_INTERVAL: Duration = Duration::from_secs(1);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Whole handshake, Hello to first Ping, however slowly the peer trickles.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
+/// Connections allowed to be handshaking at once; more are closed at accept.
+const MAX_HANDSHAKING: usize = 16;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// How often each receiver gets a `SenderStats`.
+const STATS_INTERVAL_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderConfig {
+    /// Stable id of this sender (stored in the plugin's settings).
+    pub id: String,
+    /// Name shown to receivers; the plugin substitutes the hostname if empty.
+    pub name: String,
+    /// TCP port; 0 picks a free one.
+    pub port: u16,
+    /// Listen and announce only on this address's interface (docs/DESIGN.md §5);
+    /// `None` for every interface.
+    pub bind: Option<IpAddr>,
+    /// Paired mode: receivers must know this code (docs/DESIGN.md §10). `None` is
+    /// Open mode, unencrypted.
+    pub pairing: Option<PairingCode>,
+    /// What receivers get: `Jpeg` encodes frames from [`Sender::push_video`];
+    /// `H264`/`Hevc` forward packets from [`Sender::push_packet`] (docs/DESIGN.md §6).
+    pub codec: Codec,
+    /// JPEG quality 1..=100.
+    pub quality: u8,
+    pub has_video: bool,
+    /// OBS mixes to send: bit n is track n + 1. Zero sends no audio.
+    pub audio_tracks: u8,
+}
+
+/// A sender. Dropping it disconnects every receiver and joins every thread.
+pub struct Sender {
+    shared: Arc<Shared>,
+    jobs: Option<Tx<Job>>,
+    threads: Vec<JoinHandle<()>>,
+    announcer: Option<Announcer>,
+    port: u16,
+}
+
+struct Shared {
+    config: SenderConfig,
+    stop: AtomicBool,
+    /// Receivers that completed the handshake.
+    conns: Mutex<Vec<Arc<Conn>>>,
+    /// Every accepted socket until its connection thread ends, so `Drop` can
+    /// shut down sockets still in the handshake. A socket that is still
+    /// handshaking carries its deadline; the accept loop shuts it down when
+    /// the deadline passes.
+    sockets: Mutex<HashMap<u64, (TcpStream, Option<Instant>)>>,
+    next_socket: AtomicU64,
+    /// Told the receiver count after every connect and disconnect.
+    on_receivers: Box<dyn Fn(usize) + Send + Sync>,
+    notify: Mutex<()>,
+    /// Last stream description; sent to each new receiver first.
+    stream: Mutex<Option<StreamInfo>>,
+    /// Packets since the last keyframe, for late joiners (docs/DESIGN.md §6). Locked
+    /// only while holding `stream`, so joins see a consistent cut.
+    gop: Mutex<Gop>,
+    /// Per-receiver threads, joined on drop.
+    conn_threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Frames free for copying into, so the OBS thread never allocates twice.
+    free: (Tx<OwnedFrame>, Receiver<OwnedFrame>),
+    frames_allocated: AtomicUsize,
+    /// Encode time, exponentially averaged over about 16 frames, in µs.
+    encode_us: AtomicU64,
+    next_seq: AtomicU64,
+    dropped: AtomicU64,
+    busy: Episode,
+}
+
+struct Job {
+    seq: u64,
+    timestamp_ns: u64,
+    frame: OwnedFrame,
+}
+
+struct Encoded {
+    seq: u64,
+    timestamp_ns: u64,
+    bytes: Option<Arc<Vec<u8>>>,
+}
+
+impl Sender {
+    /// Starts listening and announcing. `on_receivers` is called with the
+    /// receiver count after each connect and disconnect, from engine threads,
+    /// so the program output can capture only while someone watches.
+    pub fn start(
+        config: SenderConfig,
+        discovery: &Discovery,
+        on_receivers: impl Fn(usize) + Send + Sync + 'static,
+    ) -> io::Result<Sender> {
+        let config = SenderConfig {
+            name: crate::util::fit_name(config.name),
+            ..config
+        };
+        let ip = config.bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let listener = TcpListener::bind((ip, config.port))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+
+        let workers = worker_count();
+        let pool = workers * 2;
+        let stream_info = StreamInfo {
+            codec: config.codec,
+            video: None,
+            audio_tracks: config.audio_tracks,
+        };
+        let shared = Arc::new(Shared {
+            config,
+            on_receivers: Box::new(on_receivers),
+            notify: Mutex::new(()),
+            stop: AtomicBool::new(false),
+            conns: Mutex::new(Vec::new()),
+            // Announces the configured audio tracks up front, so a receiver
+            // knows which tracks exist before any audio arrives.
+            stream: Mutex::new(Some(stream_info)),
+            gop: Mutex::new(Gop::default()),
+            conn_threads: Mutex::new(Vec::new()),
+            sockets: Mutex::new(HashMap::new()),
+            next_socket: AtomicU64::new(0),
+            free: bounded(pool),
+            frames_allocated: AtomicUsize::new(0),
+            encode_us: AtomicU64::new(0),
+            next_seq: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            busy: Episode::new("dropping frames: encoders busy"),
+        });
+
+        let (jobs_tx, jobs_rx) = bounded::<Job>(pool);
+        let (done_tx, done_rx) = bounded::<Encoded>(pool);
+        let mut threads = Vec::new();
+        for i in 0..workers {
+            let (shared, jobs, done) = (shared.clone(), jobs_rx.clone(), done_tx.clone());
+            threads.push(spawn(&format!("teleport-encode-{i}"), move || {
+                encode_worker(&shared, &jobs, &done)
+            })?);
+        }
+        drop(done_tx);
+        {
+            let shared = shared.clone();
+            threads.push(spawn("teleport-order", move || {
+                order_worker(&shared, &done_rx)
+            })?);
+        }
+        {
+            let shared = shared.clone();
+            threads.push(spawn("teleport-accept", move || {
+                accept_loop(&shared, &listener)
+            })?);
+        }
+
+        let config_bind = shared.config.bind;
+        let announce = Announce {
+            id: shared.config.id.clone(),
+            name: shared.config.name.clone(),
+            protocol: PROTOCOL_VERSION,
+            auth: auth(&shared.config),
+            codecs: vec![shared.config.codec],
+            has_audio: shared.config.audio_tracks != 0,
+            has_video: shared.config.has_video,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        let mut sender = Sender {
+            shared,
+            jobs: Some(jobs_tx),
+            threads,
+            announcer: None,
+            port,
+        };
+        sender.announcer = Some(discovery.announce(&announce, port, config_bind)?);
+        log::info!("sender '{}' listening on port {port}", announce.name);
+        Ok(sender)
+    }
+
+    /// The TCP port actually bound.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Receivers that completed the handshake.
+    pub fn receiver_count(&self) -> usize {
+        lock(&self.shared.conns).len()
+    }
+
+    /// Connected receivers, for the Tools dialog.
+    pub fn receivers(&self) -> Vec<ReceiverInfo> {
+        lock(&self.shared.conns).iter().map(|c| c.info()).collect()
+    }
+
+    /// Frames dropped because encoders or receivers could not keep up.
+    pub fn dropped_frames(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queues one video frame. Copies it and returns; never blocks.
+    pub fn push_video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo) {
+        let shared = &self.shared;
+        if !shared.config.has_video
+            || shared.config.codec != Codec::Jpeg
+            || lock(&shared.conns).is_empty()
+        {
+            return;
+        }
+        shared.set_video_info(VideoInfo {
+            width: frame.width(),
+            height: frame.height(),
+            color: color.clone(),
+            transfer: Transfer::Sdr,
+            extradata: Vec::new(),
+        });
+
+        let mut owned = match shared.free.1.try_recv() {
+            Ok(frame) => frame,
+            Err(_)
+                if shared.frames_allocated.load(Ordering::Relaxed)
+                    < shared.free.0.capacity().unwrap_or(0) =>
+            {
+                shared.frames_allocated.fetch_add(1, Ordering::Relaxed);
+                OwnedFrame::new()
+            }
+            Err(_) => {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                shared.busy.hit(&shared.config.name);
+                return;
+            }
+        };
+        owned.copy_from(frame);
+        let job = Job {
+            seq: shared.next_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp_ns,
+            frame: owned,
+        };
+        if let Some(jobs) = &self.jobs {
+            // Never full: at most `pool` frames exist and the channel holds
+            // `pool` jobs. It only fails while shutting down.
+            match jobs.try_send(job) {
+                Ok(()) => shared.busy.clear(&shared.config.name),
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+                    let _ = shared.free.0.try_send(job.frame);
+                }
+            }
+        }
+    }
+
+    /// Forwards one encoded access unit (Annex B) to every receiver and keeps
+    /// it for late joiners until the next keyframe. `video` describes the
+    /// stream, parameter sets included. For `H264`/`Hevc` senders only.
+    pub fn push_packet(&self, video: &VideoInfo, data: &[u8], keyframe: bool, timestamp_ns: u64) {
+        let shared = &self.shared;
+        if !shared.config.has_video || shared.config.codec == Codec::Jpeg {
+            return;
+        }
+        let mut stream = lock(&shared.stream);
+        let changed = stream.as_ref().and_then(|info| info.video.as_ref()) != Some(video);
+        if changed {
+            shared.update_video_info(&mut stream, video.clone());
+        }
+        {
+            let mut gop = lock(&shared.gop);
+            if keyframe {
+                gop.clear();
+            }
+            // Before the first keyframe nothing decodes; keep nothing.
+            if keyframe || !gop.packets.is_empty() {
+                if gop.bytes + data.len() > MAX_GOP_BYTES {
+                    log::warn!(
+                        "{}: group of pictures over {} MiB; late joiners wait for a keyframe",
+                        shared.context(),
+                        MAX_GOP_BYTES >> 20
+                    );
+                    gop.clear();
+                } else {
+                    gop.bytes += data.len();
+                    gop.packets.push(CachedPacket {
+                        timestamp_ns,
+                        keyframe,
+                        data: data.into(),
+                    });
+                }
+            }
+        }
+        let message = Message::Video(Video {
+            timestamp_ns,
+            keyframe,
+            catch_up: false,
+            data: data.to_vec(),
+            alpha: Vec::new(),
+        });
+        let mut bytes = Vec::new();
+        match proto::encode(&message, &mut bytes) {
+            Ok(()) => shared.broadcast(Item::video(timestamp_ns, keyframe, Arc::new(bytes))),
+            Err(e) => log::warn!("{}: packet not sent: {e}", shared.context()),
+        }
+    }
+
+    /// Queues one audio packet of `track` (OBS mix index, 0..6): `planes`
+    /// holds one f32 slice per channel, each `frames` long. Ignored unless the
+    /// config sends that track. Copies and returns; never blocks.
+    pub fn push_audio(
+        &self,
+        track: u8,
+        planes: &[&[f32]],
+        frames: u32,
+        sample_rate: u32,
+        timestamp_ns: u64,
+    ) {
+        let shared = &self.shared;
+        if track >= proto::MAX_AUDIO_TRACKS
+            || shared.config.audio_tracks & (1 << track) == 0
+            || lock(&shared.conns).is_empty()
+        {
+            return;
+        }
+        let mut data = Vec::with_capacity(planes.len() * frames as usize * 4);
+        for plane in planes {
+            for sample in plane.iter().take(frames as usize) {
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let message = Message::Audio(Audio {
+            timestamp_ns,
+            track,
+            sample_rate,
+            channels: planes.len() as u16,
+            frames,
+            data,
+        });
+        let mut bytes = Vec::new();
+        if proto::encode(&message, &mut bytes).is_ok() {
+            shared.broadcast(Item::audio(timestamp_ns, Arc::new(bytes)));
+        }
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.announcer.take();
+        self.jobs.take();
+        // `serve` registers under these locks only while `stop` is unset, so
+        // nothing registers after these drains.
+        for conn in lock(&self.shared.conns).drain(..) {
+            conn.close();
+        }
+        for (_, (socket, _)) in lock(&self.shared.sockets).drain() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        let conn_threads: Vec<_> = lock(&self.shared.conn_threads).drain(..).collect();
+        for thread in conn_threads {
+            let _ = thread.join();
+        }
+        log::info!("sender '{}' stopped", self.shared.config.name);
+    }
+}
+
+impl Shared {
+    /// Reports the current count. Serialized and read inside the lock, so
+    /// the last report always carries the final count even when connects
+    /// and disconnects race.
+    fn receivers_changed(&self) {
+        let _serial = lock(&self.notify);
+        let count = lock(&self.conns).len();
+        if !self.stop.load(Ordering::Acquire) {
+            (self.on_receivers)(count);
+        }
+    }
+
+    fn context(&self) -> &str {
+        &self.config.name
+    }
+
+    fn set_video_info(&self, video: VideoInfo) {
+        let mut stream = lock(&self.stream);
+        self.update_video_info(&mut stream, video);
+    }
+
+    /// Caller holds the `stream` lock.
+    fn update_video_info(&self, stream: &mut Option<StreamInfo>, video: VideoInfo) {
+        let current = stream.get_or_insert_with(|| StreamInfo {
+            codec: self.config.codec,
+            video: None,
+            audio_tracks: self.config.audio_tracks,
+        });
+        if current.video.as_ref() != Some(&video) {
+            current.video = Some(video);
+            self.send_stream_info(current);
+        }
+    }
+
+    /// Caller holds the `stream` lock, so stream updates stay ordered.
+    fn send_stream_info(&self, info: &StreamInfo) {
+        let mut bytes = Vec::new();
+        if proto::encode(&Message::StreamInfo(info.clone()), &mut bytes).is_ok() {
+            let bytes = Arc::new(bytes);
+            for conn in lock(&self.conns).iter() {
+                conn.push(Item::control(bytes.clone()), self.context());
+            }
+        }
+    }
+
+    /// Queues the cached group of pictures for `conn`, marked catch-up, at
+    /// most once per [`GOP_RESEND_INTERVAL`]. Caller holds the `stream` lock.
+    fn send_gop(&self, conn: &Conn) {
+        {
+            let mut last = lock(&conn.last_gop);
+            if last.is_some_and(|t| t.elapsed() < GOP_RESEND_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        for packet in &lock(&self.gop).packets {
+            let message = Message::Video(Video {
+                timestamp_ns: packet.timestamp_ns,
+                keyframe: packet.keyframe,
+                catch_up: true,
+                data: packet.data.to_vec(),
+                alpha: Vec::new(),
+            });
+            let mut bytes = Vec::new();
+            if proto::encode(&message, &mut bytes).is_ok() {
+                let mut item = Item::video(packet.timestamp_ns, packet.keyframe, Arc::new(bytes));
+                item.catch_up = true;
+                conn.push(item, self.context());
+            }
+        }
+    }
+
+    fn broadcast(&self, item: Item) {
+        for conn in lock(&self.conns).iter() {
+            conn.push(item.clone(), self.context());
+        }
+    }
+}
+
+fn encode_worker(shared: &Shared, jobs: &Receiver<Job>, done: &Tx<Encoded>) {
+    let mut encoder = match media::jpeg::Encoder::new() {
+        Ok(encoder) => encoder,
+        Err(e) => {
+            log::error!("JPEG encoder unavailable: {e}");
+            return;
+        }
+    };
+    let mut jpeg = Vec::new();
+    let mut alpha = Vec::new();
+    for job in jobs.iter() {
+        let started = std::time::Instant::now();
+        // A panic must not lose the sequence number, or the orderer waits on
+        // it forever (docs/DESIGN.md D7).
+        let encode = std::panic::AssertUnwindSafe(|| {
+            job.frame.as_frame_ref().and_then(|frame| {
+                jpeg.clear();
+                if let Err(e) = encoder.encode(&frame, shared.config.quality, &mut jpeg) {
+                    log::warn!("{}: JPEG encode failed: {e}", shared.context());
+                    return None;
+                }
+                // Opaque frames and formats without alpha send none.
+                let has_alpha =
+                    match encoder.encode_alpha(&frame, shared.config.quality, &mut alpha) {
+                        Ok(has_alpha) => has_alpha,
+                        Err(e) => {
+                            log::warn!("{}: alpha encode failed: {e}", shared.context());
+                            false
+                        }
+                    };
+                let message = Message::Video(Video {
+                    timestamp_ns: job.timestamp_ns,
+                    keyframe: true,
+                    catch_up: false,
+                    data: std::mem::take(&mut jpeg),
+                    alpha: if has_alpha {
+                        std::mem::take(&mut alpha)
+                    } else {
+                        Vec::new()
+                    },
+                });
+                let mut bytes = Vec::new();
+                let encoded = proto::encode(&message, &mut bytes);
+                if let Message::Video(video) = message {
+                    jpeg = video.data;
+                    if has_alpha {
+                        alpha = video.alpha;
+                    }
+                }
+                match encoded {
+                    Ok(()) => Some(Arc::new(bytes)),
+                    Err(e) => {
+                        log::warn!("{}: frame not sent: {e}", shared.context());
+                        None
+                    }
+                }
+            })
+        });
+        let bytes = std::panic::catch_unwind(encode);
+        let took = started.elapsed().as_micros() as u64;
+        let average = shared.encode_us.load(Ordering::Relaxed);
+        shared.encode_us.store(
+            if average == 0 {
+                took
+            } else {
+                (average * 15 + took) / 16
+            },
+            Ordering::Relaxed,
+        );
+        let bytes = bytes.unwrap_or_else(|_| {
+            log::error!("{}: JPEG encoder panicked", shared.context());
+            if let Ok(fresh) = media::jpeg::Encoder::new() {
+                encoder = fresh;
+            }
+            jpeg = Vec::new();
+            None
+        });
+        let _ = shared.free.0.try_send(job.frame);
+        if done
+            .send(Encoded {
+                seq: job.seq,
+                timestamp_ns: job.timestamp_ns,
+                bytes,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Restores capture order across parallel encoders. Every sequence number
+/// reaches the orderer exactly once (failed encodes arrive with no bytes).
+fn order_worker(shared: &Shared, done: &Receiver<Encoded>) {
+    let mut next = 0u64;
+    let mut pending: BTreeMap<u64, Encoded> = BTreeMap::new();
+    for encoded in done.iter() {
+        pending.insert(encoded.seq, encoded);
+        while let Some(encoded) = pending.remove(&next) {
+            if let Some(bytes) = encoded.bytes {
+                shared.broadcast(Item::video(encoded.timestamp_ns, true, bytes));
+            }
+            next += 1;
+        }
+    }
+}
+
+fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener) {
+    while !shared.stop.load(Ordering::Acquire) {
+        expire_handshakes(shared);
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                let key = shared.next_socket.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut sockets = lock(&shared.sockets);
+                    let handshaking = sockets.values().filter(|(_, d)| d.is_some()).count();
+                    if handshaking >= MAX_HANDSHAKING {
+                        log::debug!("{}: {addr}: too many handshakes; closed", shared.context());
+                        continue;
+                    }
+                    let Ok(clone) = stream.try_clone() else {
+                        continue;
+                    };
+                    if shared.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    sockets.insert(key, (clone, Some(Instant::now() + HANDSHAKE_DEADLINE)));
+                }
+                let thread_shared = shared.clone();
+                let spawned = spawn("teleport-conn", move || {
+                    serve(&thread_shared, stream, addr, key);
+                    lock(&thread_shared.sockets).remove(&key);
+                });
+                match spawned {
+                    Ok(handle) => {
+                        let mut threads = lock(&shared.conn_threads);
+                        threads.retain(|t| !t.is_finished());
+                        threads.push(handle);
+                    }
+                    Err(e) => log::warn!("{}: cannot serve {addr}: {e}", shared.context()),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            Err(e) => {
+                log::warn!("{}: accept failed: {e}", shared.context());
+                std::thread::sleep(ACCEPT_POLL);
+            }
+        }
+    }
+}
+
+/// Handshake, then read until the receiver leaves. Writing happens on the
+/// connection's own writer thread.
+/// Shuts down sockets whose handshake outlived [`HANDSHAKE_DEADLINE`]; their
+/// `serve` then fails its next read and returns.
+fn expire_handshakes(shared: &Shared) {
+    let now = Instant::now();
+    for (socket, deadline) in lock(&shared.sockets).values() {
+        if deadline.is_some_and(|d| d <= now) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
+    let context = shared.context();
+    if let Err(e) = configure(&stream) {
+        log::warn!("{context}: {addr}: {e}");
+        return;
+    }
+    let mut socket = stream;
+    let hello = match proto::read_hello(&mut socket) {
+        Ok(Some(hello)) => hello,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("{context}: {addr}: handshake failed: {e}");
+            return;
+        }
+    };
+    if hello.protocol != PROTOCOL_VERSION {
+        log::warn!(
+            "{context}: {addr} speaks protocol {} (we speak {PROTOCOL_VERSION})",
+            hello.protocol
+        );
+        let _ = proto::write_message(&mut socket, &bye(ByeReason::ProtocolMismatch));
+        return;
+    }
+    if !hello.codecs.contains(&shared.config.codec) {
+        log::warn!(
+            "{context}: {addr} ('{}') cannot decode {:?}",
+            hello.name,
+            shared.config.codec
+        );
+        let _ = proto::write_message(&mut socket, &bye(ByeReason::NoCommonCodec));
+        return;
+    }
+    let ours = Hello {
+        protocol: PROTOCOL_VERSION,
+        plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
+        id: shared.config.id.clone(),
+        name: shared.config.name.clone(),
+        codecs: vec![shared.config.codec],
+        auth: auth(&shared.config),
+    };
+    if let Err(e) = proto::write_message(&mut socket, &Message::Hello(ours.clone())) {
+        log::warn!("{context}: {addr}: {e}");
+        return;
+    }
+    let (mut reader, writer) = match secure(shared, &mut socket, &hello, ours) {
+        Ok(halves) => halves,
+        Err(e) => {
+            log::warn!("{context}: {addr} ('{}'): {e}", hello.name);
+            return;
+        }
+    };
+    // The receiver's first message after the handshake is a Ping. In Paired
+    // mode only the peer that ran this handshake can encrypt it, so a
+    // replayed handshake never gets this far (Noise does not stop replays of
+    // the first handshake message).
+    let first_ping = match proto::read_message(&mut reader) {
+        Ok(Some(Message::Ping(ping))) => (ping.t1, clock::now()),
+        Ok(_) => {
+            log::warn!("{context}: {addr} did not send a Ping after the handshake");
+            return;
+        }
+        Err(e) => {
+            log::warn!("{context}: {addr}: handshake failed: {e}");
+            return;
+        }
+    };
+    let _ = socket.set_read_timeout(None);
+    if let Some((_, deadline)) = lock(&shared.sockets).get_mut(&key) {
+        *deadline = None;
+    }
+
+    let conn = Arc::new(Conn::new(addr, hello.name.clone(), socket.try_clone().ok()));
+    conn.answer_ping(first_ping.0, first_ping.1);
+    let writer_thread = {
+        let (conn, shared) = (conn.clone(), shared.clone());
+        match spawn("teleport-write", move || conn.write_loop(writer, &shared)) {
+            Ok(handle) => handle,
+            Err(e) => {
+                log::warn!("{context}: {addr}: {e}");
+                return;
+            }
+        }
+    };
+
+    // Register under the stream lock so the receiver gets the current
+    // StreamInfo before any later update or media.
+    {
+        let stream_info = lock(&shared.stream);
+        if let Some(info) = stream_info.as_ref() {
+            let mut bytes = Vec::new();
+            if proto::encode(&Message::StreamInfo(info.clone()), &mut bytes).is_ok() {
+                conn.push(Item::control(Arc::new(bytes)), context);
+            }
+        }
+        shared.send_gop(&conn);
+        let mut conns = lock(&shared.conns);
+        if shared.stop.load(Ordering::Acquire) {
+            drop(conns);
+            conn.close();
+            let _ = writer_thread.join();
+            return;
+        }
+        conns.push(conn.clone());
+    }
+    shared.receivers_changed();
+    log::info!("{context}: receiver '{}' connected from {addr}", hello.name);
+
+    // Read until Bye, EOF or error, answering clock pings.
+    loop {
+        match proto::read_message(&mut reader) {
+            Ok(Some(Message::Bye(_)) | None) => break,
+            Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
+            Ok(Some(Message::KeyframeRequest)) => {
+                let _stream = lock(&shared.stream);
+                shared.send_gop(&conn);
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    lock(&shared.conns).retain(|c| !Arc::ptr_eq(c, &conn));
+    shared.receivers_changed();
+    conn.close();
+    let _ = writer_thread.join();
+    log::info!(
+        "{context}: receiver '{}' at {addr} disconnected",
+        hello.name
+    );
+}
+
+fn auth(config: &SenderConfig) -> Auth {
+    if config.pairing.is_some() {
+        Auth::Paired
+    } else {
+        Auth::Open
+    }
+}
+
+type Halves = (Box<dyn Read + Send>, Box<dyn Write + Send>);
+
+/// The read and write halves of a connection after the Hello exchange: in
+/// Paired mode through the Noise handshake, keyed by the pairing code with
+/// both Hellos as prologue (docs/DESIGN.md §10).
+fn secure(
+    shared: &Shared,
+    socket: &mut TcpStream,
+    theirs: &Hello,
+    ours: Hello,
+) -> Result<Halves, String> {
+    let clone = |socket: &TcpStream| socket.try_clone().map_err(|e| e.to_string());
+    let Some(code) = &shared.config.pairing else {
+        return Ok((Box::new(clone(socket)?), Box::new(clone(socket)?)));
+    };
+    let prologue = crate::util::prologue(theirs, &ours);
+    let session = Session::respond(socket, code, &prologue).map_err(|e| e.to_string())?;
+    Ok((
+        Box::new(session.reader(clone(socket)?)),
+        Box::new(session.writer(clone(socket)?)),
+    ))
+}
+
+fn configure(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    crate::util::keepalive(stream)
+}
+
+fn bye(reason: ByeReason) -> Message {
+    Message::Bye(Bye { reason })
+}
+
+/// Packets since the last keyframe, keyframe first.
+#[derive(Default)]
+struct Gop {
+    packets: Vec<CachedPacket>,
+    bytes: usize,
+}
+
+impl Gop {
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+}
+
+struct CachedPacket {
+    timestamp_ns: u64,
+    keyframe: bool,
+    data: Box<[u8]>,
+}
+
+#[derive(Clone)]
+struct Item {
+    timestamp_ns: u64,
+    kind: Kind,
+    /// Video that decodes on its own (every JPEG frame).
+    keyframe: bool,
+    /// Cached video for a joining receiver: older than live media by up to a
+    /// group of pictures, so it does not count as queued media.
+    catch_up: bool,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// One connected receiver, as the Tools dialog shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiverInfo {
+    pub addr: SocketAddr,
+    pub name: String,
+    /// Media queued for it, in milliseconds.
+    pub queued_ms: u32,
+    /// Video frames dropped because it fell behind.
+    pub dropped_frames: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Control,
+    Video,
+    Audio,
+}
+
+impl Item {
+    fn control(bytes: Arc<Vec<u8>>) -> Item {
+        Item {
+            timestamp_ns: 0,
+            kind: Kind::Control,
+            keyframe: false,
+            catch_up: false,
+            bytes,
+        }
+    }
+    fn video(timestamp_ns: u64, keyframe: bool, bytes: Arc<Vec<u8>>) -> Item {
+        Item {
+            timestamp_ns,
+            kind: Kind::Video,
+            keyframe,
+            catch_up: false,
+            bytes,
+        }
+    }
+    fn audio(timestamp_ns: u64, bytes: Arc<Vec<u8>>) -> Item {
+        Item {
+            timestamp_ns,
+            kind: Kind::Audio,
+            keyframe: false,
+            catch_up: false,
+            bytes,
+        }
+    }
+}
+
+/// One receiver's outgoing queue.
+struct Conn {
+    addr: SocketAddr,
+    name: String,
+    queue: Mutex<VecDeque<Item>>,
+    /// Pings to answer, oldest first: (t1, t2). Answered ahead of media, with
+    /// t3 stamped at write time.
+    pongs: Mutex<VecDeque<(u64, u64)>>,
+    dropped: AtomicU64,
+    ready: Condvar,
+    closed: AtomicBool,
+    socket: Option<TcpStream>,
+    lagging: Episode,
+    /// Set when video was dropped: later video that is not a keyframe cannot
+    /// decode, so it is dropped too until the next keyframe.
+    awaiting_keyframe: AtomicBool,
+    /// Last time this receiver was sent the cached group of pictures.
+    last_gop: Mutex<Option<Instant>>,
+}
+
+impl Conn {
+    fn new(addr: SocketAddr, name: String, socket: Option<TcpStream>) -> Conn {
+        Conn {
+            addr,
+            name,
+            queue: Mutex::new(VecDeque::new()),
+            pongs: Mutex::new(VecDeque::new()),
+            dropped: AtomicU64::new(0),
+            ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+            socket,
+            lagging: Episode::new("receiver lagging, dropping video"),
+            awaiting_keyframe: AtomicBool::new(false),
+            last_gop: Mutex::new(None),
+        }
+    }
+
+    /// Queues an item. Video is dropped while the queue spans more than
+    /// [`MAX_QUEUED`] of media; audio and control are always kept up to a
+    /// hard message cap.
+    fn push(&self, item: Item, context: &str) {
+        let mut queue = lock(&self.queue);
+        let span = queue
+            .iter()
+            .find(|i| i.kind != Kind::Control && !i.catch_up)
+            .map(|oldest| item.timestamp_ns.saturating_sub(oldest.timestamp_ns))
+            .unwrap_or(0);
+        let lagging = queue.len() >= MAX_QUEUED_MESSAGES
+            || (item.kind == Kind::Video && span > MAX_QUEUED.as_nanos() as u64);
+        let context = format!("{context} → {}", self.addr);
+        if lagging && item.kind != Kind::Control {
+            if item.kind == Kind::Video {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.awaiting_keyframe.store(true, Ordering::Relaxed);
+            }
+            self.lagging.hit(&context);
+            return;
+        }
+        if item.kind == Kind::Video && self.awaiting_keyframe.load(Ordering::Relaxed) {
+            if !item.keyframe {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.awaiting_keyframe.store(false, Ordering::Relaxed);
+        }
+        if item.kind == Kind::Video {
+            self.lagging.clear(&context);
+        }
+        queue.push_back(item);
+        self.ready.notify_one();
+    }
+
+    /// Milliseconds of media between the oldest and newest queued item.
+    fn queued_ms(&self) -> u32 {
+        let queue = lock(&self.queue);
+        let mut media = queue
+            .iter()
+            .filter(|i| i.kind != Kind::Control && !i.catch_up);
+        let first = media.next().map(|i| i.timestamp_ns);
+        let last = media.next_back().map(|i| i.timestamp_ns);
+        match (first, last) {
+            (Some(first), Some(last)) => (last.saturating_sub(first) / 1_000_000) as u32,
+            _ => 0,
+        }
+    }
+
+    fn answer_ping(&self, t1: u64, t2: u64) {
+        lock(&self.pongs).push_back((t1, t2));
+        // Take the queue lock so the writer cannot miss the wake-up.
+        let _queue = lock(&self.queue);
+        self.ready.notify_one();
+    }
+
+    fn info(&self) -> ReceiverInfo {
+        ReceiverInfo {
+            addr: self.addr,
+            name: self.name.clone(),
+            queued_ms: self.queued_ms(),
+            dropped_frames: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn write_loop(&self, mut stream: Box<dyn Write + Send>, shared: &Shared) {
+        let context = shared.context();
+        let mut last_stats = clock::now();
+        loop {
+            // Pongs first: t3 is stamped now, so queued media cannot skew it.
+            while let Some((t1, t2)) = lock(&self.pongs).pop_front() {
+                let pong = Message::Pong(Pong {
+                    t1,
+                    t2,
+                    t3: clock::now(),
+                });
+                if let Err(e) = proto::write_message(&mut stream, &pong) {
+                    log::info!("{context}: write to {} failed: {e}", self.addr);
+                    self.close();
+                    return;
+                }
+            }
+            if clock::now().saturating_sub(last_stats) >= STATS_INTERVAL_NS {
+                last_stats = clock::now();
+                let stats = Message::SenderStats(SenderStats {
+                    queued_ms: self.queued_ms(),
+                    dropped_frames: self.dropped.load(Ordering::Relaxed),
+                    encode_us: shared.encode_us.load(Ordering::Relaxed) as u32,
+                });
+                if let Err(e) = proto::write_message(&mut stream, &stats) {
+                    log::info!("{context}: write to {} failed: {e}", self.addr);
+                    self.close();
+                    return;
+                }
+            }
+            let item = {
+                let mut queue = lock(&self.queue);
+                loop {
+                    if self.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !lock(&self.pongs).is_empty() {
+                        break None;
+                    }
+                    if let Some(item) = queue.pop_front() {
+                        break Some(item);
+                    }
+                    queue = self
+                        .ready
+                        .wait_timeout(queue, Duration::from_millis(200))
+                        .map(|(q, _)| q)
+                        .unwrap_or_else(|p| p.into_inner().0);
+                    if clock::now().saturating_sub(last_stats) >= STATS_INTERVAL_NS {
+                        break None;
+                    }
+                }
+            };
+            let Some(item) = item else { continue };
+            if let Err(e) = stream.write_all(&item.bytes) {
+                log::info!("{context}: write to {} failed: {e}", self.addr);
+                self.close();
+                return;
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        self.ready.notify_all();
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name.to_owned()).spawn(f)
+}

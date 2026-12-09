@@ -1,0 +1,99 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Locks, ignoring poisoning: a panicked worker must not wedge shutdown.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Sleeps up to `total`, returning early once `stop` is set.
+pub(crate) fn sleep_unless(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Logs a recurring condition once when it starts and once when it ends,
+/// with the number of occurrences, instead of once per occurrence.
+pub(crate) struct Episode {
+    what: &'static str,
+    active: AtomicBool,
+    count: AtomicU64,
+}
+
+impl Episode {
+    pub(crate) const fn new(what: &'static str) -> Episode {
+        Episode {
+            what,
+            active: AtomicBool::new(false),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn hit(&self, context: &str) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        if !self.active.swap(true, Ordering::AcqRel) {
+            log::warn!("{context}: {} started", self.what);
+        }
+    }
+
+    pub(crate) fn clear(&self, context: &str) {
+        if self.active.swap(false, Ordering::AcqRel) {
+            let n = self.count.swap(0, Ordering::Relaxed);
+            log::info!("{context}: {} ended after {n}", self.what);
+        }
+    }
+}
+
+/// Worker threads for JPEG encode or decode: half the cores, 1..=8.
+pub(crate) fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 8))
+        .unwrap_or(2)
+}
+
+/// Turns on TCP keepalive with short timers, so a peer that vanishes (power
+/// loss, cable pulled) is noticed within about 5 s rather than the OS default
+/// of hours. Media flows continuously, so idle probes cost nothing.
+pub(crate) fn keepalive(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(2))
+        .with_interval(Duration::from_secs(1));
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(3);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
+/// Cuts `name` to the protocol's string limit at a character boundary.
+pub(crate) fn fit_name(mut name: String) -> String {
+    let max = proto::limits::STRING;
+    if name.len() > max {
+        let mut end = max;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
+/// Noise prologue: the receiver's Hello then the sender's, encoded. Both
+/// sides re-encode the parsed Hellos, so tampering with either in transit
+/// fails the handshake (docs/DESIGN.md §10).
+pub(crate) fn prologue(receiver: &proto::Hello, sender: &proto::Hello) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for hello in [receiver, sender] {
+        // Cannot fail: a Hello that was decoded or built from a fitted config
+        // is within the limits encoding checks.
+        let _ = proto::encode(&proto::Message::Hello(hello.clone()), &mut bytes);
+    }
+    bytes
+}

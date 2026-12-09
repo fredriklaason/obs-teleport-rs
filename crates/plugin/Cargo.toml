@@ -1,0 +1,22 @@
+[package]
+name = "obs-teleport-rs"
+description = "OBS Studio plugin: send scenes and sources between OBS instances on a LAN"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# The cdylib only links inside OBS (libobs symbols resolve at load time), so it
+# has no test harness; behaviour is tested in the OBS-free crates and by
+# `cargo xtask smoke`.
+test = false
+doctest = false
+
+[dependencies]
+obs.workspace = true
+engine = { path = "../engine" }
+gethostname = "1"
+log = "0.4"
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,6 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[env]
+# OBS Studio 32 supports macOS 12 and later.
+MACOSX_DEPLOYMENT_TARGET = "12.0"

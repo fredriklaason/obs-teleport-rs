@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, lib: libobs_teleport_rs.dylib, test: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, lib: libobs_teleport_rs.dylib, test: false }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, lib: obs_teleport_rs.dll, test: true }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc, lib: obs_teleport_rs.dll, test: false }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, lib: libobs_teleport_rs.so, test: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, lib: libobs_teleport_rs.so, test: true }
+    steps:
+      - uses: actions/checkout@v4
+      # bindgen needs libclang; the static libjpeg-turbo build needs cmake
+      # (preinstalled on all runners) and nasm for x86_64 SIMD.
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      # ffmpeg@7 is the FFmpeg major OBS 32 ships; the decode tests load it
+      # and must not skip on macOS.
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install nasm ffmpeg@7
+          echo "TELEPORT_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          Add-Content $env:GITHUB_PATH "C:\Program Files\NASM"
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --package obs-teleport-rs --target ${{ matrix.target }}
+      - if: matrix.test
+        run: cargo test --workspace --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-teleport-rs-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.lib }}

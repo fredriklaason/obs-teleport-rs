@@ -1,0 +1,34 @@
+//! obs-teleport-rs wire protocol (docs/DESIGN.md §4, §5, §7).
+//!
+//! Callers work with typed [`Message`]s and never see offsets. Framing is
+//! `type: u16, flags: u16, len: u32` followed by `len` payload bytes, all
+//! little-endian. Payload layouts are private to this crate; any change to them
+//! updates the golden fixtures in `fixtures/proto/` and [`PROTOCOL_VERSION`] in
+//! the same commit.
+
+pub mod announce;
+pub mod clock;
+mod frame;
+pub mod limits;
+mod message;
+pub mod pairing;
+pub mod secure;
+
+pub use frame::{EncodeError, ReadError, encode, read_hello, read_message, write_message};
+pub use message::{
+    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, SenderStats, StreamInfo,
+    Transfer, Video, VideoInfo,
+};
+
+/// Version of the wire format described by this crate.
+/// 3: Ping, Pong and SenderStats (P2).
+/// 4: `Hello.auth` and the Noise handshake after Hello (P4).
+/// 5: H.264/HEVC codecs, StreamInfo transfer and extradata, Video catch-up
+///    flag, KeyframeRequest (P5).
+/// 6: StreamInfo audio track bitmask and Audio track number (P6).
+/// 7: Video alpha flag with a greyscale alpha JPEG after the colour one (P7).
+pub const PROTOCOL_VERSION: u16 = 7;
+
+/// OBS has six audio mixes; `Audio::track` and `StreamInfo::audio_tracks`
+/// stay below this.
+pub const MAX_AUDIO_TRACKS: u8 = 6;
