@@ -24,7 +24,7 @@ use proto::{Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, Stre
 use crate::clock;
 use crate::discovery::Discovery;
 use crate::stats::{Recorder, Stats};
-use crate::util::{Episode, lock, sleep_unless};
+use crate::util::{Episode, STATS_LOG_INTERVAL_NS, lock, sleep_unless};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -33,7 +33,6 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// Retry after a pairing failure; a new code restarts the receiver anyway.
 const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
-const STATS_LOG_INTERVAL: u64 = 60_000_000_000;
 
 /// Which sender to show.
 #[derive(Clone, Debug, PartialEq)]
@@ -436,6 +435,9 @@ fn connection_loop(shared: &Shared, decoders: Decoders) {
             Ok(()) => Status::Disconnected("sender closed the connection".into()),
             Err(Ended(status)) => status,
         };
+        if let Some(summary) = lock(&shared.stats).session_summary(clock::now()) {
+            log::info!("{}: {summary}", shared.config.name);
+        }
         // Invalidate frames still in the decoders, then blank the source.
         shared.generation.fetch_add(1, Ordering::AcqRel);
         lock(&shared.socket).take();
@@ -750,9 +752,9 @@ fn read_media(
             return Ok(());
         }
         let now = clock::now();
-        if now.saturating_sub(last_log) >= STATS_LOG_INTERVAL {
+        if now.saturating_sub(last_log) >= STATS_LOG_INTERVAL_NS {
             last_log = now;
-            if let Some(stats) = lock(&shared.stats).snapshot(now) {
+            if let Some(stats) = lock(&shared.stats).minute(now) {
                 log::info!("{}: {}", shared.config.name, stats.summary());
             }
         }

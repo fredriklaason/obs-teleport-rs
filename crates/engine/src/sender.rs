@@ -25,7 +25,7 @@ use proto::{
 
 use crate::clock;
 use crate::discovery::{Announcer, Discovery};
-use crate::util::{Episode, lock};
+use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, lock};
 
 /// How much media a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -733,8 +733,9 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
     conn.close();
     let _ = writer_thread.join();
     log::info!(
-        "{context}: receiver '{}' at {addr} disconnected",
-        hello.name
+        "{context}: receiver '{}' at {addr} disconnected {}",
+        hello.name,
+        conn.summary()
     );
 }
 
@@ -879,6 +880,10 @@ struct Conn {
     awaiting_keyframe: AtomicBool,
     /// Last time this receiver was sent the cached group of pictures.
     last_gop: Mutex<Option<Instant>>,
+    /// When it connected, and what was written to it since, for the log.
+    connected_at: u64,
+    sent_frames: AtomicU64,
+    sent_bytes: AtomicU64,
 }
 
 impl Conn {
@@ -895,7 +900,21 @@ impl Conn {
             lagging: Episode::new("receiver lagging, dropping video"),
             awaiting_keyframe: AtomicBool::new(false),
             last_gop: Mutex::new(None),
+            connected_at: clock::now(),
+            sent_frames: AtomicU64::new(0),
+            sent_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// One line for the log when the receiver disconnects.
+    fn summary(&self) -> String {
+        format!(
+            "after {}: {} frames, {:.1} GB sent, {} dropped",
+            duration(clock::now().saturating_sub(self.connected_at)),
+            self.sent_frames.load(Ordering::Relaxed),
+            self.sent_bytes.load(Ordering::Relaxed) as f64 / 1e9,
+            self.dropped.load(Ordering::Relaxed),
+        )
     }
 
     /// Queues an item. Video is dropped while the queue spans more than
@@ -966,6 +985,11 @@ impl Conn {
     fn write_loop(&self, mut stream: Box<dyn Write + Send>, shared: &Shared) {
         let context = shared.context();
         let mut last_stats = clock::now();
+        // The minute log: when it last ran, the totals then, and the
+        // largest queue reported since.
+        let mut last_log = last_stats;
+        let mut logged = (0, 0, 0);
+        let mut peak_queue_ms = 0;
         loop {
             // Pongs first: t3 is stamped now, so queued media cannot skew it.
             while let Some((t1, t2)) = lock(&self.pongs).pop_front() {
@@ -982,8 +1006,28 @@ impl Conn {
             }
             if clock::now().saturating_sub(last_stats) >= STATS_INTERVAL_NS {
                 last_stats = clock::now();
+                let queued_ms = self.queued_ms();
+                peak_queue_ms = peak_queue_ms.max(queued_ms);
+                if last_stats.saturating_sub(last_log) >= STATS_LOG_INTERVAL_NS {
+                    let totals = (
+                        self.sent_frames.load(Ordering::Relaxed),
+                        self.sent_bytes.load(Ordering::Relaxed),
+                        self.dropped.load(Ordering::Relaxed),
+                    );
+                    let seconds = last_stats.saturating_sub(last_log) as f64 / 1e9;
+                    log::info!(
+                        "{context}: to '{}': {:.0} fps, {:.0} Mbit/s, encode {:.1} ms, queue peak {peak_queue_ms} ms, {} dropped ({} total)",
+                        self.name,
+                        (totals.0 - logged.0) as f64 / seconds,
+                        (totals.1 - logged.1) as f64 * 8.0 / 1e6 / seconds,
+                        shared.encode_us.load(Ordering::Relaxed) as f64 / 1e3,
+                        totals.2 - logged.2,
+                        totals.2,
+                    );
+                    (last_log, logged, peak_queue_ms) = (last_stats, totals, 0);
+                }
                 let stats = Message::SenderStats(SenderStats {
-                    queued_ms: self.queued_ms(),
+                    queued_ms,
                     dropped_frames: self.dropped.load(Ordering::Relaxed),
                     encode_us: shared.encode_us.load(Ordering::Relaxed) as u32,
                 });
@@ -1020,6 +1064,11 @@ impl Conn {
                 log::info!("{context}: write to {} failed: {e}", self.addr);
                 self.close();
                 return;
+            }
+            self.sent_bytes
+                .fetch_add(item.bytes.len() as u64, Ordering::Relaxed);
+            if item.kind == Kind::Video {
+                self.sent_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

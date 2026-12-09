@@ -21,6 +21,21 @@ pub(crate) fn sleep_unless(stop: &AtomicBool, total: Duration) {
     }
 }
 
+/// How often senders and receivers log a stats line per connection: often
+/// enough to place a problem in a stream, little enough that a 10-hour
+/// stream adds about 150 KB to OBS's log.
+pub(crate) const STATS_LOG_INTERVAL_NS: u64 = 60_000_000_000;
+
+/// A connection's age for the log, like "2h05m", "42m10s" or "12s".
+pub(crate) fn duration(ns: u64) -> String {
+    let s = ns / 1_000_000_000;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s:02}s"),
+        (h, m, _) => format!("{h}h{m:02}m"),
+    }
+}
+
 /// Logs a recurring condition once when it starts and once when it ends,
 /// with the number of occurrences, instead of once per occurrence.
 pub(crate) struct Episode {
