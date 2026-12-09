@@ -5,6 +5,10 @@
 - Any Source with "Keep Transparency" no longer crushes blacks and clips
   whites. OBS renders the source at 0..255 but labelled it limited range
   (OBS's default), so the receiver stretched 16..235 to 0..255.
+- Turning "Keep Transparency" on or off no longer freezes the Any Source
+  filter's video for receivers already connected. Changing a setting that
+  leaves the sender as it was dropped the filter's receiver count to 0, so
+  it stopped rendering until they reconnected.
 
 ## 1.2.0 (2026-12-09)
 

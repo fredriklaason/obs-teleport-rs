@@ -146,15 +146,12 @@ impl Route {
         };
         capture(&self.key, idle, idle_capturing, false);
         let key = self.key.clone();
-        let callback_capturing = capturing.clone();
-        let stopped = self.sender.set(config, move |receivers| {
-            capture(&key, output, &callback_capturing, receivers > 0);
+        // A stopped sender reports 0 receivers before the next one starts,
+        // which stops capture; the new sender starts it again when a
+        // receiver connects.
+        self.sender.set(config, move |receivers| {
+            capture(&key, output, &capturing, receivers > 0);
         });
-        // The old sender's receivers are gone and its callback is silent; the
-        // new sender starts capture again when a receiver connects.
-        if stopped {
-            capture(&self.key, output, &capturing, false);
-        }
     }
 
     fn stop(&self) {

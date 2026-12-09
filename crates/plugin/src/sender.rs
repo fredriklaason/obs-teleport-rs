@@ -274,23 +274,28 @@ impl Slot {
     }
 
     /// Runs `desired` if it differs from what runs now; `None` stops.
-    /// Returns whether a running sender was stopped.
+    /// When a running sender stops, its receivers are gone: `on_receivers`
+    /// hears 0 before the next sender starts, and nothing when the config is
+    /// unchanged.
     pub fn set(
         &self,
         desired: Option<SenderConfig>,
         on_receivers: impl Fn(usize) + Send + Sync + 'static,
-    ) -> bool {
+    ) {
         let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if guard.as_ref().map(|(config, _)| config) == desired.as_ref() {
-            return false;
+            return;
         }
         let old = guard.take();
         drop(guard);
-        let stopped = old.is_some();
-        drop(old);
+        if old.is_some() {
+            // Dropping the sender silences its callback first.
+            drop(old);
+            on_receivers(0);
+        }
 
         let Some(config) = desired else {
-            return stopped;
+            return;
         };
         let Some(discovery) = crate::discovery() else {
             obs::log!(
@@ -298,7 +303,7 @@ impl Slot {
                 "discovery is unavailable; cannot send '{}'",
                 config.name
             );
-            return stopped;
+            return;
         };
         match Sender::start(config.clone(), &discovery, on_receivers) {
             Ok(sender) => {
@@ -316,7 +321,6 @@ impl Slot {
                 config.name
             ),
         }
-        stopped
     }
 }
 

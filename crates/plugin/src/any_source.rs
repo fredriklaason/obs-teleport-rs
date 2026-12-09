@@ -56,8 +56,6 @@ impl AnySourceFilter {
         let config = sender::sender_config(settings, Codec::Jpeg, true, 1);
         let (sender, receivers) = (self.sender.clone(), self.receivers.clone());
         self.lifecycle.run(move || {
-            // A restarted sender has no receivers yet.
-            receivers.store(0, Ordering::Release);
             sender.set(config, move |n| receivers.store(n, Ordering::Release));
         });
     }
