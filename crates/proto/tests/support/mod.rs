@@ -7,16 +7,18 @@
 use proto::announce::Auth;
 use proto::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong,
-    SenderStats, StreamInfo, Transfer, Video, VideoInfo, encode,
+    SenderStats, StreamInfo, Transfer, Video, VideoInfo, VideoPart, encode,
 };
 
 /// One representative message per type, named after its fixture file.
 pub fn golden_messages() -> Vec<(&'static str, Message)> {
     vec![
         ("hello", hello()),
+        ("hello_receiver", receiver_hello()),
         ("stream_info", stream_info()),
         ("video", video(b"\xff\xd8 jpeg bytes \xff\xd9".to_vec())),
         ("video_alpha", video_alpha()),
+        ("video_part", video_part()),
         ("audio", audio()),
         (
             "bye",
@@ -53,6 +55,27 @@ pub fn hello() -> Message {
         name: "Studio PC".into(),
         codecs: vec![Codec::Jpeg],
         auth: Auth::Paired,
+    })
+}
+
+/// A receiver's Hello that takes JPEG frames in parts.
+pub fn receiver_hello() -> Message {
+    Message::Hello(Hello {
+        protocol: PROTOCOL_VERSION,
+        plugin_version: "1.2.0".into(),
+        id: "9b1d-receiver".into(),
+        name: "Stream PC".into(),
+        codecs: vec![Codec::Hevc, Codec::H264, Codec::Jpeg, Codec::JpegStrips],
+        auth: Auth::Open,
+    })
+}
+
+pub fn video_part() -> Message {
+    Message::VideoPart(VideoPart {
+        timestamp_ns: 1_234_567_890_789,
+        index: 3,
+        last: true,
+        data: b"\xff\xd2 strip 3 \xff\xd9".to_vec(),
     })
 }
 

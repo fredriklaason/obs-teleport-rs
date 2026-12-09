@@ -2,8 +2,12 @@
 //! encoded bytes out to every receiver (docs/DESIGN.md §4, §8, §9).
 //!
 //! Threads: one acceptor, one handshake/reader and one writer per receiver,
-//! a pool of JPEG encoders and one orderer that restores capture order. All of
-//! them are joined when the [`Sender`] drops.
+//! and one JPEG encode thread. All of them are joined when the [`Sender`]
+//! drops.
+//!
+//! A receiver that lists [`Codec::JpegStrips`] gets each JPEG frame in parts,
+//! a strip at a time as the strips are coded ([`proto::VideoPart`]); every
+//! other receiver gets the whole frame ([`Video`]) once it is done.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -20,7 +24,7 @@ use proto::pairing::PairingCode;
 use proto::secure::Session;
 use proto::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, SenderStats,
-    StreamInfo, Transfer, Video, VideoInfo,
+    StreamInfo, Transfer, Video, VideoInfo, VideoPart,
 };
 
 use crate::clock;
@@ -30,6 +34,7 @@ use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, lock};
 /// How much media a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
 /// Hard cap on queued messages per receiver, whatever their timestamps say.
+/// A frame's parts count as one message.
 const MAX_QUEUED_MESSAGES: usize = 2_000;
 /// Largest group of pictures kept for late joiners (about 1 s at 100 Mbps
 /// plus headroom); a larger one is dropped and joiners wait for a keyframe.
@@ -460,13 +465,50 @@ impl Shared {
     }
 
     fn broadcast(&self, item: Item) {
-        for conn in lock(&self.conns).iter() {
+        self.broadcast_to(item, |_| true);
+    }
+
+    fn broadcast_to(&self, item: Item, to: impl Fn(&Conn) -> bool) {
+        for conn in lock(&self.conns).iter().filter(|c| to(c)) {
             conn.push(item.clone(), self.context());
+        }
+    }
+
+    /// Whether any receiver takes frames in parts, and any takes them whole.
+    fn audience(&self) -> (bool, bool) {
+        let conns = lock(&self.conns);
+        (
+            conns.iter().any(|c| c.parts),
+            conns.iter().any(|c| !c.parts),
+        )
+    }
+
+    /// Sends one part of a frame to the receivers that take parts.
+    fn send_part(&self, timestamp_ns: u64, part: media::jpeg::Part<'_>) {
+        let message = Message::VideoPart(VideoPart {
+            timestamp_ns,
+            index: part.index,
+            last: part.last,
+            data: part.data.to_vec(),
+        });
+        let mut bytes = Vec::new();
+        match proto::encode(&message, &mut bytes) {
+            Ok(()) => {
+                let item = Item::part(timestamp_ns, part.index, part.last, Arc::new(bytes));
+                self.broadcast_to(item, |c| c.parts);
+            }
+            Err(e) => log::warn!("{}: frame part not sent: {e}", self.context()),
         }
     }
 }
 
-/// Encodes frames in capture order and sends each as soon as it is done.
+/// Whether a receiver takes JPEG frames in parts: the one capability check.
+fn takes_parts(hello: &Hello) -> bool {
+    hello.codecs.contains(&Codec::JpegStrips)
+}
+
+/// Encodes frames in capture order and sends each as soon as it is done, or
+/// each part as soon as it is done to receivers that take parts.
 fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     let mut encoder = match media::jpeg::Encoder::new() {
         Ok(encoder) => encoder,
@@ -482,20 +524,35 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
         // A panic costs the frame, not the sender (docs/DESIGN.md D7).
         let encode = std::panic::AssertUnwindSafe(|| {
             job.frame.as_frame_ref().and_then(|frame| {
+                let quality = shared.config.quality;
+                let (parts, whole) = shared.audience();
+                // A format that can carry alpha travels whole, colour and
+                // alpha together, even while opaque: switching paths frame
+                // by frame could show frames out of order.
+                let in_parts = parts && !frame.format().has_alpha();
                 jpeg.clear();
-                if let Err(e) = encoder.encode(&frame, shared.config.quality, &mut jpeg) {
+                let encoded = if in_parts {
+                    encoder.encode_parts(&frame, quality, &mut jpeg, &mut |part| {
+                        shared.send_part(job.timestamp_ns, part)
+                    })
+                } else {
+                    encoder.encode(&frame, quality, &mut jpeg)
+                };
+                if let Err(e) = encoded {
                     log::warn!("{}: JPEG encode failed: {e}", shared.context());
                     return None;
                 }
+                if in_parts && !whole {
+                    return None;
+                }
                 // Opaque frames and formats without alpha send none.
-                let has_alpha =
-                    match encoder.encode_alpha(&frame, shared.config.quality, &mut alpha) {
-                        Ok(has_alpha) => has_alpha,
-                        Err(e) => {
-                            log::warn!("{}: alpha encode failed: {e}", shared.context());
-                            false
-                        }
-                    };
+                let has_alpha = match encoder.encode_alpha(&frame, quality, &mut alpha) {
+                    Ok(has_alpha) => has_alpha,
+                    Err(e) => {
+                        log::warn!("{}: alpha encode failed: {e}", shared.context());
+                        false
+                    }
+                };
                 let message = Message::Video(Video {
                     timestamp_ns: job.timestamp_ns,
                     keyframe: true,
@@ -516,7 +573,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                     }
                 }
                 match encoded {
-                    Ok(()) => Some(Arc::new(bytes)),
+                    Ok(()) => Some((Arc::new(bytes), in_parts)),
                     Err(e) => {
                         log::warn!("{}: frame not sent: {e}", shared.context());
                         None
@@ -524,7 +581,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                 }
             })
         });
-        let bytes = std::panic::catch_unwind(encode);
+        let whole = std::panic::catch_unwind(encode);
         let took = started.elapsed().as_micros() as u64;
         let average = shared.encode_us.load(Ordering::Relaxed);
         shared.encode_us.store(
@@ -535,7 +592,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
             },
             Ordering::Relaxed,
         );
-        let bytes = bytes.unwrap_or_else(|_| {
+        let whole = whole.unwrap_or_else(|_| {
             log::error!("{}: JPEG encoder panicked", shared.context());
             if let Ok(fresh) = media::jpeg::Encoder::new() {
                 encoder = fresh;
@@ -544,8 +601,10 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
             None
         });
         let _ = shared.free.0.try_send(job.frame);
-        if let Some(bytes) = bytes {
-            shared.broadcast(Item::video(job.timestamp_ns, true, bytes));
+        if let Some((bytes, in_parts)) = whole {
+            // Receivers that took this frame in parts have it already.
+            let item = Item::video(job.timestamp_ns, true, bytes);
+            shared.broadcast_to(item, |c| !(in_parts && c.parts));
         }
     }
 }
@@ -678,7 +737,12 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         *deadline = None;
     }
 
-    let conn = Arc::new(Conn::new(addr, hello.name.clone(), socket.try_clone().ok()));
+    let conn = Arc::new(Conn::new(
+        addr,
+        hello.name.clone(),
+        socket.try_clone().ok(),
+        takes_parts(&hello),
+    ));
     conn.answer_ping(first_ping.0, first_ping.1);
     let writer_thread = {
         let (conn, shared) = (conn.clone(), shared.clone());
@@ -811,6 +875,8 @@ struct Item {
     /// Cached video for a joining receiver: older than live media by up to a
     /// group of pictures, so it does not count as queued media.
     catch_up: bool,
+    /// A part of a frame: its index and whether it is the last.
+    part: Option<(u16, bool)>,
     bytes: Arc<Vec<u8>>,
 }
 
@@ -839,6 +905,7 @@ impl Item {
             kind: Kind::Control,
             keyframe: false,
             catch_up: false,
+            part: None,
             bytes,
         }
     }
@@ -848,8 +915,19 @@ impl Item {
             kind: Kind::Video,
             keyframe,
             catch_up: false,
+            part: None,
             bytes,
         }
+    }
+    fn part(timestamp_ns: u64, index: u16, last: bool, bytes: Arc<Vec<u8>>) -> Item {
+        Item {
+            part: Some((index, last)),
+            ..Item::video(timestamp_ns, true, bytes)
+        }
+    }
+    /// A part after the first of a frame: it rides on its first part.
+    fn continues(&self) -> bool {
+        self.part.is_some_and(|(index, _)| index > 0)
     }
     fn audio(timestamp_ns: u64, bytes: Arc<Vec<u8>>) -> Item {
         Item {
@@ -857,6 +935,7 @@ impl Item {
             kind: Kind::Audio,
             keyframe: false,
             catch_up: false,
+            part: None,
             bytes,
         }
     }
@@ -866,7 +945,9 @@ impl Item {
 struct Conn {
     addr: SocketAddr,
     name: String,
-    queue: Mutex<VecDeque<Item>>,
+    /// Takes JPEG frames in parts.
+    parts: bool,
+    queue: Mutex<Queue>,
     /// Pings to answer, oldest first: (t1, t2). Answered ahead of media, with
     /// t3 stamped at write time.
     pongs: Mutex<VecDeque<(u64, u64)>>,
@@ -886,12 +967,24 @@ struct Conn {
     sent_bytes: AtomicU64,
 }
 
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<Item>,
+    /// Queued parts after the first of their frame, which do not count
+    /// toward [`MAX_QUEUED_MESSAGES`].
+    continuations: usize,
+    /// The frame whose parts are being queued, by timestamp: its first part
+    /// was kept, so every later one is too.
+    taking: Option<u64>,
+}
+
 impl Conn {
-    fn new(addr: SocketAddr, name: String, socket: Option<TcpStream>) -> Conn {
+    fn new(addr: SocketAddr, name: String, socket: Option<TcpStream>, parts: bool) -> Conn {
         Conn {
             addr,
             name,
-            queue: Mutex::new(VecDeque::new()),
+            parts,
+            queue: Mutex::new(Queue::default()),
             pongs: Mutex::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
             ready: Condvar::new(),
@@ -919,15 +1012,32 @@ impl Conn {
 
     /// Queues an item. Video is dropped while the queue spans more than
     /// [`MAX_QUEUED`] of media; audio and control are always kept up to a
-    /// hard message cap.
+    /// hard message cap. A frame in parts is kept or dropped whole, at its
+    /// first part, so a receiver never gets half a frame.
     fn push(&self, item: Item, context: &str) {
         let mut queue = lock(&self.queue);
+        if item.continues() {
+            if queue.taking == Some(item.timestamp_ns) {
+                if item.part.is_some_and(|(_, last)| last) {
+                    queue.taking = None;
+                }
+                queue.continuations += 1;
+                queue.items.push_back(item);
+                self.ready.notify_one();
+            }
+            return;
+        }
+        if item.kind == Kind::Video {
+            // A new frame: the one before it, if unfinished, is over.
+            queue.taking = None;
+        }
         let span = queue
+            .items
             .iter()
             .find(|i| i.kind != Kind::Control && !i.catch_up)
             .map(|oldest| item.timestamp_ns.saturating_sub(oldest.timestamp_ns))
             .unwrap_or(0);
-        let lagging = queue.len() >= MAX_QUEUED_MESSAGES
+        let lagging = queue.items.len() - queue.continuations >= MAX_QUEUED_MESSAGES
             || (item.kind == Kind::Video && span > MAX_QUEUED.as_nanos() as u64);
         let context = format!("{context} → {}", self.addr);
         if lagging && item.kind != Kind::Control {
@@ -948,7 +1058,10 @@ impl Conn {
         if item.kind == Kind::Video {
             self.lagging.clear(&context);
         }
-        queue.push_back(item);
+        if item.part == Some((0, false)) {
+            queue.taking = Some(item.timestamp_ns);
+        }
+        queue.items.push_back(item);
         self.ready.notify_one();
     }
 
@@ -956,6 +1069,7 @@ impl Conn {
     fn queued_ms(&self) -> u32 {
         let queue = lock(&self.queue);
         let mut media = queue
+            .items
             .iter()
             .filter(|i| i.kind != Kind::Control && !i.catch_up);
         let first = media.next().map(|i| i.timestamp_ns);
@@ -1046,7 +1160,10 @@ impl Conn {
                     if !lock(&self.pongs).is_empty() {
                         break None;
                     }
-                    if let Some(item) = queue.pop_front() {
+                    if let Some(item) = queue.items.pop_front() {
+                        if item.continues() {
+                            queue.continuations -= 1;
+                        }
                         break Some(item);
                     }
                     queue = self
@@ -1067,7 +1184,7 @@ impl Conn {
             }
             self.sent_bytes
                 .fetch_add(item.bytes.len() as u64, Ordering::Relaxed);
-            if item.kind == Kind::Video {
+            if item.kind == Kind::Video && !item.continues() {
                 self.sent_frames.fetch_add(1, Ordering::Relaxed);
             }
         }

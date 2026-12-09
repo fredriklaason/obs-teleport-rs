@@ -1,6 +1,7 @@
 //! Golden fixtures: `fixtures/proto/<type>.bin`, one per message type.
 //! `UPDATE_FIXTURES=1 cargo test -p proto` rewrites them; a format change must
-//! also bump `PROTOCOL_VERSION`.
+//! also bump `PROTOCOL_VERSION`, unless it only adds a message type that is
+//! sent to peers that ask for it (see the crate docs).
 
 mod support;
 

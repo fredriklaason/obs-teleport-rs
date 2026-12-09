@@ -959,3 +959,371 @@ fn transparency_arrives_and_opaque_frames_carry_none() {
         "an opaque frame sends no alpha"
     );
 }
+
+// ---- Frames in parts (proto::VideoPart) ----
+
+/// The codecs a 1.1.x receiver lists in its Hello.
+fn released_receiver_codecs() -> Vec<Codec> {
+    vec![Codec::Hevc, Codec::H264, Codec::Jpeg]
+}
+
+/// A receiver written by hand that lists `codecs`, connected and counted by
+/// the sender.
+fn hand_receiver(sender: &Sender, codecs: Vec<Codec>) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    proto::write_message(
+        &mut stream,
+        &Message::Hello(Hello {
+            protocol: proto::PROTOCOL_VERSION,
+            plugin_version: "hand".into(),
+            id: "hand".into(),
+            name: "hand".into(),
+            codecs,
+            auth: proto::announce::Auth::Open,
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        proto::read_message(&mut stream).unwrap(),
+        Some(Message::Hello(_))
+    ));
+    proto::write_message(&mut stream, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() == 0 {
+        assert!(Instant::now() < deadline, "never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stream
+}
+
+/// How a frame reached a hand receiver.
+#[derive(Debug)]
+enum Arrival {
+    Whole(Vec<u8>),
+    /// Each part's index and last flag, and the parts joined.
+    Parts(Vec<(u16, bool)>, Vec<u8>),
+}
+
+/// Reads video from `stream` until `frames` frames are complete or nothing
+/// arrives for `quiet`, by timestamp, in arrival order.
+fn read_video(stream: &mut TcpStream, frames: usize, quiet: Duration) -> Vec<(u64, Arrival)> {
+    stream.set_read_timeout(Some(quiet)).unwrap();
+    let mut arrived: Vec<(u64, Arrival)> = Vec::new();
+    let complete = |a: &[(u64, Arrival)]| {
+        a.iter()
+            .filter(|(_, a)| match a {
+                Arrival::Whole(_) => true,
+                Arrival::Parts(parts, _) => parts.last().is_some_and(|p| p.1),
+            })
+            .count()
+    };
+    while complete(&arrived) < frames {
+        match proto::read_message(stream) {
+            Ok(Some(Message::Video(video))) => {
+                arrived.push((video.timestamp_ns, Arrival::Whole(video.data)))
+            }
+            Ok(Some(Message::VideoPart(part))) => match arrived.last_mut() {
+                Some((t, Arrival::Parts(parts, data))) if *t == part.timestamp_ns => {
+                    parts.push((part.index, part.last));
+                    data.extend(part.data);
+                }
+                _ => arrived.push((
+                    part.timestamp_ns,
+                    Arrival::Parts(vec![(part.index, part.last)], part.data),
+                )),
+            },
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    arrived
+}
+
+/// The luma at the first pixel of a JPEG.
+fn first_luma(jpeg: &[u8]) -> u8 {
+    let mut frame = engine::media::OwnedFrame::new();
+    engine::media::jpeg::Decoder::new()
+        .unwrap()
+        .decode(jpeg, &mut frame)
+        .unwrap();
+    frame.plane(0).unwrap().data[0]
+}
+
+fn several_cores() -> bool {
+    std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
+}
+
+#[test]
+fn a_receiver_that_takes_parts_gets_each_frame_in_parts_that_join_into_its_jpeg() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "parts");
+    let mut codecs = released_receiver_codecs();
+    codecs.push(Codec::JpegStrips);
+    let mut stream = hand_receiver(&sender, codecs);
+
+    for i in 0..5u8 {
+        push_frame(&sender, 40 + 40 * i, engine::clock::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let arrived = read_video(&mut stream, 5, WAIT);
+    assert_eq!(arrived.len(), 5, "{arrived:?}");
+    for (i, (_, arrival)) in arrived.iter().enumerate() {
+        let Arrival::Parts(parts, jpeg) = arrival else {
+            panic!("frame {i} arrived whole");
+        };
+        let count = parts.len() as u16;
+        let expected: Vec<_> = (0..count).map(|k| (k, k + 1 == count)).collect();
+        assert_eq!(parts, &expected, "frame {i}: parts out of order");
+        if several_cores() {
+            assert!(count > 1, "frame {i} was not cut");
+        }
+        let luma = i32::from(first_luma(jpeg));
+        assert!(
+            (luma - (40 + 40 * i as i32)).abs() <= 2,
+            "frame {i}: luma {luma}"
+        );
+    }
+}
+
+#[test]
+fn a_receiver_as_released_gets_whole_frames() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "whole");
+    let mut stream = hand_receiver(&sender, released_receiver_codecs());
+
+    for i in 0..5u8 {
+        push_frame(&sender, 40 + 40 * i, engine::clock::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let arrived = read_video(&mut stream, 5, WAIT);
+    assert_eq!(arrived.len(), 5, "{arrived:?}");
+    for (i, (_, arrival)) in arrived.iter().enumerate() {
+        let Arrival::Whole(jpeg) = arrival else {
+            panic!("frame {i} arrived in parts");
+        };
+        let luma = i32::from(first_luma(jpeg));
+        assert!(
+            (luma - (40 + 40 * i as i32)).abs() <= 2,
+            "frame {i}: luma {luma}"
+        );
+    }
+}
+
+/// A 960×540 I420 frame of noise, so it codes large (about 1 MB): `seed`
+/// varies it.
+fn push_noise(sender: &Sender, seed: u32, timestamp_ns: u64) {
+    let (w, h) = (960usize, 540usize);
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    let y: Vec<u8> = (0..w * h)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&frame, timestamp_ns, &color());
+}
+
+#[test]
+fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "lagging-parts");
+    let mut codecs = released_receiver_codecs();
+    codecs.push(Codec::JpegStrips);
+    let mut stream = hand_receiver(&sender, codecs);
+
+    // Not reading: socket buffers fill (several MB on Linux), then the
+    // sender's queue, until it spans more than its limit of media (500 ms,
+    // 30 frames) and the sender drops video. Done within its 2 s write
+    // timeout.
+    let start = engine::clock::now();
+    for i in 0..120u32 {
+        push_noise(&sender, i, start + u64::from(i) * 16_666_667);
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    let arrived = read_video(&mut stream, usize::MAX, Duration::from_millis(500));
+    let dropped = sender.receivers()[0].dropped_frames;
+    assert!(dropped > 0, "the receiver never fell behind");
+    assert!(!arrived.is_empty());
+    for (timestamp_ns, arrival) in &arrived {
+        let Arrival::Parts(parts, _) = arrival else {
+            panic!("a frame arrived whole");
+        };
+        let count = parts.len() as u16;
+        let expected: Vec<_> = (0..count).map(|k| (k, k + 1 == count)).collect();
+        assert_eq!(
+            parts, &expected,
+            "frame at {timestamp_ns} arrived in pieces"
+        );
+    }
+}
+
+/// A sender written by hand for a real receiver: handshake done, clock
+/// synced, the receiver connected. Returns the receiver's Hello too.
+fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let receiver = receiver(&discovery, port, sink.clone());
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let hello = proto::read_hello(&mut stream).unwrap().unwrap();
+    proto::write_message(
+        &mut stream,
+        &Message::Hello(Hello {
+            protocol: proto::PROTOCOL_VERSION,
+            plugin_version: "1.1.3".into(),
+            id: "hand-sender".into(),
+            name: "hand sender".into(),
+            codecs: vec![Codec::Jpeg],
+            auth: proto::announce::Auth::Open,
+        }),
+    )
+    .unwrap();
+    let ping = loop {
+        match proto::read_message(&mut stream).unwrap() {
+            Some(Message::Ping(ping)) => break ping,
+            Some(_) => {}
+            None => panic!("closed before its first Ping"),
+        }
+    };
+    let now = engine::clock::now();
+    proto::write_message(
+        &mut stream,
+        &Message::Pong(proto::Pong {
+            t1: ping.t1,
+            t2: now,
+            t3: now,
+        }),
+    )
+    .unwrap();
+    sink.wait_for("Connected", |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Status(Status::Connected { .. })))
+    });
+    (stream, receiver, hello)
+}
+
+/// A flat 640×360 I420 frame of luma `luma`, coded in parts.
+fn frame_parts(luma: u8) -> Vec<(u16, bool, Vec<u8>)> {
+    let (w, h) = (640usize, 360usize);
+    let y = vec![luma; w * h];
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    let mut parts = Vec::new();
+    engine::media::jpeg::Encoder::new()
+        .unwrap()
+        .encode_parts(&frame, 90, &mut Vec::new(), &mut |part| {
+            parts.push((part.index, part.last, part.data.to_vec()))
+        })
+        .unwrap();
+    parts
+}
+
+fn send_parts(stream: &mut TcpStream, timestamp_ns: u64, parts: &[(u16, bool, Vec<u8>)]) {
+    for (index, last, data) in parts {
+        proto::write_message(
+            stream,
+            &Message::VideoPart(proto::VideoPart {
+                timestamp_ns,
+                index: *index,
+                last: *last,
+                data: data.clone(),
+            }),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_receiver_shows_frames_in_parts_and_drops_one_missing_its_last_part() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, receiver, hello) = hand_sender(&sink);
+    assert!(
+        hello.codecs.contains(&Codec::JpegStrips),
+        "the receiver does not ask for parts: {:?}",
+        hello.codecs
+    );
+
+    let unfinished = frame_parts(60);
+    if several_cores() {
+        assert!(unfinished.len() > 1);
+        send_parts(
+            &mut stream,
+            engine::clock::now(),
+            &unfinished[..unfinished.len() - 1],
+        );
+    }
+    send_parts(&mut stream, engine::clock::now(), &frame_parts(120));
+    std::thread::sleep(Duration::from_millis(20));
+    send_parts(&mut stream, engine::clock::now(), &frame_parts(180));
+
+    let events = sink.wait_for("two frames", |e| Recorder::videos(e).len() >= 2);
+    let lumas: Vec<u8> = Recorder::videos(&events).iter().map(|v| v.1).collect();
+    assert!(
+        lumas.len() == 2 && lumas[0].abs_diff(120) <= 2 && lumas[1].abs_diff(180) <= 2,
+        "shown: {lumas:?}"
+    );
+    if several_cores() {
+        let deadline = Instant::now() + WAIT;
+        while receiver.stats().map_or(0, |s| s.dropped_frames) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the unfinished frame was not counted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn a_receiver_shows_whole_frames_from_a_sender_that_sends_no_parts() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, _receiver, _) = hand_sender(&sink);
+    let jpeg: Vec<u8> = frame_parts(90).into_iter().flat_map(|p| p.2).collect();
+    proto::write_message(
+        &mut stream,
+        &Message::Video(proto::Video {
+            timestamp_ns: engine::clock::now(),
+            keyframe: true,
+            catch_up: false,
+            data: jpeg,
+            alpha: Vec::new(),
+        }),
+    )
+    .unwrap();
+    let events = sink.wait_for("the frame", |e| !Recorder::videos(e).is_empty());
+    assert!(Recorder::videos(&events)[0].1.abs_diff(90) <= 2);
+}
