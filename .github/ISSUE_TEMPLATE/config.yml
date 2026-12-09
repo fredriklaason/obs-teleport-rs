@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting
+    url: https://github.com/fredriklaason/obs-teleport-rs#troubleshooting
+    about: Common problems (no connection, firewall, "receiver lagging", pairing) and their fixes.
