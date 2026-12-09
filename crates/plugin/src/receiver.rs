@@ -326,12 +326,14 @@ impl InputSource for Receiver {
                 list.add_item(&label, &id);
             }
             true
-        });
-        props
-            .add_info(STATUS, &self.status_text(), InfoKind::Normal)
-            .long_description(
-                "Latency is capture on the sender to hand-off to OBS here; OBS's own compositing is not included. Refresh updates it.",
-            );
+        })
+        .long_description(
+            "Updates the Stream list and the status below. Latency is capture on the sender to hand-off to OBS here; OBS's own compositing is not included.",
+        );
+        // No tooltip: OBS puts an info line that has one in the label
+        // column without wrapping, and the long status line then pushes
+        // every other setting to a narrow strip on the right.
+        props.add_info(STATUS, &self.status_text(), InfoKind::Normal);
         props
             .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
             .long_description(

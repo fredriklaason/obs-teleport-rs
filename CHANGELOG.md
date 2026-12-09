@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A receiving source's properties lay out properly again while it is
+  connected. The status line was the label of a row, which OBS does not
+  wrap, so its length pushed every setting into a narrow column on the
+  right. The latency explanation moved to the Refresh button's tooltip.
+
 ## 1.2.2 (2026-12-09)
 
 - Harness: two long-run modes (docs/HARNESS.md, "Long runs").
