@@ -3,7 +3,8 @@
 The goal and the measured steps toward it. Every number is from `cargo
 harness` on one machine (Apple M-series, 18 cores, macOS), `--seconds 8`,
 with the load stated. Latency is from `push_video` to the receiver handing
-the frame on, p95. Add a row for each change that moves a number, and keep
+the frame on, p95. CPU is both ends together in % of the whole machine
+(all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
 ## Goal
@@ -44,7 +45,7 @@ with one core kept busy.
 |---|---|---|
 | game-1440p60 latency p95 over gigabit | 11.9 ms (JPEG), 14.3 ms (VideoToolbox HEVC) | ≤ 4 ms |
 | Picture | 36.5 dB min PSNR (JPEG), 39.4 dB (HEVC) | ≥ 36 dB |
-| CPU, both ends | 95 % of one core (JPEG) | ≤ 60 % |
+| CPU, both ends | 5.3 % of the machine (JPEG) | ≤ 3.3 % |
 | 10 minutes of 1440p60 over the link | not measured | 0 lost, 0 reordered |
 
 Where the 11.0 ms p50 of JPEG goes: encode 0.8, wire about 9.0, decode
@@ -91,17 +92,17 @@ Load 1 (one core kept busy) unless stated.
 
 | Step | 1080p60 p95 | 4K60 p95 | 1080p60 Mbit/s | 1080p60 CPU | Notes |
 |---|---|---|---|---|---|
-| 1.0.0 | 8.0 ms | 28.6 ms | 135 | 36 % | Each frame encoded and decoded whole on one core (4K60: the new code with strips off; 1.0.0 had no 4K60 scenario) |
-| Strips | 2.4 ms | 7.0 ms | 135 | 45 % | 8 strips per frame, coded at once, stitched with restart markers; quality identical |
-| Faster cuts, 16 strips | 1.7 ms | 5.4 ms | 135 | 45 % | The receiver finds restart markers with a vectorised search and copies strips on their own threads; up to 16 strips |
+| 1.0.0 | 8.0 ms | 28.6 ms | 135 | 2.0 % | Each frame encoded and decoded whole on one core (4K60: the new code with strips off; 1.0.0 had no 4K60 scenario) |
+| Strips | 2.4 ms | 7.0 ms | 135 | 2.5 % | 8 strips per frame, coded at once, stitched with restart markers; quality identical |
+| Faster cuts, 16 strips | 1.7 ms | 5.4 ms | 135 | 2.5 % | The receiver finds restart markers with a vectorised search and copies strips on their own threads; up to 16 strips |
 
 Game scene (`game-1080p60` runs the defaults: paired until the Open default, then unencrypted):
 
 | Step | game-1080p60 p95 | game-4k60 p95 | game-1080p60 Mbit/s | game-1080p60 CPU | Notes |
 |---|---|---|---|---|---|
-| Game scene added | 2.8 ms | 5.2 ms | 166 | 66 % | Strips as above; about 335 KB per 1080p frame, more than the card's 280 KB |
-| ring for Noise | 2.5 ms | 5.1 ms | 161 | 65 % | `snow`'s ring backend: same cipher and wire format; `jpeg-1080p60-paired` 2.8 → 2.2 ms |
-| Open default, fewer hand-offs | 1.9 ms | 5.2 ms | 161 | 58 % | Open is the default now, so the scenario no longer encrypts. One encode thread sends each frame itself; one decode thread presents each itself (no orderer, no presenter). `jpeg-1080p60` 1.7 → 1.6 ms; `slow-receiver` p50 48 → 37 ms |
+| Game scene added | 2.8 ms | 5.2 ms | 166 | 3.7 % | Strips as above; about 335 KB per 1080p frame, more than the card's 280 KB |
+| ring for Noise | 2.5 ms | 5.1 ms | 161 | 3.6 % | `snow`'s ring backend: same cipher and wire format; `jpeg-1080p60-paired` 2.8 → 2.2 ms |
+| Open default, fewer hand-offs | 1.9 ms | 5.2 ms | 161 | 3.2 % | Open is the default now, so the scenario no longer encrypts. One encode thread sends each frame itself; one decode thread presents each itself (no orderer, no presenter). `jpeg-1080p60` 1.7 → 1.6 ms; `slow-receiver` p50 48 → 37 ms |
 
 JPEG quality on the game scene, load 1:
 
@@ -122,8 +123,8 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   frame cut into strips then wakes eight slow cores: each strip takes about
   twice as long, and CPU % roughly doubles for the same work. One busy core
   (as OBS's rendering provides) removes most of it. Measured with
-  `--load 0`: strips give 1080p60 p95 5.0 ms at 79 % CPU, against 6.4 ms at
-  35 % whole. Raising thread QoS did not help.
+  `--load 0`: strips give 1080p60 p95 5.0 ms at 4.4 % CPU, against 6.4 ms at
+  1.9 % whole. Raising thread QoS did not help.
 - **rayon** was tried first for the strips. It wakes helper threads one at
   a time and spins idle ones, so some frames ran on only five or six threads.
   `media::crew` wakes one thread per strip at once and blocks idle ones.
@@ -135,7 +136,7 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   `memchr` it is negligible.
 - **Arithmetic coding** (libjpeg-turbo decodes it, so it would stay
   compatible) cuts 1080p60 from 135 to 87 Mbit/s at the same PSNR, −36 %.
-  But it costs 7× the CPU (322 % at 1080p60) and p95 rises to 7.7 ms; at
+  But it costs 7× the CPU (18 % of the machine at 1080p60) and p95 rises to 7.7 ms; at
   4K60 it cannot keep up. Not worth it for a LAN link.
 - **Encryption** (paired mode, ChaCha20-Poly1305 via `snow`) runs at about
   0.9 GB/s on one core: 0.3 ms to encrypt a 1080p frame and 0.3 ms to
