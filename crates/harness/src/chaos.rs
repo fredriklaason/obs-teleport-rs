@@ -33,12 +33,15 @@ pub const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 /// keyframe. (In OBS the picture waits 1 s more, for the new connection's
 /// delay.)
 pub const FAILOVER_LIMIT: Duration = Duration::from_secs(1);
-/// After the last fault and a quiet spell, resident memory may be at most
-/// this much above where it was after warming up.
+/// After the last fault and a quiet spell, memory in use may be at most
+/// this much above where it was after warming up: the heap in use where
+/// the allocator tells ([`live::heap_bytes`]), resident memory elsewhere.
 pub const MEMORY_RETURN_LIMIT_MIB: f64 = 48.0;
 /// The sender's clock error for the whole run, either way.
 pub const DRIFT_PPM: f64 = 100.0;
 const WARM_UP: Duration = Duration::from_secs(10);
+/// How long of the warm-up each of [`largest_pictures`] is shown.
+const FILL: Duration = Duration::from_secs(1);
 const QUIET_END: Duration = Duration::from_secs(10);
 /// Seconds between one fault's recovery and the next fault.
 const GAP_S: (f64, f64) = (2.0, 6.0);
@@ -160,6 +163,8 @@ pub struct ScenarioChaos {
     pub totals: Totals,
     pub faults: Vec<FaultSummary>,
     pub failures: Vec<Event>,
+    pub heap_after_warm_up_mib: Option<f64>,
+    pub heap_end_mib: Option<f64>,
     pub rss_after_warm_up_mib: Option<f64>,
     pub rss_end_mib: Option<f64>,
     pub checks: Vec<Check>,
@@ -248,6 +253,25 @@ fn violations(w: &Window) -> Vec<String> {
     v
 }
 
+/// A run's result before anything is measured.
+fn run_result(scenario: &Scenario, duration: Duration, limit: Duration) -> ScenarioChaos {
+    ScenarioChaos {
+        scenario: scenario.clone(),
+        seconds: duration.as_secs_f64(),
+        drift_ppm: 0.0,
+        recovery_limit_ms: limit.as_secs_f64() * 1e3,
+        totals: Totals::default(),
+        faults: Vec::new(),
+        failures: Vec::new(),
+        heap_after_warm_up_mib: None,
+        heap_end_mib: None,
+        rss_after_warm_up_mib: None,
+        rss_end_mib: None,
+        checks: Vec::new(),
+        error: None,
+    }
+}
+
 pub fn run(
     scenario: &Scenario,
     duration: Duration,
@@ -262,19 +286,7 @@ pub fn run(
         } else {
             Duration::ZERO
         };
-    let mut result = ScenarioChaos {
-        scenario: scenario.clone(),
-        seconds: duration.as_secs_f64(),
-        drift_ppm: 0.0,
-        recovery_limit_ms: limit.as_secs_f64() * 1e3,
-        totals: Totals::default(),
-        faults: Vec::new(),
-        failures: Vec::new(),
-        rss_after_warm_up_mib: None,
-        rss_end_mib: None,
-        checks: Vec::new(),
-        error: None,
-    };
+    let mut result = run_result(scenario, duration, limit);
     let mut events = Vec::new();
     if let Err(e) = stream(
         scenario,
@@ -313,6 +325,45 @@ fn faults_for(scenario: &Scenario) -> Vec<Fault> {
         .collect()
 }
 
+/// The sizes [`Fault::Resolution`] changes the picture between.
+fn sizes(scenario: &Scenario) -> [(u32, u32); 3] {
+    [(scenario.width, scenario.height), (1280, 720), (960, 540)]
+}
+
+/// The pixel formats [`Fault::PixelFormat`] changes it between.
+const FORMATS: [PixelFormat; 3] = [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Bgra];
+
+/// The largest picture the faults can switch to in each pixel format, but
+/// for the scenario's own picture. The engine's frame pools and codec
+/// buffers grow to the largest picture they have held and stay that size
+/// (BGRA is 8/3 of NV12), so the warm-up shows these before memory is
+/// measured: what the run adds after that, it should give back.
+fn largest_pictures(scenario: &Scenario) -> Vec<Picture> {
+    let (width, height) = sizes(scenario)
+        .into_iter()
+        .max_by_key(|(width, height)| width * height)
+        .expect("there are sizes");
+    let formats: &[PixelFormat] = if faults_for(scenario).contains(&Fault::PixelFormat) {
+        &FORMATS
+    } else {
+        &[scenario.format]
+    };
+    let own = Picture {
+        format: scenario.format,
+        width: scenario.width,
+        height: scenario.height,
+    };
+    formats
+        .iter()
+        .map(|&format| Picture {
+            format,
+            width,
+            height,
+        })
+        .filter(|picture| *picture != own)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream(
     scenario: &Scenario,
@@ -338,8 +389,17 @@ fn stream(
     };
     link.set_drift_ppm(result.drift_ppm);
     live.wait_connected(Duration::from_secs(10))?;
-    live.tick(Instant::now() + WARM_UP);
+    let warm = Instant::now() + WARM_UP;
+    let own = live.picture;
+    for picture in largest_pictures(scenario) {
+        live.set_picture(picture)?;
+        live.tick(Instant::now() + FILL);
+    }
+    live.set_picture(own)?;
+    live.forget_other_patterns();
+    live.tick(warm);
     add(&mut result.totals, &live.sink.take_window());
+    result.heap_after_warm_up_mib = live::heap_bytes().map(mib);
     result.rss_after_warm_up_mib = live::rss_bytes().map(mib);
 
     let begin = Instant::now();
@@ -348,8 +408,7 @@ fn stream(
     if live.paths().len() < 2 {
         available.retain(|f| *f != Fault::PathDies);
     }
-    let sizes = [(scenario.width, scenario.height), (1280, 720), (960, 540)];
-    let formats = [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Bgra];
+    let sizes = sizes(scenario);
     let mut n = 0;
     while Instant::now() < end {
         live.tick(Instant::now() + Duration::from_secs_f64(rng.range(GAP_S)));
@@ -401,7 +460,7 @@ fn stream(
             }
             Fault::PixelFormat => {
                 let current = live.picture.format;
-                let others: Vec<_> = formats.iter().copied().filter(|f| *f != current).collect();
+                let others: Vec<_> = FORMATS.iter().copied().filter(|f| *f != current).collect();
                 let format = rng.pick(&others);
                 live.set_picture(Picture {
                     format,
@@ -502,6 +561,7 @@ fn stream(
     live.tick(Instant::now() + QUIET_END);
     add(&mut result.totals, &live.sink.take_window());
     result.totals.connections = live.sink.connections();
+    result.heap_end_mib = live::heap_bytes().map(mib);
     result.rss_end_mib = live::rss_bytes().map(mib);
     Ok(())
 }
@@ -604,15 +664,28 @@ fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {
             t.audio_packets, t.audio_damaged, t.audio_unreadable, t.audio_reordered, t.audio_gaps
         ),
     );
-    match (r.rss_after_warm_up_mib, r.rss_end_mib) {
-        (Some(base), Some(end)) => check(
+    // Resident memory is judged only where the heap in use is not known:
+    // it does not fall when memory is freed, so it counts a fault's
+    // backlog long after the fault.
+    let resident = r.rss_after_warm_up_mib.zip(r.rss_end_mib);
+    let (measured, also) = match r.heap_after_warm_up_mib.zip(r.heap_end_mib) {
+        Some(heap) => (
+            Some(("heap in use", heap)),
+            resident.map_or(String::new(), |(base, end)| {
+                format!("; resident {base:.0} MiB, then {end:.0} MiB")
+            }),
+        ),
+        None => (resident.map(|r| ("resident", r)), String::new()),
+    };
+    match measured {
+        Some((what, (base, end))) => check(
             "memory returns to its baseline",
             end <= base + MEMORY_RETURN_LIMIT_MIB,
             format!(
-                "{base:.0} MiB after warm-up, {end:.0} MiB at the end (limit +{MEMORY_RETURN_LIMIT_MIB} MiB)"
+                "{what} {base:.0} MiB after warm-up, {end:.0} MiB at the end (limit +{MEMORY_RETURN_LIMIT_MIB} MiB){also}"
             ),
         ),
-        _ => check(
+        None => check(
             "memory returns to its baseline",
             true,
             "not measured on this system".into(),
@@ -690,5 +763,74 @@ mod tests {
         assert_ne!(draw(7), draw(8));
         let all_fire = draw(7);
         assert!(ALL.iter().all(|f| all_fire.contains(f)));
+    }
+
+    fn game() -> Scenario {
+        let all = crate::scenario::all();
+        let game = all.iter().find(|s| s.name == "game-1080p60");
+        game.expect("the default chaos scenario").clone()
+    }
+
+    #[test]
+    fn the_warm_up_shows_each_format_the_faults_switch_to_at_the_largest_size() {
+        let picture = |format, width, height| Picture {
+            format,
+            width,
+            height,
+        };
+        assert_eq!(
+            largest_pictures(&game()),
+            [
+                picture(PixelFormat::I420, 1920, 1080),
+                picture(PixelFormat::Bgra, 1920, 1080)
+            ]
+        );
+        // An encoder keeps its format, and 1080p is the largest size.
+        let encoded = Scenario {
+            encoder: Some(crate::scenario::Encoder {
+                name: "h264_videotoolbox",
+                mbps: 100,
+                options: &[],
+            }),
+            ..game()
+        };
+        assert_eq!(largest_pictures(&encoded), []);
+        // The faults take a smaller picture up to 1280×720.
+        let small = Scenario {
+            width: 640,
+            height: 360,
+            ..encoded
+        };
+        assert_eq!(
+            largest_pictures(&small),
+            [picture(PixelFormat::Nv12, 1280, 720)]
+        );
+    }
+
+    /// The memory check of a run that measured these, in MiB after warm-up
+    /// and at the end.
+    fn memory_check(heap: Option<(f64, f64)>, resident: Option<(f64, f64)>) -> Check {
+        let mut result = run_result(&game(), Duration::from_secs(60), RECOVERY_LIMIT);
+        result.heap_after_warm_up_mib = heap.map(|h| h.0);
+        result.heap_end_mib = heap.map(|h| h.1);
+        result.rss_after_warm_up_mib = resident.map(|r| r.0);
+        result.rss_end_mib = resident.map(|r| r.1);
+        let checks = checks(&result, 7);
+        let memory = checks.iter().find(|c| c.name.starts_with("memory"));
+        memory.expect("a memory check").clone()
+    }
+
+    #[test]
+    fn memory_is_judged_by_the_heap_in_use_where_it_is_known() {
+        // Seed 7 as measured: memory freed after a fault stays resident.
+        let freed = memory_check(Some((52.0, 53.0)), Some((58.0, 180.0)));
+        assert!(freed.ok, "{}", freed.detail);
+        assert!(freed.detail.contains("resident 58 MiB, then 180 MiB"));
+        let leaked = memory_check(Some((52.0, 101.0)), Some((58.0, 60.0)));
+        assert!(!leaked.ok, "{}", leaked.detail);
+        // Without the heap in use, resident memory is all there is.
+        assert!(!memory_check(None, Some((58.0, 180.0))).ok);
+        assert!(memory_check(None, Some((58.0, 101.0))).ok);
+        assert!(memory_check(None, None).ok);
     }
 }

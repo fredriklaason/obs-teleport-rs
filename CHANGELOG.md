@@ -77,6 +77,13 @@
   often as a frame: video stamped before that packet was never over it.
   BGRA 1080p60 stamped 16.5 s behind its audio, over a link slowed to
   30 % for 2.8 s, queued 235 MiB; it now queues 65.
+- Harness: `--chaos` judges memory by the heap in use where the
+  allocator tells it (macOS), and shows the largest picture in each
+  pixel format before the baseline, so the engine's frame pools are in
+  it. Resident memory, which it judged before, stays where a fault's
+  backlog put it after the backlog is freed: seed 7 failed at 157 to
+  216 MiB from 58 with 28 MiB more in use, all of it pools that had
+  grown to BGRA frames.
 
 ## 1.4.2 (2026-12-10)
 
