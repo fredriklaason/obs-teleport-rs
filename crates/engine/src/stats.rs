@@ -111,8 +111,13 @@ struct Period {
     /// Capture to arrival of each frame since the last report: of its first
     /// part when it comes in parts, else of the whole frame.
     transits: Vec<u64>,
-    /// Frames dropped for being behind since the last report.
+    /// Frames dropped for being behind since the last report, but for
+    /// those that waited while this receiver connected (see
+    /// [`Recorder::dropped_behind`]).
     behind: u32,
+    /// When this connection's first period began: its media has been read
+    /// since.
+    reading_since: Option<u64>,
     /// Lowest median transit of a period in this connection that began
     /// once the clock had settled.
     floor_ns: Option<u64>,
@@ -182,10 +187,26 @@ impl Recorder {
         self.dropped += 1;
     }
 
-    /// A frame dropped because this receiver is behind.
-    pub(crate) fn dropped_behind(&mut self) {
+    /// A frame dropped because this receiver is behind, captured at
+    /// `capture` on the local clock (`None` before the sender's clock is
+    /// placed).
+    ///
+    /// One captured before this connection's media was read waited while
+    /// the receiver connected. A sender sends video from the handshake on,
+    /// and a connection that takes over from a silent one (docs/DESIGN.md
+    /// §5) is read only once the old session has ended, tens of
+    /// milliseconds later: its first frame can be late already, and is
+    /// dropped for the next. That is the change-over and not the link, so
+    /// the frame counts as dropped but in no report: a sender that lowers
+    /// its quality when frames are dropped would lower it at such a move.
+    pub(crate) fn dropped_behind(&mut self, capture: Option<u64>) {
         self.dropped += 1;
-        self.period.behind = self.period.behind.saturating_add(1);
+        let waited = capture
+            .zip(self.period.reading_since)
+            .is_some_and(|(capture, since)| capture < since);
+        if !waited {
+            self.period.behind = self.period.behind.saturating_add(1);
+        }
     }
 
     /// A frame captured at `capture` (the sender's capture time mapped onto
@@ -293,6 +314,7 @@ impl Recorder {
         period.transits.clear();
         period.behind = 0;
         period.began = Some(now);
+        period.reading_since.get_or_insert(now);
         report
     }
 
@@ -501,7 +523,7 @@ mod tests {
         for i in 0..10 {
             recorder.transit(2_100 * ms + (4 + i) * ms, 2_100 * ms);
         }
-        recorder.dropped_behind();
+        recorder.dropped_behind(Some(2_150 * ms));
         let report = recorder.report(3 * SECOND);
         assert_eq!(
             report,
@@ -581,6 +603,31 @@ mod tests {
         assert_eq!(transit_and_floor(&mut recorder, 2_500 * ms), (3_000, 3_000));
         recorder.transit(2_700 * ms, 2_695 * ms);
         assert_eq!(transit_and_floor(&mut recorder, 3_000 * ms), (5_000, 3_000));
+    }
+
+    #[test]
+    fn a_frame_that_waited_while_the_receiver_connected_is_dropped_but_not_reported() {
+        let mut recorder = Recorder::default();
+        let ms = 1_000_000;
+        // The connection's media is read from 1 s on.
+        recorder.report(SECOND);
+        // A frame the sender sent 60 ms before that, dropped for the one
+        // after it; then one captured since, dropped as this receiver fell
+        // behind.
+        recorder.dropped_behind(Some(940 * ms));
+        assert_eq!(recorder.report(1_500 * ms).dropped, 0);
+        recorder.dropped_behind(Some(1_520 * ms));
+        assert_eq!(recorder.report(2 * SECOND).dropped, 1);
+        // With the sender's clock not placed there is no telling which.
+        recorder.dropped_behind(None);
+        assert_eq!(recorder.report(2_500 * ms).dropped, 1);
+        // All three were dropped.
+        assert_eq!(recorder.dropped, 3);
+        // The next connection is read from its own start.
+        recorder.reset();
+        recorder.report(10 * SECOND);
+        recorder.dropped_behind(Some(9_950 * ms));
+        assert_eq!(recorder.report(10_500 * ms).dropped, 0);
     }
 
     #[test]

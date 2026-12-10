@@ -286,7 +286,8 @@ pub struct ReceiverReport {
     pub rtt_us: u32,
     pub rtt_min_us: u32,
     /// Video frames this receiver dropped for being behind since the last
-    /// report.
+    /// report. One captured before it was reading this connection does
+    /// not count: that frame waited while the receiver connected.
     pub dropped: u32,
     /// Link capacity from the sender, in kbit/s, or 0 if not known yet. A
     /// lower bound when the sender produces bytes slower than the link
