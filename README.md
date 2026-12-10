@@ -26,6 +26,13 @@
   &nbsp;·&nbsp; <a href="#performance">Performance</a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-dark.svg">
+    <img src="assets/readme/overview.svg" width="880" alt="On the gaming PC, Teleport RS sends OBS's program output with its audio tracks and canvases, one source with alpha, or a whole scene. It travels as JPEG, HEVC or H.264 over Ethernet or Wi-Fi, found by name, optionally encrypted: 6.4 ms end to end at 1080p60 over gigabit. On the streaming PC a Teleport RS source shows the picture, Audio Track sources give each track a fader, and the streaming PC streams and records">
+  </picture>
+</p>
+
 Built for two-PC streaming: play on one computer, stream from the other,
 connected by a network cable instead of a capture card.
 
@@ -154,6 +161,13 @@ at once, as earlier versions did.
 To mix the gaming PC's game, voice chat, music and microphone separately on
 the streaming PC, each on its own fader:
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/audio-tracks-dark.svg">
+    <img src="assets/readme/audio-tracks.svg" width="880" alt="On the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Teleport RS Audio Track source per track gives each its own fader. Each audio connection carries no video, about 3 Mbit/s. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, which sends it back in no track">
+  </picture>
+</p>
+
 - **By track.** On the gaming PC, put each in its own audio track (Edit →
   Advanced Audio Properties) and tick those tracks in Tools → Teleport RS.
   On the streaming PC, add a "Teleport RS Audio Track" source per track,
@@ -189,6 +203,13 @@ same on OBS 32 and 33.
 JPEG gives the lowest delay, and above 1080p the network link sets most of
 it: a 1440p frame takes 9 ms to cross gigabit Ethernet and under 4 ms on
 2.5 GbE. Measured end to end with the harness's game scene (p50 / p95):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/latency-dark.svg">
+    <img src="assets/readme/latency.svg" width="880" alt="End-to-end latency, p50 and p95: every stream stays well under one frame at 60 fps (16.7 ms), and 2.5 GbE roughly halves JPEG's delay. The numbers are in the table below">
+  </picture>
+</p>
 
 | Stream | Gigabit Ethernet | 2.5 GbE |
 |---|---|---|
@@ -280,6 +301,13 @@ load shows it: % of the whole machine, all 18 cores.
 | 4K60, game-like scene | **2.9 / 4.5 ms** | 963 Mbit/s | 10.7 % |
 | 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/strip-streaming-dark.svg">
+    <img src="assets/readme/strip-streaming.svg" width="880" alt="Where a 1440p60 frame's time goes over gigabit, p50. Whole frames (1.1): encode 0.8 ms, about 9 ms on the wire, decode 0.8 ms, 11.0 ms in all. Strip streaming (1.2): about 45 strips, each sent as soon as it is coded and decoded as soon as it lands, so coding overlaps the wire: 10.0 ms in all">
+  </picture>
+</p>
+
 - **Parallel JPEG**: each frame is coded in strips at once and stitched
   into one standard JPEG.
 - **Strip streaming**: each strip goes on the wire as soon as it is coded
@@ -362,6 +390,7 @@ source with SIMD).
 | `crates/plugin` | The OBS module (`cdylib`) |
 | `crates/harness` | Visual test harness: test card, scenarios, HTML/JSON report |
 | `xtask` | Bundling, release packages and the headless smoke test |
+| `assets/readme` | README pictures; `python3 assets/readme/make.py` redraws the diagrams in light and dark |
 
 ## Licence
 

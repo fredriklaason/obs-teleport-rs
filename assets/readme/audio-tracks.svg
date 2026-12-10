@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 358" width="880" height="358" role="img" aria-label="Separate audio: on the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Audio Track source per track gives each its own fader. Each audio connection carries no video, about 3 Mbit/s. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, so the gaming PC does not send it back in any track.">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+    .t { fill: #1f2328; }
+    .m { fill: #59636e; }
+    .cap { fill: #59636e; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; }
+    .box { fill: none; stroke: #d1d9e0; stroke-width: 1; }
+    .rule { stroke: #d1d9e0; stroke-width: 1; }
+    .grid { stroke: #d1d9e0; stroke-width: 1; opacity: 0.6; }
+    .faint { fill: #f6f8fa; }
+    .wire { fill: #d8dee4; }
+    .bg { fill: #ffffff; }
+    .a { fill: #6D4CFF; }
+    .as { stroke: #6D4CFF; fill: none; }
+    .b { fill: #0E9FBC; }
+    .bs { stroke: #0E9FBC; fill: none; }
+    .ts { stroke: #1f2328; }
+    .ms { stroke: #59636e; fill: none; }
+    .hatch-line { stroke: #afb8c1; stroke-width: 1.5; }
+  </style>
+  <text x="1.0" y="26" class="cap">GAMING PC</text>
+  <text x="580.0" y="26" class="cap">STREAMING PC</text>
+  <rect x="0.5" y="40" width="300" height="230" rx="8" class="box"/>
+  <rect x="579.5" y="40" width="300" height="230" rx="8" class="box"/>
+  <text x="20" y="67.0" class="cap">VIDEO</text>
+  <text x="96" y="68.0" font-size="14" class="t">Program output</text>
+  <text x="599.5" y="60.0" font-size="14" font-weight="600" class="t">Teleport RS</text>
+  <text x="599.5" y="77.0" font-size="12" class="m">Audio Track: None (video only)</text>
+  <line x1="300.5" y1="63.0" x2="573.5" y2="63.0" class="as" stroke-width="3"/>
+  <path d="M565.5 58.5 L572.5 63.0 L565.5 67.5" class="as" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="63.0" r="5" class="bg"/><circle cx="300.5" cy="63.0" r="3.5" class="a"/>
+  <circle cx="579.5" cy="63.0" r="5" class="bg"/><circle cx="579.5" cy="63.0" r="3.5" class="a"/>
+  <line x1="12.5" y1="86" x2="288.5" y2="86" class="rule"/>
+  <line x1="591.5" y1="86" x2="867.5" y2="86" class="rule"/>
+  <text x="20" y="113.0" class="cap">TRACK 1</text>
+  <text x="96" y="114.0" font-size="14" class="t">Game</text>
+  <text x="599.5" y="106.0" font-size="14" font-weight="600" class="t">Game</text>
+  <text x="599.5" y="123.0" font-size="12" class="m">Audio Track source, track 1</text>
+  <line x1="300.5" y1="109.0" x2="573.5" y2="109.0" class="bs" stroke-width="1.5"/>
+  <path d="M565.5 104.5 L572.5 109.0 L565.5 113.5" class="bs" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="109.0" r="5" class="bg"/><circle cx="300.5" cy="109.0" r="3.5" class="b"/>
+  <circle cx="579.5" cy="109.0" r="5" class="bg"/><circle cx="579.5" cy="109.0" r="3.5" class="b"/>
+  <line x1="775.5" y1="109.0" x2="859.5" y2="109.0" class="rule" stroke-width="2"/>
+  <line x1="775.5" y1="109.0" x2="835.98" y2="109.0" class="bs" stroke-width="2"/>
+  <rect x="832.48" y="101.0" width="7" height="16" rx="2" class="t"/>
+  <line x1="12.5" y1="132" x2="288.5" y2="132" class="rule"/>
+  <line x1="591.5" y1="132" x2="867.5" y2="132" class="rule"/>
+  <text x="20" y="159.0" class="cap">TRACK 2</text>
+  <text x="96" y="160.0" font-size="14" class="t">Voice chat</text>
+  <text x="599.5" y="152.0" font-size="14" font-weight="600" class="t">Voice chat</text>
+  <text x="599.5" y="169.0" font-size="12" class="m">Audio Track source, track 2</text>
+  <line x1="300.5" y1="155.0" x2="573.5" y2="155.0" class="bs" stroke-width="1.5"/>
+  <path d="M565.5 150.5 L572.5 155.0 L565.5 159.5" class="bs" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="155.0" r="5" class="bg"/><circle cx="300.5" cy="155.0" r="3.5" class="b"/>
+  <circle cx="579.5" cy="155.0" r="5" class="bg"/><circle cx="579.5" cy="155.0" r="3.5" class="b"/>
+  <line x1="775.5" y1="155.0" x2="859.5" y2="155.0" class="rule" stroke-width="2"/>
+  <line x1="775.5" y1="155.0" x2="844.38" y2="155.0" class="bs" stroke-width="2"/>
+  <rect x="840.88" y="147.0" width="7" height="16" rx="2" class="t"/>
+  <line x1="12.5" y1="178" x2="288.5" y2="178" class="rule"/>
+  <line x1="591.5" y1="178" x2="867.5" y2="178" class="rule"/>
+  <text x="20" y="205.0" class="cap">TRACK 3</text>
+  <text x="96" y="206.0" font-size="14" class="t">Music</text>
+  <text x="599.5" y="198.0" font-size="14" font-weight="600" class="t">Music</text>
+  <text x="599.5" y="215.0" font-size="12" class="m">Audio Track source, track 3</text>
+  <line x1="300.5" y1="201.0" x2="573.5" y2="201.0" class="bs" stroke-width="1.5"/>
+  <path d="M565.5 196.5 L572.5 201.0 L565.5 205.5" class="bs" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="201.0" r="5" class="bg"/><circle cx="300.5" cy="201.0" r="3.5" class="b"/>
+  <circle cx="579.5" cy="201.0" r="5" class="bg"/><circle cx="579.5" cy="201.0" r="3.5" class="b"/>
+  <line x1="775.5" y1="201.0" x2="859.5" y2="201.0" class="rule" stroke-width="2"/>
+  <line x1="775.5" y1="201.0" x2="807.42" y2="201.0" class="bs" stroke-width="2"/>
+  <rect x="803.92" y="193.0" width="7" height="16" rx="2" class="t"/>
+  <line x1="12.5" y1="224" x2="288.5" y2="224" class="rule"/>
+  <line x1="591.5" y1="224" x2="867.5" y2="224" class="rule"/>
+  <text x="20" y="251.0" class="cap">TRACK 4</text>
+  <text x="96" y="252.0" font-size="14" class="t">Microphone</text>
+  <text x="599.5" y="244.0" font-size="14" font-weight="600" class="t">Microphone</text>
+  <text x="599.5" y="261.0" font-size="12" class="m">Audio Track source, track 4</text>
+  <line x1="300.5" y1="247.0" x2="573.5" y2="247.0" class="bs" stroke-width="1.5"/>
+  <path d="M565.5 242.5 L572.5 247.0 L565.5 251.5" class="bs" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="247.0" r="5" class="bg"/><circle cx="300.5" cy="247.0" r="3.5" class="b"/>
+  <circle cx="579.5" cy="247.0" r="5" class="bg"/><circle cx="579.5" cy="247.0" r="3.5" class="b"/>
+  <line x1="775.5" y1="247.0" x2="859.5" y2="247.0" class="rule" stroke-width="2"/>
+  <line x1="775.5" y1="247.0" x2="829.26" y2="247.0" class="bs" stroke-width="2"/>
+  <rect x="825.76" y="239.0" width="7" height="16" rx="2" class="t"/>
+  <rect x="382.0" y="41.0" width="116" height="16" class="bg"/>
+  <text x="440.0" y="53.0" text-anchor="middle" font-size="12" class="m">the picture</text>
+  <rect x="340.0" y="144.0" width="200" height="22" class="bg"/>
+  <text x="440.0" y="159.0" text-anchor="middle" font-size="12" class="m">audio only, about 3 Mbit/s each</text>
+  <text x="1.0" y="290" class="cap">BACK TO THE GAMING PC</text>
+  <rect x="0.5" y="300" width="300" height="46" rx="8" class="box"/>
+  <rect x="579.5" y="300" width="300" height="46" rx="8" class="box"/>
+  <text x="20" y="327.0" class="cap">HEADSET</text>
+  <text x="96" y="320.0" font-size="14" class="t">Alerts</text>
+  <text x="96" y="337.0" font-size="12" class="m">Play Only on This PC</text>
+  <text x="599.5" y="320.0" font-size="14" font-weight="600" class="t">Alert source</text>
+  <text x="599.5" y="337.0" font-size="12" class="m">with the Teleport RS (Audio) filter</text>
+  <line x1="306.5" y1="323.0" x2="579.5" y2="323.0" class="bs" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <path d="M314.5 318.5 L307.5 323.0 L314.5 327.5" class="bs" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="300.5" cy="323.0" r="5" class="bg"/><circle cx="300.5" cy="323.0" r="3.5" class="b"/>
+  <circle cx="579.5" cy="323.0" r="5" class="bg"/><circle cx="579.5" cy="323.0" r="3.5" class="b"/>
+  <rect x="328.0" y="312.0" width="224" height="22" class="bg"/>
+  <text x="440.0" y="327.0" text-anchor="middle" font-size="12" class="m">heard, but sent back in no track</text>
+</svg>

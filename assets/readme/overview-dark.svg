@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 266" width="880" height="266" role="img" aria-label="Teleport RS sends OBS's program output, one source or a scene from the gaming PC to the streaming PC over the network, as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader; the streaming PC streams and records. 6.4 ms end to end at 1080p60 over gigabit Ethernet.">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+    .t { fill: #f0f6fc; }
+    .m { fill: #9198a1; }
+    .cap { fill: #9198a1; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; }
+    .box { fill: none; stroke: #3d444d; stroke-width: 1; }
+    .rule { stroke: #3d444d; stroke-width: 1; }
+    .grid { stroke: #3d444d; stroke-width: 1; opacity: 0.6; }
+    .faint { fill: #151b23; }
+    .wire { fill: #2f353d; }
+    .bg { fill: #0d1117; }
+    .a { fill: #8F7BFF; }
+    .as { stroke: #8F7BFF; fill: none; }
+    .b { fill: #16A9C7; }
+    .bs { stroke: #16A9C7; fill: none; }
+    .ts { stroke: #f0f6fc; }
+    .ms { stroke: #9198a1; fill: none; }
+    .hatch-line { stroke: #656c76; stroke-width: 1.5; }
+  </style>
+  <text x="1.0" y="26" class="cap">GAMING PC</text>
+  <text x="580.0" y="26" class="cap">STREAMING PC</text>
+  <rect x="0.5" y="40" width="300" height="222" rx="8" class="box"/>
+  <rect x="579.5" y="40" width="300" height="222" rx="8" class="box"/>
+  <text x="20" y="96" font-size="14" font-weight="600" class="t">Program output</text>
+  <text x="20" y="114" font-size="12" class="m">with its audio tracks and canvases</text>
+  <path d="M262 101 C282 101 280 161 300.5 161" class="as" stroke-width="1.5"/>
+  <circle cx="262" cy="101" r="2.5" class="a"/>
+  <text x="20" y="156" font-size="14" font-weight="600" class="t">One source</text>
+  <text x="20" y="174" font-size="12" class="m">a camera or an overlay, with alpha</text>
+  <path d="M262 161 C282 161 280 161 300.5 161" class="as" stroke-width="1.5"/>
+  <circle cx="262" cy="161" r="2.5" class="a"/>
+  <text x="20" y="216" font-size="14" font-weight="600" class="t">A whole scene</text>
+  <text x="20" y="234" font-size="12" class="m">or any other source</text>
+  <path d="M262 221 C282 221 280 161 300.5 161" class="as" stroke-width="1.5"/>
+  <circle cx="262" cy="221" r="2.5" class="a"/>
+  <path d="M579.5 161 C589.5 161 587.5 101 597.5 101" class="as" stroke-width="1.5"/>
+  <text x="603.5" y="96" font-size="14" font-weight="600" class="t">Teleport RS source</text>
+  <text x="603.5" y="114" font-size="12" class="m">the picture, with its latency</text>
+  <path d="M579.5 161 C589.5 161 587.5 161 597.5 161" class="as" stroke-width="1.5"/>
+  <text x="603.5" y="156" font-size="14" font-weight="600" class="t">Audio Track sources</text>
+  <text x="603.5" y="174" font-size="12" class="m">one mixer fader per track</text>
+  <line x1="599.5" y1="190" x2="859.5" y2="190" class="rule"/>
+  <text x="603.5" y="216" font-size="14" font-weight="600" class="t">Stream and record</text>
+  <text x="603.5" y="234" font-size="12" class="m">with any encoder and settings</text>
+  <line x1="300.5" y1="161" x2="579.5" y2="161" class="as" stroke-width="2"/>
+  <circle cx="300.5" cy="161" r="5" class="bg"/><circle cx="300.5" cy="161" r="3.5" class="a"/>
+  <circle cx="579.5" cy="161" r="5" class="bg"/><circle cx="579.5" cy="161" r="3.5" class="a"/>
+  <text x="440.0" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">6.4 ms</text>
+  <text x="440.0" y="101" text-anchor="middle" font-size="12" class="m">end to end, 1080p60 over gigabit</text>
+  <text x="440.0" y="150" text-anchor="middle" font-size="13" class="t">JPEG, HEVC or H.264</text>
+  <text x="440.0" y="181" text-anchor="middle" font-size="12" class="m">over Ethernet or Wi-Fi</text>
+  <text x="440.0" y="228" text-anchor="middle" font-size="12" class="m">found by name, no IP addresses</text>
+  <text x="440.0" y="246" text-anchor="middle" font-size="12" class="m">optional encryption with a code</text>
+</svg>
