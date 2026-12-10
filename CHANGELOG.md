@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1 (2026-12-10)
 
 - "Delay Microphone to Match" and "Delay Camera to Match" list only
   devices. The microphone list showed every source with sound, images in
