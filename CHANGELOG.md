@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A sender on macOS with an automatic port (0, the default) no longer
+  takes a port another program already listens on over IPv4. macOS could
+  hand it one; receivers reaching the sender over IPv4 then connected to
+  that program and never to the sender, until it restarted on another
+  port.
 - A receiver whose path to the sender goes silent (a cable pulled, an
   adapter reset) while the sender has another address moves to that
   address within about 0.6 s instead of waiting out 5 s, and the status

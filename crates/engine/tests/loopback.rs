@@ -733,6 +733,30 @@ fn a_sender_bound_to_one_address_is_unreachable_on_others() {
     );
 }
 
+/// macOS gives ports out in order, and gave a sender that bound `[::]:0` the
+/// next one whatever listened there over IPv4: with other programs'
+/// listeners on the next ports the sender shared a port with one of them,
+/// which got its IPv4 receivers. This tests the sender only where ports
+/// come in order; elsewhere the listeners are not where its port will be.
+#[test]
+fn an_automatic_port_is_not_one_another_program_listens_on() {
+    let next = free_port();
+    let others: Vec<std::net::TcpListener> = (1..=64)
+        .filter_map(|i| std::net::TcpListener::bind(("127.0.0.1", next.checked_add(i)?)).ok())
+        .collect();
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "auto-port");
+    assert!(
+        others
+            .iter()
+            .all(|other| other.local_addr().unwrap().port() != sender.port()),
+        "the sender shares port {} with another listener",
+        sender.port()
+    );
+    // What that is for: a receiver over IPv4 reaches the sender, not them.
+    hand_receiver(&sender, released_receiver_codecs());
+}
+
 #[test]
 fn a_receiver_connects_from_the_address_it_is_bound_to() {
     let discovery = Arc::new(Discovery::new().unwrap());
@@ -1704,21 +1728,26 @@ fn a_frame_whose_first_part_is_framed_wrongly_is_counted_dropped() {
 #[test]
 fn a_restarted_sender_is_listed_once_at_its_new_port() {
     let discovery = Arc::new(Discovery::new().unwrap());
+    // This is the one test that reads what is announced, and announcements
+    // reach every process on the network: under a fixed name, two runs of
+    // these tests at once listed each other's sender. So the name, and
+    // with it the id, is this process's own.
+    let name = format!("restarted-{}", std::process::id());
     // OBS restarts a sender under the same id, on a new port, whenever its
     // codec changes.
     for _ in 0..2 {
-        let old = sender(&discovery, "restarted");
+        let old = sender(&discovery, &name);
         std::thread::sleep(Duration::from_secs(2));
         drop(old);
     }
-    let sender = sender(&discovery, "restarted");
+    let sender = sender(&discovery, &name);
     // Long enough for the announcement to be probed, renamed on a
     // conflict and resolved again.
     std::thread::sleep(Duration::from_secs(5));
     let listed: Vec<u16> = discovery
         .peers()
         .iter()
-        .filter(|p| p.announce.name == "restarted")
+        .filter(|p| p.announce.name == name)
         .map(|p| p.port)
         .collect();
     assert_eq!(listed, [sender.port()]);
