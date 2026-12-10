@@ -33,6 +33,7 @@
   longer probe (their names are random UUIDs), and receivers keep one
   entry per sender, from its newest record, so senders on 1.2.2 or
   earlier list once too.
+
 ## 1.2.2 (2026-12-09)
 
 - Harness: two long-run modes (docs/HARNESS.md, "Long runs").
