@@ -1,5 +1,5 @@
-//! Plays a receiver's video and audio a fixed delay after capture, for an
-//! OBS async source. OBS-free: the plugin supplies the source and OBS's
+//! Plays a receiver's video a fixed delay after capture, for an OBS async
+//! source; its audio gets the same delay from the plugin. OBS-free: the plugin supplies the source and OBS's
 //! render ticks through [`Output`].
 //!
 //! OBS paces a buffered async source from the first frame it gets
@@ -14,11 +14,15 @@
 //! Instead the source runs unbuffered, where OBS shows the newest frame it
 //! holds at each render tick, and [`Pacer`] hands each frame over shortly
 //! before the tick nearest its capture time plus the connection's delay
-//! ([`display_tick`]). Audio is stamped with the same delay and handed over
-//! when it falls due. Sound then trails capture by exactly the delay, and
-//! the picture by the delay to within half a frame interval plus
-//! [`STICK_NS`]: a picture can only change at a tick. [`Timing`] picks the
-//! delay once per connection, from how late frames arrive while it settles.
+//! ([`display_tick`]). Audio is stamped with the same delay and handed to
+//! OBS as it arrives: OBS holds a source's audio until its timestamp, while
+//! audio handed over only when due would lose its place whenever OBS mixed a
+//! 1024-sample window before the audio for all of it was there (its mixer
+//! then moves the source a window later for good). Sound then trails
+//! capture by exactly the delay, and the picture by the delay to within half
+//! a frame interval: a picture can only change at a tick. [`Timing`] picks
+//! the delay once per connection, from how late frames arrive while it
+//! settles.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -41,9 +45,11 @@ const GIVE_UP_NS: u64 = 3_000_000_000;
 /// How long before its render tick a frame is handed to OBS, so it is
 /// queued when the tick looks.
 const LEAD_NS: u64 = 4_000_000;
-/// How far past the halfway point between ticks a frame still takes the
-/// tick after its predecessor's, so timing jitter near that point does not
-/// put two frames on one tick and none on the next.
+/// How much later than its nearest tick a frame may still take the tick
+/// after its predecessor's, so timing jitter near the halfway point between
+/// ticks does not put two frames on one tick and none on the next. Only
+/// ever later: a frame never shows earlier than its nearest tick, so the
+/// delay needs no room for it.
 const STICK_NS: u64 = 3_000_000;
 /// Headroom above the latest frame seen while settling.
 const MARGIN_NS: u64 = 2_000_000;
@@ -55,15 +61,13 @@ pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
 /// Frames waiting for their tick, at most; more means the source is not
 /// being shown in time anyway, and the oldest go.
 const MAX_QUEUED_FRAMES: usize = 8;
-/// Audio waiting to fall due, at most (about 2 s of 1024-sample packets).
-const MAX_QUEUED_AUDIO: usize = 96;
 
 /// The delay for a connection whose frames arrived up to `late_max` after
 /// capture, with render ticks `interval` apart. A frame plays at a tick at
-/// most half an interval plus [`STICK_NS`] before its due time, and is
-/// handed over [`LEAD_NS`] before that tick.
+/// most half an interval before its due time, and is handed over
+/// [`LEAD_NS`] before that tick.
 pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
-    let need = late_max + interval / 2 + STICK_NS + lead(interval) + MARGIN_NS;
+    let need = late_max + interval / 2 + lead(interval) + MARGIN_NS;
     need.div_ceil(STEP_NS) * STEP_NS
 }
 
@@ -72,17 +76,18 @@ fn lead(interval: u64) -> u64 {
 }
 
 /// The render tick to show a frame due at `due`: the one after `previous`
-/// (the tick picked for the frame before) when that is within half an
-/// interval plus [`STICK_NS`] of `due`, else the nearest. `ticks` is the
-/// latest tick and the interval; `None` without video, when the frame is
-/// shown at `due`.
+/// (the tick picked for the frame before) when that is no more than half an
+/// interval before `due` and no more than half an interval plus
+/// [`STICK_NS`] after it, else the nearest. `ticks` is the latest tick and
+/// the interval; `None` without video, when the frame is shown at `due`.
 pub fn display_tick(due: u64, ticks: Option<(u64, u64)>, previous: Option<u64>) -> u64 {
     let Some((last, interval)) = ticks else {
         return due;
     };
     if let Some(previous) = previous {
         let next = previous + interval;
-        if next.abs_diff(due) <= interval / 2 + STICK_NS {
+        let earliest = due.saturating_sub(interval / 2);
+        if (earliest..=due + interval / 2 + STICK_NS).contains(&next) {
             return next;
         }
     }
@@ -190,10 +195,9 @@ impl Timing {
     }
 }
 
-/// Where the pacer hands media: the OBS source, or a test's recorder.
+/// Where the pacer hands frames: the OBS source, or a test's recorder.
 pub trait Output: Send + Sync + 'static {
     fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer);
-    fn audio(&self, packet: &Audio);
     /// Stop showing anything.
     fn clear(&self);
     /// When the host's latest render tick was due and the interval between
@@ -201,17 +205,6 @@ pub trait Output: Send + Sync + 'static {
     /// video.
     fn ticks(&self) -> Option<(u64, u64)>;
     fn now(&self) -> u64;
-}
-
-/// One audio packet: f32 planar, `channels` planes of `frames` samples,
-/// concatenated little-endian, as the engine delivers it.
-#[derive(Debug, Default)]
-pub struct Audio {
-    pub timestamp: u64,
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub frames: u32,
-    pub data: Vec<u8>,
 }
 
 struct Frame {
@@ -225,7 +218,6 @@ struct Frame {
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Frame>,
-    audio: VecDeque<Audio>,
     /// Emptied frames, refilled by the next pushes.
     spare: Vec<OwnedFrame>,
     /// The tick picked for the latest frame.
@@ -236,9 +228,9 @@ struct Queue {
 }
 
 impl Queue {
-    /// Takes what is due at `now`: the newest due frame (older ones would
-    /// be replaced before OBS's next tick anyway) and all due audio.
-    fn take_due(&mut self, now: u64) -> (Option<Frame>, Vec<Audio>) {
+    /// Takes the newest frame due at `now`: older ones would be replaced
+    /// before OBS's next tick anyway.
+    fn take_due(&mut self, now: u64) -> Option<Frame> {
         let mut frame = None;
         while self.frames.front().is_some_and(|f| f.release <= now) {
             if let Some(Frame { frame: old, .. }) =
@@ -247,28 +239,14 @@ impl Queue {
                 self.spare.push(old);
             }
         }
-        let mut audio = Vec::new();
-        while self.audio.front().is_some_and(|a| a.timestamp <= now) {
-            audio.push(self.audio.pop_front().expect("front"));
-        }
-        (frame, audio)
-    }
-
-    /// When the next item falls due, if any is queued.
-    fn next_due(&self) -> Option<u64> {
-        let frame = self.frames.front().map(|f| f.release);
-        let audio = self.audio.front().map(|a| a.timestamp);
-        match (frame, audio) {
-            (Some(f), Some(a)) => Some(f.min(a)),
-            (f, a) => f.or(a),
-        }
+        frame
     }
 }
 
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
-    /// Held while handing media to OBS, so [`Pacer::clear`] cannot slip a
+    /// Held while handing a frame to OBS, so [`Pacer::clear`] cannot slip a
     /// clear between taking a frame and showing it.
     handing: Mutex<()>,
     output: Box<dyn Output>,
@@ -278,7 +256,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Holds a source's media until it is due and hands it to OBS on a thread
+/// Holds a source's frames until they are due and hands it to OBS on a thread
 /// of its own. Stopped by [`stop`](Self::stop) or on drop.
 pub struct Pacer {
     shared: Arc<Shared>,
@@ -345,20 +323,6 @@ impl Pacer {
         self.shared.wake.notify_one();
     }
 
-    /// Queues audio to hand over when its timestamp falls due.
-    pub fn audio(&self, packet: Audio) {
-        let mut queue = lock(&self.shared.queue);
-        if queue.stop {
-            return;
-        }
-        if queue.audio.len() >= MAX_QUEUED_AUDIO {
-            queue.audio.pop_front();
-        }
-        queue.audio.push_back(packet);
-        drop(queue);
-        self.shared.wake.notify_one();
-    }
-
     /// Drops what is queued and clears the source.
     pub fn clear(&self) {
         let handing = lock(&self.shared.handing);
@@ -367,7 +331,6 @@ impl Pacer {
         queue.last_tick = None;
         let frames: Vec<Frame> = queue.frames.drain(..).collect();
         queue.spare.extend(frames.into_iter().map(|f| f.frame));
-        queue.audio.clear();
         drop(queue);
         self.shared.output.clear();
         drop(handing);
@@ -397,9 +360,8 @@ fn run(shared: &Shared) {
             return;
         }
         let now = shared.output.now();
-        let (frame, audio) = queue.take_due(now);
-        if frame.is_none() && audio.is_empty() {
-            queue = match queue.next_due() {
+        let Some(frame) = queue.take_due(now) else {
+            queue = match queue.frames.front().map(|f| f.release) {
                 Some(due) => {
                     let wait = Duration::from_nanos(due.saturating_sub(now).max(1));
                     shared
@@ -414,28 +376,21 @@ fn run(shared: &Shared) {
                     .unwrap_or_else(PoisonError::into_inner),
             };
             continue;
-        }
+        };
         let epoch = queue.epoch;
         drop(queue);
         {
             let _handing = lock(&shared.handing);
-            if lock(&shared.queue).epoch == epoch {
-                for packet in &audio {
-                    shared.output.audio(packet);
-                }
-                if let Some(f) = &frame
-                    && let Some(view) = f.frame.as_frame_ref()
-                {
-                    shared
-                        .output
-                        .video(&view, f.timestamp, &f.color, f.transfer);
-                }
+            if lock(&shared.queue).epoch == epoch
+                && let Some(view) = frame.frame.as_frame_ref()
+            {
+                shared
+                    .output
+                    .video(&view, frame.timestamp, &frame.color, frame.transfer);
             }
         }
         queue = lock(&shared.queue);
-        if let Some(f) = frame {
-            queue.spare.push(f.frame);
-        }
+        queue.spare.push(frame.frame);
         queue.spare.truncate(MAX_QUEUED_FRAMES);
     }
 }
@@ -449,12 +404,12 @@ mod tests {
 
     #[test]
     fn a_delay_covers_the_latest_frame_half_a_tick_and_the_lead_in_whole_steps() {
-        // 6.6 + 8.3 + 3 + 4 + 2 = 23.9 → 25.
+        // 6.6 + 8.3 + 4 + 2 = 20.9 → 25.
         assert_eq!(pick_delay(6_600_000, T), 25 * MS);
-        // 9 + 8.3 + 3 + 4 + 2 = 26.3 → 30.
-        assert_eq!(pick_delay(9 * MS, T), 30 * MS);
+        // 4 + 8.3 + 4 + 2 = 18.3 → 20.
+        assert_eq!(pick_delay(4 * MS, T), 20 * MS);
         // Nearby arrivals land on the same delay.
-        assert_eq!(pick_delay(5_900_000, T), pick_delay(6_600_000, T));
+        assert_eq!(pick_delay(3 * MS, T), pick_delay(5_600_000, T));
     }
 
     #[test]
@@ -488,6 +443,25 @@ mod tests {
             picked.push(tick / T);
         }
         assert_eq!(picked, [11, 12, 13, 14, 15]);
+        // Starting just before halfway, the first frame takes the earlier
+        // tick; at most one tick then repeats its frame before the rest
+        // keep to the later ticks, never earlier than their nearest.
+        let mut previous = None;
+        let mut picked = Vec::new();
+        for (i, jitter) in [-300_000i64, 400_000, -200_000, 500_000, -100_000]
+            .iter()
+            .enumerate()
+        {
+            let due = (10 * T + i as u64 * T + T / 2).saturating_add_signed(*jitter);
+            let tick = display_tick(due, ticks, previous);
+            assert!(
+                tick + T / 2 >= due,
+                "{tick} shows before {due}'s nearest tick"
+            );
+            previous = Some(tick);
+            picked.push(tick / T);
+        }
+        assert_eq!(picked, [10, 12, 13, 14, 15]);
         // A frame far from the next tick (a gap in the stream) goes to the
         // nearest.
         assert_eq!(display_tick(20 * T, ticks, Some(15 * T)), 20 * T);
@@ -568,7 +542,6 @@ mod tests {
     struct Recorder {
         now: Mutex<u64>,
         shown: Mutex<Vec<(u64, u64, u8)>>,
-        heard: Mutex<Vec<(u64, u64)>>,
         cleared: Mutex<u32>,
     }
 
@@ -576,10 +549,6 @@ mod tests {
         fn video(&self, frame: &FrameRef<'_>, timestamp: u64, _: &ColorInfo, _: Transfer) {
             let at = *lock(&self.now);
             lock(&self.shown).push((at, timestamp, frame.planes()[0].data[0]));
-        }
-        fn audio(&self, packet: &Audio) {
-            let at = *lock(&self.now);
-            lock(&self.heard).push((at, packet.timestamp));
         }
         fn clear(&self) {
             *lock(&self.cleared) += 1;
@@ -612,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pacer_hands_over_the_newest_due_frame_and_due_audio_only() {
+    fn the_pacer_hands_over_the_newest_due_frame_only() {
         use media::{PixelFormat, Plane};
 
         let recorder = Arc::new(Recorder::default());
@@ -632,22 +601,16 @@ mod tests {
         push(1, 3 * T);
         push(2, 3 * T + MS);
         push(3, 5 * T);
-        pacer.audio(Audio {
-            timestamp: 4 * T,
-            ..Audio::default()
-        });
 
         *lock(&recorder.now) = 3 * T - 4 * MS;
         pacer.shared.wake.notify_one();
         wait_for(|| lock(&recorder.shown).len() == 1);
         assert_eq!(lock(&recorder.shown)[0], (3 * T - 4 * MS, 3 * T + MS, 2));
-        assert!(lock(&recorder.heard).is_empty());
 
         *lock(&recorder.now) = 5 * T;
         pacer.shared.wake.notify_one();
         wait_for(|| lock(&recorder.shown).len() == 2);
         assert_eq!(lock(&recorder.shown)[1], (5 * T, 5 * T, 3));
-        assert_eq!(*lock(&recorder.heard), [(5 * T, 4 * T)]);
 
         // Cleared media never shows.
         push(4, 7 * T);
