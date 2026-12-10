@@ -126,6 +126,34 @@ numbers:
 
 ## Phase 1: fail over to another path (TCP, no wire change)
 
+**Status (2026-12-10): built.** Failover, the status line, the loopback
+tests and the chaos fault `path-dies` are in; coming back and a shorter
+settle are not. It differs from the plan here:
+
+- Quiet is not "nothing for 500 ms": an encoder restart, a codec change
+  or an audio-only stream can carry nothing that long while the sender is
+  fine. A connection is quiet when its reader has waited 500 ms in a read
+  with nothing arriving and a ping has gone 250 ms without its pong.
+  Time the reader spends waiting for a decoder does not count. A
+  connection that carried media in the last second and has had nothing
+  for 200 ms is pinged at once, so a pong is due before 500 ms whatever
+  the ping phase. It applies to audio-only receivers too.
+- The other addresses are tried through the handshake and first pong,
+  not only a TCP connect: a connect can succeed on a path whose sender
+  side is dead. The first to answer wins and the next session starts on
+  it with no race of its own.
+- The sender is unchanged. It already serves a second connection from a
+  receiver at once; the old one ends on its 2 s write timeout once the
+  socket buffers fill, or when the path carries the receiver's close. In
+  the chaos run's silences of 3.4 and 4.0 s it outlived the silence and
+  ended on the close. Ending it early by
+  receiver id would let two receivers that share an id (a duplicated
+  source keeps its settings) close each other.
+- Measured on loopback: frames show again 560 to 610 ms after the path
+  goes silent (5 runs), 585 to 742 ms in two chaos runs (seed 11), down
+  from 5 s and more. In OBS the picture waits 1 s more for the new
+  connection's delay; `cargo xtask smoke` has not measured it.
+
 - While a connection is streaming video and nothing at all has arrived
   for 500 ms (frames come every 17 ms, pongs every 500 ms), race the
   sender's other addresses in the background, the current one left out.

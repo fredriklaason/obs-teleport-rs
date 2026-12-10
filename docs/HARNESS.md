@@ -286,6 +286,14 @@ relays whole protocol messages so it can break them. Faults:
 | `pixel-format` | NV12, I420 and BGRA with alpha (JPEG only: the FFmpeg encoder takes NV12) |
 | `timestamp-restart` | Video timestamps jump back 10 to 30 s (never below 1 s: early in a run, less), or forward to the clock again |
 | `timestamp-jitter` | Video timestamps move by up to ±2 ms for 3 s |
+| `path-dies` | The path the receiver is on passes nothing either way for 2 to 6 s, closing nothing, while a second path to the sender works |
+
+For `path-dies` the sender is reachable over two links that share the
+faults above: the receiver remembers the first and finds the second by
+mDNS (announced under a made-up id on loopback). If discovery does not
+find it within 5 s the run goes without this fault. A frame pushed after
+the path dies must be shown within 1 s, while it is still dead; the
+detail says when the sender let the old connection go.
 
 For the whole run the sender's clock runs 100 ppm fast or slow (picked by
 the seed): the link rewrites every sender-clock time it relays (video,

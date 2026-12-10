@@ -13,7 +13,8 @@
 //! video message, stall it, slow it down, follow a restarted sender to its
 //! new port, and run the sender's clock fast or slow by rewriting every
 //! sender timestamp. The stream is in Open mode there, so messages are
-//! readable.
+//! readable. Two links can share one [`Faults`], as two paths to one
+//! sender, and either can go silent on its own ([`Link::set_silent`]).
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -28,6 +29,9 @@ const CHUNK: usize = 16 * 1024;
 
 pub struct Link {
     port: u16,
+    /// Nothing passes either way while set, and nothing is closed: a path
+    /// whose cable was pulled.
+    silent: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
@@ -121,24 +125,31 @@ impl Link {
     /// Listens on a free localhost port and relays every connection to
     /// `upstream`, its downstream direction limited to `mbps`.
     pub fn start(upstream: SocketAddr, mbps: f64) -> io::Result<Link> {
-        Link::listen(mbps, None, upstream)
+        Link::listen("127.0.0.1:0", mbps, None, upstream)
     }
 
     /// The same, relaying messages with `faults` applied; the upstream
-    /// address is the one `faults` holds.
-    pub fn with_faults(faults: Arc<Faults>, mbps: f64) -> io::Result<Link> {
+    /// address is the one `faults` holds. Listens on `on` (an address with
+    /// port 0).
+    pub fn with_faults(faults: Arc<Faults>, mbps: f64, on: &str) -> io::Result<Link> {
         let upstream = *faults.upstream.lock().unwrap();
-        Link::listen(mbps, Some(faults), upstream)
+        Link::listen(on, mbps, Some(faults), upstream)
     }
 
-    fn listen(mbps: f64, faults: Option<Arc<Faults>>, upstream: SocketAddr) -> io::Result<Link> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+    fn listen(
+        on: &str,
+        mbps: f64,
+        faults: Option<Arc<Faults>>,
+        upstream: SocketAddr,
+    ) -> io::Result<Link> {
+        let listener = TcpListener::bind(on)?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
         let bytes_per_s = mbps * 1e6 / 8.0;
         let accept = {
-            let stop = stop.clone();
+            let (stop, silent) = (stop.clone(), silent.clone());
             std::thread::spawn(move || {
                 let mut relays: Vec<Relay> = Vec::new();
                 while !stop.load(Ordering::Acquire) {
@@ -150,9 +161,13 @@ impl Link {
                             // Connections that ended are joined here, so a
                             // long chaos run does not collect them.
                             relays.retain(|r| !r.finished());
-                            if let Ok(relay) =
-                                Relay::start(client, upstream, bytes_per_s, faults.clone())
-                            {
+                            if let Ok(relay) = Relay::start(
+                                client,
+                                upstream,
+                                bytes_per_s,
+                                faults.clone(),
+                                silent.clone(),
+                            ) {
                                 relays.push(relay);
                             }
                         }
@@ -167,6 +182,7 @@ impl Link {
         };
         Ok(Link {
             port,
+            silent,
             stop,
             accept: Some(accept),
         })
@@ -175,10 +191,18 @@ impl Link {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// Stops or restarts everything on this link, both ways, closing
+    /// nothing.
+    pub fn set_silent(&self, silent: bool) {
+        self.silent.store(silent, Ordering::Release);
+    }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        // Held bytes go on, so the relays see their sockets closed.
+        self.set_silent(false);
         self.stop.store(true, Ordering::Release);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
@@ -199,6 +223,7 @@ impl Relay {
         upstream: SocketAddr,
         bytes_per_s: f64,
         faults: Option<Arc<Faults>>,
+        silent: Arc<AtomicBool>,
     ) -> io::Result<Relay> {
         client.set_nonblocking(false)?;
         let server = TcpStream::connect(upstream)?;
@@ -206,16 +231,17 @@ impl Relay {
         server.set_nodelay(true)?;
         let down = {
             let (from, to) = (server.try_clone()?, client.try_clone()?);
+            let silent = silent.clone();
             match faults {
-                None => std::thread::spawn(move || forward(from, to, Some(bytes_per_s))),
-                Some(faults) => {
-                    std::thread::spawn(move || forward_messages(from, to, bytes_per_s, &faults))
-                }
+                None => std::thread::spawn(move || forward(from, to, Some(bytes_per_s), &silent)),
+                Some(faults) => std::thread::spawn(move || {
+                    forward_messages(from, to, bytes_per_s, &faults, &silent)
+                }),
             }
         };
         let up = {
             let (from, to) = (client.try_clone()?, server.try_clone()?);
-            std::thread::spawn(move || forward(from, to, None))
+            std::thread::spawn(move || forward(from, to, None, &silent))
         };
         Ok(Relay {
             client,
@@ -243,7 +269,7 @@ impl Drop for Relay {
 
 /// Copies `from` to `to` until either closes. With a rate, each chunk
 /// leaves once the link would have finished serialising it.
-fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>) {
+fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>, silent: &AtomicBool) {
     let mut buf = vec![0u8; CHUNK];
     let start = Instant::now();
     // When the link is next free, in seconds since `start`.
@@ -263,6 +289,7 @@ fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>) {
             free_at = begin + n as f64 / rate;
             wait_until(start + Duration::from_secs_f64(free_at));
         }
+        wait_while_silent(silent);
         if to.write_all(&buf[..n]).is_err() {
             break;
         }
@@ -272,7 +299,13 @@ fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>) {
 
 /// Relays whole messages from the sender with `faults` applied, paced at
 /// the link's rate (times its current share).
-fn forward_messages(from: TcpStream, mut to: TcpStream, bytes_per_s: f64, faults: &Faults) {
+fn forward_messages(
+    from: TcpStream,
+    mut to: TcpStream,
+    bytes_per_s: f64,
+    faults: &Faults,
+    silent: &AtomicBool,
+) {
     let mut reader = BufReader::with_capacity(256 * 1024, &from);
     let mut cut_seen = faults.cut.load(Ordering::Acquire);
     let mut free_at = Instant::now();
@@ -284,6 +317,7 @@ fn forward_messages(from: TcpStream, mut to: TcpStream, bytes_per_s: f64, faults
             break;
         }
         faults.wait_while_stalled();
+        wait_while_silent(silent);
         let video = matches!(
             message,
             engine::proto::Message::Video(_) | engine::proto::Message::VideoPart(_)
@@ -314,6 +348,13 @@ fn forward_messages(from: TcpStream, mut to: TcpStream, bytes_per_s: f64, faults
     }
     let _ = to.shutdown(Shutdown::Both);
     let _ = from.shutdown(Shutdown::Both);
+}
+
+/// Holds what was read while the link is silent.
+fn wait_while_silent(silent: &AtomicBool) {
+    while silent.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Sleeps most of the way, then spins: a sleep alone can overshoot by more

@@ -26,6 +26,13 @@ pub const RECOVERY_LIMIT: Duration = Duration::from_secs(3);
 /// ... plus one keyframe interval for H.264/HEVC (the plugin's default),
 /// which may have to wait for the next keyframe.
 pub const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
+/// After the path in use goes silent while another works, a frame pushed
+/// after that is shown within this long: the receiver tries the other path
+/// once the stream has been quiet for 500 ms. The sender gives a new
+/// connection its cached group of pictures, so H.264/HEVC waits for no
+/// keyframe. (In OBS the picture waits 1 s more, for the new connection's
+/// delay.)
+pub const FAILOVER_LIMIT: Duration = Duration::from_secs(1);
 /// After the last fault and a quiet spell, resident memory may be at most
 /// this much above where it was after warming up.
 pub const MEMORY_RETURN_LIMIT_MIB: f64 = 48.0;
@@ -59,9 +66,12 @@ pub enum Fault {
     TimestampRestart,
     /// Video timestamps wobble by up to ±2 ms for 3 s.
     TimestampJitter,
+    /// The path the receiver is on goes silent both ways for 2 to 6 s, as a
+    /// pulled cable does, while another path to the sender works.
+    PathDies,
 }
 
-const ALL: [Fault; 9] = [
+const ALL: [Fault; 10] = [
     Fault::LinkCut,
     Fault::LinkStall,
     Fault::LinkSlow,
@@ -71,6 +81,7 @@ const ALL: [Fault; 9] = [
     Fault::PixelFormat,
     Fault::TimestampRestart,
     Fault::TimestampJitter,
+    Fault::PathDies,
 ];
 
 /// SplitMix64: small, seedable and the same on every platform.
@@ -333,7 +344,10 @@ fn stream(
 
     let begin = Instant::now();
     let end = begin + duration.saturating_sub(WARM_UP + QUIET_END);
-    let available = faults_for(scenario);
+    let mut available = faults_for(scenario);
+    if live.paths().len() < 2 {
+        available.retain(|f| *f != Fault::PathDies);
+    }
     let sizes = [(scenario.width, scenario.height), (1280, 720), (960, 540)];
     let formats = [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Bgra];
     let mut n = 0;
@@ -345,6 +359,9 @@ fn stream(
         n += 1;
         let fault = rng.pick(&available);
         let at_s = live.elapsed().as_secs_f64();
+        // How long recovery took, and its limit, for a fault that measures
+        // it while it lasts.
+        let mut during = None;
         let detail = match fault {
             Fault::LinkCut => {
                 link.cut();
@@ -413,18 +430,30 @@ fn stream(
                 live.jitter_ns = 0;
                 "±2 ms for 3 s".to_string()
             }
+            Fault::PathDies => {
+                let d = Duration::from_secs_f64(rng.range((2.0, 6.0)));
+                let (detail, recovery_ms) = path_dies(&mut live, d);
+                during = Some((recovery_ms, FAILOVER_LIMIT));
+                detail
+            }
         };
-        // Recovery: a frame pushed from now on is shown.
-        let from = Instant::now();
-        live.sink.watch(live.now_ns());
-        let give_up = from + limit + OVERTIME;
-        while live.sink.watched().is_none() && Instant::now() < give_up {
-            live.tick(Instant::now() + Duration::from_millis(10));
-        }
-        let recovery_ms = live
-            .sink
-            .watched()
-            .map(|at| at.saturating_duration_since(from).as_secs_f64() * 1e3);
+        let (recovery_ms, limit) = match during {
+            Some(during) => during,
+            // Recovery: a frame pushed from now on is shown.
+            None => {
+                let from = Instant::now();
+                live.sink.watch(live.now_ns());
+                let give_up = from + limit + OVERTIME;
+                while live.sink.watched().is_none() && Instant::now() < give_up {
+                    live.tick(Instant::now() + Duration::from_millis(10));
+                }
+                let recovery_ms = live
+                    .sink
+                    .watched()
+                    .map(|at| at.saturating_duration_since(from).as_secs_f64() * 1e3);
+                (recovery_ms, limit)
+            }
+        };
         let window = live.sink.take_window();
         add(&mut result.totals, &window);
         let mut violations = violations(&window);
@@ -475,6 +504,45 @@ fn stream(
     result.totals.connections = live.sink.connections();
     result.rss_end_mib = live::rss_bytes().map(mib);
     Ok(())
+}
+
+/// Silences the path the receiver is on for `d`, measuring how soon a
+/// frame pushed after that is shown (over the other path) and when the
+/// sender lets the old connection go. Returns the detail and the recovery.
+fn path_dies(live: &mut Live, d: Duration) -> (String, Option<f64>) {
+    let killed = Instant::now();
+    let Some(port) = live.silence_path_in_use() else {
+        return ("the receiver was not connected".into(), None);
+    };
+    live.sink.watch(live.now_ns());
+    let give_up = killed + FAILOVER_LIMIT + OVERTIME;
+    while live.sink.watched().is_none() && Instant::now() < give_up {
+        live.tick(Instant::now() + Duration::from_millis(10));
+    }
+    let recovery_ms = live
+        .sink
+        .watched()
+        .map(|at| at.saturating_duration_since(killed).as_secs_f64() * 1e3);
+    // The sender serves the new connection beside the old one, which ends
+    // on its write timeout.
+    let mut old_gone = None;
+    while Instant::now() < killed + d {
+        if old_gone.is_none() && recovery_ms.is_some() && live.sender_receivers() <= 1 {
+            old_gone = Some(killed.elapsed());
+        }
+        live.tick(Instant::now() + Duration::from_millis(10));
+    }
+    live.revive_paths();
+    let old = old_gone.map_or("after the path came back".into(), |at| {
+        format!("{:.1} s in", at.as_secs_f64())
+    });
+    (
+        format!(
+            "path at port {port} silent {} ms; the sender's old connection ended {old}",
+            d.as_millis()
+        ),
+        recovery_ms,
+    )
 }
 
 fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {

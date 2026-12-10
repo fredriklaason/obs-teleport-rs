@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use engine::media::FrameRef;
+use engine::netinfo::{Link, Medium};
 use engine::proto::{Codec, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{
@@ -463,12 +464,16 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
             codec,
             encrypted,
             unwanted_video,
+            failed_over,
             ..
         }) => {
             let mut how = vec![];
             if track.is_none() {
                 how.push(codec_name(codec).to_owned());
             }
+            let moved = failed_over.map_or(String::new(), |lost| {
+                format!(" {}", failover_text(lost, *link))
+            });
             let link = link.to_string();
             if !link.is_empty() {
                 how.push(link);
@@ -491,10 +496,10 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
                 None => String::new(),
             };
             let Some((track, sent)) = track else {
-                return format!("Receiving '{sender}' from {addr} ({how}).{blocked}");
+                return format!("Receiving '{sender}' from {addr} ({how}).{moved}{blocked}");
             };
             let mut text = format!(
-                "Receiving track {} of '{sender}' from {addr} ({how}).{blocked}",
+                "Receiving track {} of '{sender}' from {addr} ({how}).{moved}{blocked}",
                 track + 1
             );
             if sent & (1 << track) == 0 {
@@ -521,6 +526,21 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
             "'{sender}' rejected the pairing code. Check it against its Teleport RS settings."
         ),
         Some(Status::Disconnected(reason)) => format!("Disconnected: {reason}. Retrying."),
+    }
+}
+
+/// "Lost the wired path; now on Wi-Fi 866 Mbit/s.": the connection moved
+/// from a path that went quiet to another (docs/DESIGN.md §5).
+fn failover_text(lost: Link, now: Link) -> String {
+    let lost = match lost.medium {
+        Medium::Wired => "Lost the wired path",
+        Medium::Wireless => "Lost the Wi-Fi path",
+        Medium::Virtual => "Lost the virtual path",
+        Medium::Unknown => "Lost the path it was on",
+    };
+    match now.to_string() {
+        now if now.is_empty() => format!("{lost}; now on another."),
+        now => format!("{lost}; now on {now}."),
     }
 }
 
@@ -920,6 +940,7 @@ mod tests {
             encrypted: true,
             unwanted_video: false,
             sends_video: true,
+            failed_over: None,
         }
     }
 
@@ -936,6 +957,30 @@ mod tests {
         assert_eq!(
             describe(Some(&connected(Link::UNKNOWN, None)), Some((0, 1))),
             "Receiving track 1 of 'Studio' from [fe80::1%7]:7000 (encrypted)."
+        );
+    }
+
+    #[test]
+    fn a_path_that_took_over_says_which_was_lost() {
+        let wifi = Link {
+            medium: Medium::Wireless,
+            mbps: Some(866),
+        };
+        let wired = Link {
+            medium: Medium::Wired,
+            mbps: Some(1000),
+        };
+        let mut status = connected(wifi, None);
+        if let Status::Connected { failed_over, .. } = &mut status {
+            *failed_over = Some(wired);
+        }
+        assert_eq!(
+            describe(Some(&status), None),
+            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, Wi-Fi 866 Mbit/s, encrypted). Lost the wired path; now on Wi-Fi 866 Mbit/s."
+        );
+        assert_eq!(
+            failover_text(Link::UNKNOWN, Link::UNKNOWN),
+            "Lost the path it was on; now on another."
         );
     }
 
