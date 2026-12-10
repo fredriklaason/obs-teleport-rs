@@ -10,6 +10,9 @@
   strip's thread now splits its own rows of the colour planes instead of
   one thread splitting the whole frame first. That saves about 0.05 ms
   per frame at 1440p and 0.1 ms at 4K.
+- Both ends copy and allocate less per frame: media bytes cross between
+  the network and the codec once each way, and encrypted (paired)
+  streams reuse their buffers. The stream on the wire is unchanged.
 - A receiver that read the sender's first clock answer late no longer
   reports a transit floor that is too low, down to 0, for the whole
   connection. A sender with "Lower Quality When the Network Is Busy" on
