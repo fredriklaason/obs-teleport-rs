@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A sender restarted on a new port (as OBS does when its codec changes)
+  is listed at its new port in a receiver's Stream list; a receiver could
+  keep the old port and fail to connect. The new announcement reused the
+  old one's names, so the old one's goodbye and the mDNS library's rate
+  limit hid it. Each start of a sender now announces under its own name.
+
 ## 1.3.0 (2026-12-10)
 
 - A cable straight between the two PCs works with nothing to set up. The
