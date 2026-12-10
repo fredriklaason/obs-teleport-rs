@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 (2026-12-10)
 
 - A sender restarted on a new port (as OBS does when its codec changes)
   is listed at its new port in a receiver's Stream list; a receiver could
