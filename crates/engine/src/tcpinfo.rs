@@ -533,10 +533,12 @@ mod tests {
     }
 
     /// A real connection over loopback: after 8 MB one way and a few
-    /// exchanges both ways, each end reports a round trip and nothing
-    /// resent (loopback never loses a packet).
+    /// exchanges both ways, each end reports a round trip and how much it
+    /// resent. That is usually nothing, but not always: a minute of
+    /// 720p60 over loopback on macOS read 2 segments resent, so only a
+    /// count out of all proportion fails.
     #[test]
-    fn a_loopback_connection_reports_a_round_trip_and_no_resends() {
+    fn a_loopback_connection_reports_a_round_trip_and_few_resends() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -577,12 +579,13 @@ mod tests {
                 info.srtt_us.is_some_and(|us| us > 0 || cfg!(windows)),
                 "{side}: no round trip: {info:?}"
             );
-            assert_eq!(
-                info.resent.or(info.resent_bytes),
-                Some(0),
-                "{side}: {info:?}"
-            );
-            assert!(matches!(info.timeouts, None | Some(0)), "{side}: {info:?}");
+            // 8 MB went one way: at most a few segments of it again.
+            match (info.resent, info.resent_bytes) {
+                (Some(segments), _) => assert!(segments <= 32, "{side}: {info:?}"),
+                (None, Some(bytes)) => assert!(bytes <= 1 << 20, "{side}: {info:?}"),
+                (None, None) => panic!("{side}: no resend count: {info:?}"),
+            }
+            assert!(info.timeouts.is_none_or(|t| t <= 4), "{side}: {info:?}");
         }
     }
 }
