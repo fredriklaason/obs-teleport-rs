@@ -61,6 +61,21 @@ pub fn os_gettime_ns() -> u64 {
     unsafe { sys::os_gettime_ns() }
 }
 
+/// OBS's render ticks on [`os_gettime_ns`]'s clock: when the latest one was
+/// due (`obs_get_video_frame_time`) and the time between them
+/// (`obs_get_frame_interval_ns`). Ticks fall on that grid; a tick OBS is too
+/// slow for is skipped, not moved. `None` while OBS has no video.
+pub fn render_ticks() -> Option<(u64, u64)> {
+    // SAFETY: no preconditions; both read fields of OBS's video core.
+    let (last, interval) = unsafe {
+        (
+            sys::obs_get_video_frame_time(),
+            sys::obs_get_frame_interval_ns(),
+        )
+    };
+    (last != 0 && interval != 0).then_some((last, interval))
+}
+
 /// `s` as a C string for OBS, dropping interior NULs.
 pub(crate) fn cstring(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|e| {

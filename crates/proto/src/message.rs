@@ -23,6 +23,10 @@ pub enum Codec {
     /// `Hello`, it takes a receiver's [`ReceiverReport`]s. Receivers before
     /// it read it as `Unknown` and ignore it.
     Reports,
+    /// Not a stream codec but a sender capability: listed in a sender's
+    /// `Hello`, it sends no video (an audio filter), so a receiver need not
+    /// wait for any. Receivers before it read it as `Unknown` and ignore it.
+    NoVideo,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -36,6 +40,7 @@ impl Codec {
             4 => Codec::JpegStrips,
             5 => Codec::Subscribe,
             6 => Codec::Reports,
+            7 => Codec::NoVideo,
             other => Codec::Unknown(other),
         }
     }
@@ -48,6 +53,7 @@ impl Codec {
             Codec::JpegStrips => 4,
             Codec::Subscribe => 5,
             Codec::Reports => 6,
+            Codec::NoVideo => 7,
             Codec::Unknown(id) => id,
         }
     }
@@ -59,7 +65,11 @@ impl Codec {
             Codec::Jpeg => Some("jpeg"),
             Codec::H264 => Some("h264"),
             Codec::Hevc => Some("hevc"),
-            Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::Unknown(_) => None,
+            Codec::JpegStrips
+            | Codec::Subscribe
+            | Codec::Reports
+            | Codec::NoVideo
+            | Codec::Unknown(_) => None,
         }
     }
 

@@ -1,0 +1,665 @@
+//! Plays a receiver's video and audio a fixed delay after capture, for an
+//! OBS async source. OBS-free: the plugin supplies the source and OBS's
+//! render ticks through [`Output`].
+//!
+//! OBS paces a buffered async source from the first frame it gets
+//! (`ready_async_frame` in libobs): that frame's lateness at the render tick
+//! that takes it becomes every later frame's, and a tick that finds no new
+//! frame queued stops OBS's clock for the source, adding a frame interval
+//! for the rest of the connection. So the picture's delay differed per
+//! connection (18–46 ms in real libobs) and could only grow, which no fixed
+//! microphone Sync Offset on the receiving PC can follow; the sound kept its
+//! own timing, so the picture trailed it by a different amount each time.
+//!
+//! Instead the source runs unbuffered, where OBS shows the newest frame it
+//! holds at each render tick, and [`Pacer`] hands each frame over shortly
+//! before the tick nearest its capture time plus the connection's delay
+//! ([`display_tick`]). Audio is stamped with the same delay and handed over
+//! when it falls due. Sound then trails capture by exactly the delay, and
+//! the picture by the delay to within half a frame interval plus
+//! [`STICK_NS`]: a picture can only change at a tick. [`Timing`] picks the
+//! delay once per connection, from how late frames arrive while it settles.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use media::{FrameRef, OwnedFrame};
+use proto::{ColorInfo, Transfer};
+
+/// How long a connection streams before its delay is picked: the clock
+/// estimate settles and a hardware decoder catches up within it.
+pub const SETTLE_NS: u64 = 1_000_000_000;
+/// Frames arriving from this long into a connection count toward its delay.
+const SAMPLE_FROM_NS: u64 = 500_000_000;
+/// Frames needed before a delay is picked from them.
+const MIN_SAMPLES: u32 = 10;
+/// Past this, a delay is picked from the frames there are, and an audio
+/// track with no picture source to follow plays at capture time.
+const GIVE_UP_NS: u64 = 3_000_000_000;
+/// How long before its render tick a frame is handed to OBS, so it is
+/// queued when the tick looks.
+const LEAD_NS: u64 = 4_000_000;
+/// How far past the halfway point between ticks a frame still takes the
+/// tick after its predecessor's, so timing jitter near that point does not
+/// put two frames on one tick and none on the next.
+const STICK_NS: u64 = 3_000_000;
+/// Headroom above the latest frame seen while settling.
+const MARGIN_NS: u64 = 2_000_000;
+/// Delays are whole multiples of this, so connections over the same path
+/// land on the same delay.
+const STEP_NS: u64 = 5_000_000;
+/// Interval assumed while OBS has no video.
+pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
+/// Frames waiting for their tick, at most; more means the source is not
+/// being shown in time anyway, and the oldest go.
+const MAX_QUEUED_FRAMES: usize = 8;
+/// Audio waiting to fall due, at most (about 2 s of 1024-sample packets).
+const MAX_QUEUED_AUDIO: usize = 96;
+
+/// The delay for a connection whose frames arrived up to `late_max` after
+/// capture, with render ticks `interval` apart. A frame plays at a tick at
+/// most half an interval plus [`STICK_NS`] before its due time, and is
+/// handed over [`LEAD_NS`] before that tick.
+pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
+    let need = late_max + interval / 2 + STICK_NS + lead(interval) + MARGIN_NS;
+    need.div_ceil(STEP_NS) * STEP_NS
+}
+
+fn lead(interval: u64) -> u64 {
+    LEAD_NS.min(interval / 2)
+}
+
+/// The render tick to show a frame due at `due`: the one after `previous`
+/// (the tick picked for the frame before) when that is within half an
+/// interval plus [`STICK_NS`] of `due`, else the nearest. `ticks` is the
+/// latest tick and the interval; `None` without video, when the frame is
+/// shown at `due`.
+pub fn display_tick(due: u64, ticks: Option<(u64, u64)>, previous: Option<u64>) -> u64 {
+    let Some((last, interval)) = ticks else {
+        return due;
+    };
+    if let Some(previous) = previous {
+        let next = previous + interval;
+        if next.abs_diff(due) <= interval / 2 + STICK_NS {
+            return next;
+        }
+    }
+    let offset = i128::from(due) - i128::from(last);
+    let interval_i = i128::from(interval);
+    // Round to the nearest tick, halves up.
+    let n = (offset + interval_i / 2).div_euclid(interval_i);
+    (i128::from(last) + n * interval_i).max(0) as u64
+}
+
+/// When to hand OBS a frame for `tick`: [`LEAD_NS`] before it.
+fn release_for(tick: u64, ticks: Option<(u64, u64)>) -> u64 {
+    let interval = ticks.map_or(DEFAULT_INTERVAL_NS, |(_, interval)| interval);
+    tick.saturating_sub(lead(interval))
+}
+
+/// What a connection's delay follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Basis {
+    /// "Show frames as soon as they arrive": no delay, nothing held.
+    Immediate,
+    /// A source with a picture: the delay comes from its own frames.
+    Picture,
+    /// An audio track alone: the delay of the picture source of the same
+    /// sender, when one has picked it (`Some`).
+    Follow(Option<u64>),
+}
+
+/// One connection's delay: unknown while the connection settles, then
+/// fixed for its life. Media arriving before it is known is dropped.
+#[derive(Debug, Default)]
+pub struct Timing {
+    /// When the connection's first media arrived.
+    start: Option<u64>,
+    /// The two latest arrivals after capture among the frames sampled.
+    late_max: u64,
+    late_second: u64,
+    samples: u32,
+    video_seen: bool,
+    delay: Option<u64>,
+}
+
+impl Timing {
+    /// A new connection: forget the old one's delay.
+    pub fn reset(&mut self) {
+        *self = Timing::default();
+    }
+
+    pub fn delay(&self) -> Option<u64> {
+        self.delay
+    }
+
+    /// A frame captured at `capture` reached the source at `now`. Returns
+    /// the delay once it is known.
+    pub fn video(&mut self, now: u64, capture: u64, basis: Basis, interval: u64) -> Option<u64> {
+        if self.delay.is_none() {
+            let start = *self.start.get_or_insert(now);
+            self.video_seen = true;
+            if now.saturating_sub(start) >= SAMPLE_FROM_NS {
+                let late = now.saturating_sub(capture);
+                if late > self.late_max {
+                    self.late_second = self.late_max;
+                    self.late_max = late;
+                } else {
+                    self.late_second = self.late_second.max(late);
+                }
+                self.samples += 1;
+            }
+        }
+        self.decide(now, basis, interval)
+    }
+
+    /// Audio reached the source at `now`. Returns the delay once it is known.
+    pub fn audio(&mut self, now: u64, basis: Basis, interval: u64) -> Option<u64> {
+        if self.delay.is_none() {
+            self.start.get_or_insert(now);
+        }
+        self.decide(now, basis, interval)
+    }
+
+    fn decide(&mut self, now: u64, basis: Basis, interval: u64) -> Option<u64> {
+        if self.delay.is_some() {
+            return self.delay;
+        }
+        let elapsed = now.saturating_sub(self.start.unwrap_or(now));
+        self.delay = match basis {
+            Basis::Immediate => Some(0),
+            _ if elapsed < SETTLE_NS => None,
+            // The second latest: one frame held up once (a thread
+            // scheduled late) would otherwise set the delay for good.
+            Basis::Picture if self.samples >= MIN_SAMPLES => {
+                Some(pick_delay(self.late_second, interval))
+            }
+            Basis::Picture if elapsed >= GIVE_UP_NS && self.samples > 0 => {
+                Some(pick_delay(self.late_max, interval))
+            }
+            // A sender with no video (an audio filter): play at capture.
+            Basis::Picture if elapsed >= GIVE_UP_NS && !self.video_seen => Some(0),
+            Basis::Picture => None,
+            Basis::Follow(Some(delay)) => Some(delay),
+            Basis::Follow(None) if elapsed >= GIVE_UP_NS => Some(0),
+            Basis::Follow(None) => None,
+        };
+        self.delay
+    }
+}
+
+/// Where the pacer hands media: the OBS source, or a test's recorder.
+pub trait Output: Send + Sync + 'static {
+    fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer);
+    fn audio(&self, packet: &Audio);
+    /// Stop showing anything.
+    fn clear(&self);
+    /// When the host's latest render tick was due and the interval between
+    /// ticks, on [`clock::now`](crate::clock::now)'s clock; `None` without
+    /// video.
+    fn ticks(&self) -> Option<(u64, u64)>;
+    fn now(&self) -> u64;
+}
+
+/// One audio packet: f32 planar, `channels` planes of `frames` samples,
+/// concatenated little-endian, as the engine delivers it.
+#[derive(Debug, Default)]
+pub struct Audio {
+    pub timestamp: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: u32,
+    pub data: Vec<u8>,
+}
+
+struct Frame {
+    release: u64,
+    timestamp: u64,
+    frame: OwnedFrame,
+    color: ColorInfo,
+    transfer: Transfer,
+}
+
+#[derive(Default)]
+struct Queue {
+    frames: VecDeque<Frame>,
+    audio: VecDeque<Audio>,
+    /// Emptied frames, refilled by the next pushes.
+    spare: Vec<OwnedFrame>,
+    /// The tick picked for the latest frame.
+    last_tick: Option<u64>,
+    /// Bumped by [`Pacer::clear`]; media taken before it is not shown.
+    epoch: u64,
+    stop: bool,
+}
+
+impl Queue {
+    /// Takes what is due at `now`: the newest due frame (older ones would
+    /// be replaced before OBS's next tick anyway) and all due audio.
+    fn take_due(&mut self, now: u64) -> (Option<Frame>, Vec<Audio>) {
+        let mut frame = None;
+        while self.frames.front().is_some_and(|f| f.release <= now) {
+            if let Some(Frame { frame: old, .. }) =
+                frame.replace(self.frames.pop_front().expect("front"))
+            {
+                self.spare.push(old);
+            }
+        }
+        let mut audio = Vec::new();
+        while self.audio.front().is_some_and(|a| a.timestamp <= now) {
+            audio.push(self.audio.pop_front().expect("front"));
+        }
+        (frame, audio)
+    }
+
+    /// When the next item falls due, if any is queued.
+    fn next_due(&self) -> Option<u64> {
+        let frame = self.frames.front().map(|f| f.release);
+        let audio = self.audio.front().map(|a| a.timestamp);
+        match (frame, audio) {
+            (Some(f), Some(a)) => Some(f.min(a)),
+            (f, a) => f.or(a),
+        }
+    }
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    /// Held while handing media to OBS, so [`Pacer::clear`] cannot slip a
+    /// clear between taking a frame and showing it.
+    handing: Mutex<()>,
+    output: Box<dyn Output>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Holds a source's media until it is due and hands it to OBS on a thread
+/// of its own. Stopped by [`stop`](Self::stop) or on drop.
+pub struct Pacer {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Pacer {
+    pub fn new(output: impl Output) -> Pacer {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            wake: Condvar::new(),
+            handing: Mutex::new(()),
+            output: Box::new(output),
+        });
+        let thread = std::thread::Builder::new()
+            .name("teleport-pacer".into())
+            .spawn({
+                let shared = shared.clone();
+                move || {
+                    let ran =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared)));
+                    if ran.is_err() {
+                        log::error!(
+                            "the pacer stopped after a panic; this source shows nothing more"
+                        );
+                    }
+                }
+            })
+            .ok();
+        Pacer {
+            shared,
+            thread: Mutex::new(thread),
+        }
+    }
+
+    /// Queues a copy of `frame` to show at the tick nearest `due`, stamped
+    /// `due`. A frame already late goes at once.
+    pub fn video(&self, frame: &FrameRef<'_>, due: u64, color: &ColorInfo, transfer: Transfer) {
+        let ticks = self.shared.output.ticks();
+        let spare = lock(&self.shared.queue).spare.pop();
+        // Copied outside the lock, so a 4K copy never holds up a release.
+        let mut owned = spare.unwrap_or_default();
+        owned.copy_from(frame);
+        let mut queue = lock(&self.shared.queue);
+        if queue.stop {
+            return;
+        }
+        let tick = display_tick(due, ticks, queue.last_tick);
+        queue.last_tick = Some(tick);
+        let release = release_for(tick, ticks);
+        if queue.frames.len() >= MAX_QUEUED_FRAMES
+            && let Some(old) = queue.frames.pop_front()
+        {
+            queue.spare.push(old.frame);
+        }
+        queue.frames.push_back(Frame {
+            release,
+            timestamp: due,
+            frame: owned,
+            color: color.clone(),
+            transfer,
+        });
+        drop(queue);
+        self.shared.wake.notify_one();
+    }
+
+    /// Queues audio to hand over when its timestamp falls due.
+    pub fn audio(&self, packet: Audio) {
+        let mut queue = lock(&self.shared.queue);
+        if queue.stop {
+            return;
+        }
+        if queue.audio.len() >= MAX_QUEUED_AUDIO {
+            queue.audio.pop_front();
+        }
+        queue.audio.push_back(packet);
+        drop(queue);
+        self.shared.wake.notify_one();
+    }
+
+    /// Drops what is queued and clears the source.
+    pub fn clear(&self) {
+        let handing = lock(&self.shared.handing);
+        let mut queue = lock(&self.shared.queue);
+        queue.epoch += 1;
+        queue.last_tick = None;
+        let frames: Vec<Frame> = queue.frames.drain(..).collect();
+        queue.spare.extend(frames.into_iter().map(|f| f.frame));
+        queue.audio.clear();
+        drop(queue);
+        self.shared.output.clear();
+        drop(handing);
+    }
+
+    /// Hands nothing more to OBS and joins the thread. Later pushes are
+    /// ignored.
+    pub fn stop(&self) {
+        lock(&self.shared.queue).stop = true;
+        self.shared.wake.notify_one();
+        if let Some(thread) = lock(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(shared: &Shared) {
+    let mut queue = lock(&shared.queue);
+    loop {
+        if queue.stop {
+            return;
+        }
+        let now = shared.output.now();
+        let (frame, audio) = queue.take_due(now);
+        if frame.is_none() && audio.is_empty() {
+            queue = match queue.next_due() {
+                Some(due) => {
+                    let wait = Duration::from_nanos(due.saturating_sub(now).max(1));
+                    shared
+                        .wake
+                        .wait_timeout(queue, wait)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => shared
+                    .wake
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+            continue;
+        }
+        let epoch = queue.epoch;
+        drop(queue);
+        {
+            let _handing = lock(&shared.handing);
+            if lock(&shared.queue).epoch == epoch {
+                for packet in &audio {
+                    shared.output.audio(packet);
+                }
+                if let Some(f) = &frame
+                    && let Some(view) = f.frame.as_frame_ref()
+                {
+                    shared
+                        .output
+                        .video(&view, f.timestamp, &f.color, f.transfer);
+                }
+            }
+        }
+        queue = lock(&shared.queue);
+        if let Some(f) = frame {
+            queue.spare.push(f.frame);
+        }
+        queue.spare.truncate(MAX_QUEUED_FRAMES);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const T: u64 = 16_666_667;
+
+    #[test]
+    fn a_delay_covers_the_latest_frame_half_a_tick_and_the_lead_in_whole_steps() {
+        // 6.6 + 8.3 + 3 + 4 + 2 = 23.9 → 25.
+        assert_eq!(pick_delay(6_600_000, T), 25 * MS);
+        // 9 + 8.3 + 3 + 4 + 2 = 26.3 → 30.
+        assert_eq!(pick_delay(9 * MS, T), 30 * MS);
+        // Nearby arrivals land on the same delay.
+        assert_eq!(pick_delay(5_900_000, T), pick_delay(6_600_000, T));
+    }
+
+    #[test]
+    fn a_frame_shows_at_the_tick_nearest_its_due_time() {
+        let ticks = Some((1_000 * MS, T));
+        // Due 3 ms after a tick: that tick.
+        assert_eq!(display_tick(1_003 * MS, ticks, None), 1_000 * MS);
+        // Due 10 ms after a tick: the next one.
+        assert_eq!(display_tick(1_010 * MS, ticks, None), 1_000 * MS + T);
+        // Due before the latest tick, on the grid behind it.
+        assert_eq!(display_tick(1_000 * MS - T, ticks, None), 1_000 * MS - T);
+        // No video: at the due time.
+        assert_eq!(display_tick(50 * MS, None, None), 50 * MS);
+        assert_eq!(release_for(1_000 * MS, ticks), 996 * MS);
+    }
+
+    #[test]
+    fn frames_near_the_halfway_point_keep_to_consecutive_ticks() {
+        let ticks = Some((0, T));
+        // 60 fps frames due just either side of halfway between ticks, as
+        // jitter puts them: each still takes the tick after the last.
+        let mut previous = None;
+        let mut picked = Vec::new();
+        for (i, jitter) in [400_000i64, -300_000, 500_000, -200_000, 100_000]
+            .iter()
+            .enumerate()
+        {
+            let due = (10 * T + i as u64 * T + T / 2).saturating_add_signed(*jitter);
+            let tick = display_tick(due, ticks, previous);
+            previous = Some(tick);
+            picked.push(tick / T);
+        }
+        assert_eq!(picked, [11, 12, 13, 14, 15]);
+        // A frame far from the next tick (a gap in the stream) goes to the
+        // nearest.
+        assert_eq!(display_tick(20 * T, ticks, Some(15 * T)), 20 * T);
+    }
+
+    #[test]
+    fn the_delay_is_picked_from_frames_after_the_first_half_second() {
+        let mut timing = Timing::default();
+        let start = 10_000 * MS;
+        // Early frames are very late (decoder start); they do not count.
+        assert_eq!(
+            timing.video(start, start - 80 * MS, Basis::Picture, T),
+            None
+        );
+        let mut now = start;
+        while now + T < start + SETTLE_NS {
+            now += T;
+            assert_eq!(timing.video(now, now - 6 * MS, Basis::Picture, T), None);
+        }
+        now += T;
+        assert_eq!(
+            timing.video(now, now - 6 * MS, Basis::Picture, T),
+            Some(pick_delay(6 * MS, T))
+        );
+        // Fixed from then on, however late frames get.
+        assert_eq!(
+            timing.video(now + T, now - 50 * MS, Basis::Picture, T),
+            Some(pick_delay(6 * MS, T))
+        );
+        timing.reset();
+        assert_eq!(timing.delay(), None);
+    }
+
+    #[test]
+    fn one_late_frame_does_not_set_the_delay() {
+        let mut timing = Timing::default();
+        let start = 10_000 * MS;
+        timing.video(start, start, Basis::Picture, T);
+        let mut now = start + SAMPLE_FROM_NS;
+        let mut delay = None;
+        for i in 0.. {
+            let late = if i == 5 { 30 * MS } else { 6 * MS };
+            delay = timing.video(now, now - late, Basis::Picture, T);
+            if delay.is_some() {
+                break;
+            }
+            now += T;
+        }
+        assert_eq!(delay, Some(pick_delay(6 * MS, T)));
+    }
+
+    #[test]
+    fn immediate_plays_at_once_and_audio_alone_follows_the_picture() {
+        let mut timing = Timing::default();
+        assert_eq!(timing.audio(5, Basis::Immediate, T), Some(0));
+
+        let mut track = Timing::default();
+        assert_eq!(track.audio(0, Basis::Follow(None), T), None);
+        assert_eq!(track.audio(SETTLE_NS, Basis::Follow(None), T), None);
+        assert_eq!(
+            track.audio(SETTLE_NS + 1, Basis::Follow(Some(35 * MS)), T),
+            Some(35 * MS)
+        );
+
+        let mut alone = Timing::default();
+        assert_eq!(alone.audio(0, Basis::Follow(None), T), None);
+        assert_eq!(alone.audio(GIVE_UP_NS, Basis::Follow(None), T), Some(0));
+
+        // A picture source whose sender sends no video.
+        let mut audio_only = Timing::default();
+        assert_eq!(audio_only.audio(0, Basis::Picture, T), None);
+        assert_eq!(audio_only.audio(SETTLE_NS, Basis::Picture, T), None);
+        assert_eq!(audio_only.audio(GIVE_UP_NS, Basis::Picture, T), Some(0));
+    }
+
+    /// Records what reaches OBS, on a clock the test moves.
+    #[derive(Default)]
+    struct Recorder {
+        now: Mutex<u64>,
+        shown: Mutex<Vec<(u64, u64, u8)>>,
+        heard: Mutex<Vec<(u64, u64)>>,
+        cleared: Mutex<u32>,
+    }
+
+    impl Output for Arc<Recorder> {
+        fn video(&self, frame: &FrameRef<'_>, timestamp: u64, _: &ColorInfo, _: Transfer) {
+            let at = *lock(&self.now);
+            lock(&self.shown).push((at, timestamp, frame.planes()[0].data[0]));
+        }
+        fn audio(&self, packet: &Audio) {
+            let at = *lock(&self.now);
+            lock(&self.heard).push((at, packet.timestamp));
+        }
+        fn clear(&self) {
+            *lock(&self.cleared) += 1;
+        }
+        fn ticks(&self) -> Option<(u64, u64)> {
+            Some((0, T))
+        }
+        fn now(&self) -> u64 {
+            *lock(&self.now)
+        }
+    }
+
+    fn color() -> ColorInfo {
+        ColorInfo {
+            matrix: [0.0; 16],
+            range_min: [0.0; 3],
+            range_max: [1.0; 3],
+            full_range: true,
+        }
+    }
+
+    fn wait_for(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out");
+    }
+
+    #[test]
+    fn the_pacer_hands_over_the_newest_due_frame_and_due_audio_only() {
+        use media::{PixelFormat, Plane};
+
+        let recorder = Arc::new(Recorder::default());
+        // The test's clock never reaches the due times by itself.
+        let pacer = Pacer::new(recorder.clone());
+        let luma = |y: u8| vec![y; 16 * 16];
+        let push = |y: u8, due: u64| {
+            let data = luma(y);
+            let planes = [Plane {
+                data: &data,
+                linesize: 16,
+            }];
+            let frame = FrameRef::new(PixelFormat::Y800, 16, 16, &planes).unwrap();
+            pacer.video(&frame, due, &color(), Transfer::Sdr);
+        };
+        // Due at ticks 3, 3 (a newer frame for the same tick) and 5.
+        push(1, 3 * T);
+        push(2, 3 * T + MS);
+        push(3, 5 * T);
+        pacer.audio(Audio {
+            timestamp: 4 * T,
+            ..Audio::default()
+        });
+
+        *lock(&recorder.now) = 3 * T - 4 * MS;
+        pacer.shared.wake.notify_one();
+        wait_for(|| lock(&recorder.shown).len() == 1);
+        assert_eq!(lock(&recorder.shown)[0], (3 * T - 4 * MS, 3 * T + MS, 2));
+        assert!(lock(&recorder.heard).is_empty());
+
+        *lock(&recorder.now) = 5 * T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| lock(&recorder.shown).len() == 2);
+        assert_eq!(lock(&recorder.shown)[1], (5 * T, 5 * T, 3));
+        assert_eq!(*lock(&recorder.heard), [(5 * T, 4 * T)]);
+
+        // Cleared media never shows.
+        push(4, 7 * T);
+        pacer.clear();
+        *lock(&recorder.now) = 8 * T;
+        pacer.shared.wake.notify_one();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(lock(&recorder.shown).len(), 2);
+        assert_eq!(*lock(&recorder.cleared), 1);
+
+        pacer.stop();
+        push(5, 0);
+        assert_eq!(lock(&recorder.shown).len(), 2);
+    }
+}

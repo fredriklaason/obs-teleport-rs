@@ -6,7 +6,7 @@
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use obs::{
 
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
+use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
 const REFRESH: &CStr = c"refresh";
@@ -97,6 +98,9 @@ static SINKS: Mutex<Vec<Arc<Sink>>> = Mutex::new(Vec::new());
 impl<K: Kind> Drop for Receiver<K> {
     fn drop(&mut self) {
         lock(&SINKS).retain(|sink| !Arc::ptr_eq(sink, &self.sink));
+        // Before OBS frees the source. The engine, stopped next, may still
+        // deliver; a stopped pacer ignores it.
+        self.sink.pacer.stop();
     }
 }
 
@@ -240,22 +244,79 @@ fn hold(settings: DataRef<'_>) -> Duration {
     }
 }
 
-/// How long a connection streams before its video reaches OBS. OBS paces a
-/// buffered async source from the first frame it gets, holding every later
-/// frame as long as that one was late (`ready_async_frame`), and the first
-/// frames of a connection are late while the decoder starts and the clock
-/// settles (within a second). Measured in real libobs: 28-42 ms held
-/// without this, 9 ms with it.
-const SETTLE_NS: u64 = 1_000_000_000;
+/// The delay each picture source picked for its sender, by [`Sink::key`]:
+/// the audio-track sources of that sender play at the same delay, so the
+/// tracks stay in step with the picture.
+static DELAYS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// Where the engine delivers media: straight into the OBS source.
+fn followed_delay(key: &str) -> Option<u64> {
+    lock(&DELAYS)
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|&(_, delay)| delay)
+}
+
+fn publish_delay(key: &str, delay: u64) {
+    let mut delays = lock(&DELAYS);
+    match delays.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = delay,
+        None => delays.push((key.to_owned(), delay)),
+    }
+}
+
+/// Where the pacer hands media: this OBS source.
+struct SourceOutput {
+    source: SourceRef,
+    video: bool,
+}
+
+impl pacer::Output for SourceOutput {
+    fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer) {
+        bridge::output_video(self.source, frame, timestamp, color, transfer);
+    }
+
+    fn audio(&self, packet: &pacer::Audio) {
+        bridge::output_audio(
+            self.source,
+            &packet.data,
+            packet.channels,
+            packet.frames,
+            packet.sample_rate,
+            packet.timestamp,
+        );
+    }
+
+    fn clear(&self) {
+        if self.video {
+            self.source.clear();
+        }
+    }
+
+    fn ticks(&self) -> Option<(u64, u64)> {
+        obs::render_ticks()
+    }
+
+    fn now(&self) -> u64 {
+        obs::os_gettime_ns()
+    }
+}
+
+/// Where the engine delivers media: through the pacer into the OBS source.
 struct Sink {
     source: SourceRef,
     /// The source shows video.
     video: bool,
-    /// When this connection's first video frame arrived (OBS clock); 0
-    /// before it.
-    first_video_ns: AtomicU64,
+    /// "Show frames as soon as they arrive": no delay.
+    immediate: AtomicBool,
+    /// The connected sender may send video; one that sends none (an audio
+    /// filter) plays at once, with nothing to wait for.
+    sends_video: AtomicBool,
+    /// The sender this source receives (its id, or the manual address), for
+    /// [`DELAYS`].
+    key: Mutex<String>,
+    /// This connection's delay.
+    timing: Mutex<Timing>,
+    pacer: Pacer,
     /// Whether OBS shows a frame of ours: the last one is held while the
     /// sender is gone.
     showing: AtomicBool,
@@ -268,6 +329,69 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// OBS's render interval, or 60 fps's while OBS has no video.
+fn render_interval() -> u64 {
+    obs::render_ticks().map_or(pacer::DEFAULT_INTERVAL_NS, |(_, interval)| interval)
+}
+
+impl Sink {
+    fn new(source: SourceRef, video: bool) -> Sink {
+        Sink {
+            source,
+            video,
+            immediate: AtomicBool::new(false),
+            sends_video: AtomicBool::new(true),
+            key: Mutex::new(String::new()),
+            timing: Mutex::new(Timing::default()),
+            pacer: Pacer::new(SourceOutput { source, video }),
+            showing: AtomicBool::new(false),
+            status: Mutex::new(None),
+            connected: Mutex::new(None),
+        }
+    }
+
+    fn basis(&self) -> Basis {
+        // A sender without video has no picture to wait for or follow.
+        if self.immediate.load(Ordering::Relaxed) || !self.sends_video.load(Ordering::Relaxed) {
+            Basis::Immediate
+        } else if self.video {
+            Basis::Picture
+        } else {
+            Basis::Follow(followed_delay(&lock(&self.key)))
+        }
+    }
+
+    /// This connection's delay, once picked.
+    fn delay(&self) -> Option<u64> {
+        lock(&self.timing).delay()
+    }
+
+    /// Runs `step` on this connection's timing and returns the delay once
+    /// known. The step that picks it, video or audio, logs it and, for a
+    /// picture source, shares it with the sender's audio-track sources.
+    fn timed(&self, step: impl FnOnce(&mut Timing, Basis, u64) -> Option<u64>) -> Option<u64> {
+        let basis = self.basis();
+        let (picked, delay) = {
+            let mut timing = lock(&self.timing);
+            let before = timing.delay();
+            let delay = step(&mut timing, basis, render_interval());
+            (before.is_none() && delay.is_some(), delay)
+        };
+        if picked && let Some(delay) = delay {
+            if self.video && self.sends_video.load(Ordering::Relaxed) {
+                publish_delay(&lock(&self.key), delay);
+            }
+            obs::log!(
+                Level::Info,
+                "'{}' plays {} ms after capture",
+                self.source.name(),
+                delay / 1_000_000
+            );
+        }
+        delay
+    }
+}
+
 impl FrameSink for Sink {
     fn video(
         &self,
@@ -277,43 +401,52 @@ impl FrameSink for Sink {
         transfer: Transfer,
     ) {
         let now = obs::os_gettime_ns();
-        let first =
-            match self
-                .first_video_ns
-                .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => now,
-                Err(first) => first,
-            };
-        if now.saturating_sub(first) < SETTLE_NS {
+        let Some(delay) =
+            self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
+        else {
             return;
+        };
+        if delay == 0 {
+            bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
+        } else {
+            self.pacer
+                .video(frame, timestamp_ns + delay, color, transfer);
         }
-        bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
         self.showing.store(true, Ordering::Relaxed);
     }
 
     fn audio(&self, audio: &AudioFrame<'_>) {
-        bridge::output_audio(
-            self.source,
-            audio.data,
-            audio.channels,
-            audio.frames,
-            audio.sample_rate,
-            audio.timestamp_ns,
-        );
-    }
-
-    fn clear(&self) {
-        self.first_video_ns.store(0, Ordering::Relaxed);
-        self.showing.store(false, Ordering::Relaxed);
-        if self.video {
-            self.source.clear();
+        let now = obs::os_gettime_ns();
+        match self.timed(|timing, basis, interval| timing.audio(now, basis, interval)) {
+            None => {}
+            Some(0) => bridge::output_audio(
+                self.source,
+                audio.data,
+                audio.channels,
+                audio.frames,
+                audio.sample_rate,
+                audio.timestamp_ns,
+            ),
+            Some(delay) => self.pacer.audio(pacer::Audio {
+                timestamp: audio.timestamp_ns + delay,
+                sample_rate: audio.sample_rate,
+                channels: audio.channels,
+                frames: audio.frames,
+                data: audio.data.to_vec(),
+            }),
         }
     }
 
+    fn clear(&self) {
+        lock(&self.timing).reset();
+        self.showing.store(false, Ordering::Relaxed);
+        self.pacer.clear();
+    }
+
     fn status(&self, status: &Status) {
-        if matches!(status, Status::Connected { .. }) {
-            self.first_video_ns.store(0, Ordering::Relaxed);
+        if let Status::Connected { sends_video, .. } = status {
+            self.sends_video.store(*sends_video, Ordering::Relaxed);
+            lock(&self.timing).reset();
         }
         *lock(&self.connected) = match status {
             Status::Connected { addr, .. } => Some(*addr),
@@ -338,6 +471,7 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
             codec,
             encrypted,
             unwanted_video,
+            ..
         }) => {
             let mut how = vec![];
             if track.is_none() {
@@ -408,6 +542,16 @@ impl<K: Kind> Receiver<K> {
             _ => None,
         });
         let mut text = describe(status.as_ref(), track);
+        if matches!(status, Some(Status::Connected { .. }))
+            && let Some(delay) = self.sink.delay().filter(|&d| d > 0)
+        {
+            let ms = delay / 1_000_000;
+            text += &if K::VIDEO {
+                format!(" Picture and sound play {ms} ms after capture.")
+            } else {
+                format!(" Plays {ms} ms after capture, in step with its picture.")
+            };
+        }
         let away = !matches!(status, None | Some(Status::Connected { .. }));
         if away && self.sink.showing.load(Ordering::Relaxed) {
             text += " Showing its last frame meanwhile.";
@@ -432,6 +576,15 @@ impl<K: Kind> Receiver<K> {
 }
 
 impl<K: Kind> Receiver<K> {
+    /// Follows "Show frames as soon as they arrive". A change picks the
+    /// delay again, as a new connection does.
+    fn set_immediate(&self, settings: DataRef<'_>) {
+        let immediate = K::VIDEO && settings.bool(UNBUFFERED);
+        if self.sink.immediate.swap(immediate, Ordering::Relaxed) != immediate {
+            lock(&self.sink.timing).reset();
+        }
+    }
+
     /// Reads the settings here (OBS's thread) and swaps the engine on the
     /// lifecycle thread: async video sources get `update` on the graphics
     /// thread, and stopping a connecting receiver can take a second.
@@ -476,6 +629,11 @@ impl<K: Kind> Receiver<K> {
             audio: choice.audio,
             hold: choice.hold,
         });
+        *lock(&self.sink.key) = if choice.manual.is_empty() {
+            choice.stream.clone()
+        } else {
+            choice.manual.clone()
+        };
         let (running, sink) = (self.running.clone(), self.sink.clone());
         self.lifecycle.run(move || {
             let mut running = lock(&running);
@@ -531,14 +689,7 @@ impl<K: Kind> InputSource for Receiver<K> {
         let audio_settings = follow_audio_settings(source);
         let receiver = Receiver {
             lifecycle: Lifecycle::new(),
-            sink: Arc::new(Sink {
-                source,
-                video: K::VIDEO,
-                first_video_ns: AtomicU64::new(0),
-                showing: AtomicBool::new(false),
-                status: Mutex::new(None),
-                connected: Mutex::new(None),
-            }),
+            sink: Arc::new(Sink::new(source, K::VIDEO)),
             id,
             running: Arc::new(Mutex::new(None)),
             _audio_settings: audio_settings,
@@ -548,19 +699,18 @@ impl<K: Kind> InputSource for Receiver<K> {
         // Not applied here: OBS loads a saved source's tracks and
         // monitoring after `create`, which move the box through the signals.
         if K::VIDEO {
-            source.set_async_unbuffered(settings.bool(UNBUFFERED));
+            // OBS shows the newest frame at each tick; the pacer decides
+            // which tick that is.
+            source.set_async_unbuffered(true);
         }
+        receiver.set_immediate(settings);
         receiver.apply(settings);
         receiver
     }
 
     fn update(&self, settings: DataRef<'_>) {
         apply_monitoring(self.sink.source, settings);
-        if K::VIDEO {
-            self.sink
-                .source
-                .set_async_unbuffered(settings.bool(UNBUFFERED));
-        }
+        self.set_immediate(settings);
         self.apply(settings);
     }
 
@@ -662,7 +812,7 @@ impl<K: Kind> InputSource for Receiver<K> {
             props
                 .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
                 .long_description(
-                    "Off (recommended): OBS shows each frame at its capture time, so fast motion stays smooth and audio stays in sync. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters.",
+                    "Off (recommended): picture and sound play a fixed delay after capture, picked as the connection starts and shown in the status line, so motion stays smooth and a Sync Offset on a microphone of this PC stays right. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters and the delay changes with it.",
                 );
         }
         props
@@ -722,7 +872,9 @@ fn stream_items() -> Vec<(String, String)> {
 fn codec_name(codec: &Codec) -> &'static str {
     match codec {
         // A sender names only stream codecs; the capability is JPEG anyway.
-        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe | Codec::Reports => "JPEG",
+        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::NoVideo => {
+            "JPEG"
+        }
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",
@@ -744,6 +896,7 @@ mod tests {
             codec: Codec::Jpeg,
             encrypted: true,
             unwanted_video: false,
+            sends_video: true,
         }
     }
 
