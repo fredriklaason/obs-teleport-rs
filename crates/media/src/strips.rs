@@ -2,7 +2,8 @@
 //! several cores at once.
 //!
 //! The encoder compresses each strip as its own JPEG with the same settings,
-//! then [`stitch`]es them into one baseline JPEG: the first strip's header
+//! then stitches them, a part at a time ([`append_part`]), into one baseline
+//! JPEG: the first strip's header
 //! with the full height, a restart interval (DRI) of one strip, and the
 //! strips' entropy-coded data separated by restart markers. Each strip starts
 //! with fresh DC predictors and ends byte-aligned, exactly what a restart
@@ -29,34 +30,33 @@ pub(crate) struct Strip {
     pub rows: usize,
 }
 
-/// Strips of whole MCU rows for an image, about `want` of them, and the
-/// restart interval in MCUs that separates them. One strip (no stitching)
-/// when `want` is 1 or the image has a single MCU row.
+/// Fills `strips` with strips of whole MCU rows for an image, about `want`
+/// of them, and returns the restart interval in MCUs that separates them.
+/// One strip (no stitching) when `want` is 1 or the image has a single MCU
+/// row.
 pub(crate) fn plan(
     width: usize,
     height: usize,
     (mcu_width, mcu_height): (usize, usize),
     want: usize,
-) -> (Vec<Strip>, u16) {
+    strips: &mut Vec<Strip>,
+) -> u16 {
     let mcu_rows = height.div_ceil(mcu_height);
     let per_row = width.div_ceil(mcu_width).max(1);
     // The restart interval is 16 bits.
     let most = (usize::from(u16::MAX) / per_row).max(1);
     let per_strip = mcu_rows.div_ceil(want.max(1)).clamp(1, most);
     let strip_rows = per_strip * mcu_height;
-    let strips = (0..height)
-        .step_by(strip_rows)
-        .map(|y| Strip {
-            y,
-            rows: strip_rows.min(height - y),
-        })
-        .collect::<Vec<_>>();
-    let interval = if strips.len() > 1 {
+    strips.clear();
+    strips.extend((0..height).step_by(strip_rows).map(|y| Strip {
+        y,
+        rows: strip_rows.min(height - y),
+    }));
+    if strips.len() > 1 {
         (per_strip * per_row) as u16
     } else {
         0
-    };
-    (strips, interval)
+    }
 }
 
 /// Where the parts of a JPEG's header are, up to its scan.
@@ -209,19 +209,6 @@ pub(crate) fn append_part(
     true
 }
 
-/// Joins strip JPEGs made with identical settings, top to bottom, into one
-/// JPEG of `height` rows with a restart every `interval` MCUs: all of its
-/// parts ([`append_part`]) in order. False, leaving `out` unspecified, if a
-/// part is not a single-scan JPEG.
-pub(crate) fn stitch(parts: &[&[u8]], interval: u16, height: usize, out: &mut Vec<u8>) -> bool {
-    out.clear();
-    !parts.is_empty()
-        && parts
-            .iter()
-            .enumerate()
-            .all(|(k, part)| append_part(out, part, k, parts.len(), interval, height))
-}
-
 /// The strips of a stitched JPEG, read from its header: enough to cut it, or
 /// to decode each part as it arrives.
 #[derive(Debug, Clone)]
@@ -353,9 +340,23 @@ pub(crate) fn split(jpeg: &[u8]) -> Option<Cuts> {
 mod tests {
     use super::*;
 
+    fn planned(width: usize, height: usize, mcu: (usize, usize), want: usize) -> (Vec<Strip>, u16) {
+        let mut strips = Vec::new();
+        let interval = plan(width, height, mcu, want, &mut strips);
+        (strips, interval)
+    }
+
+    #[test]
+    fn a_plan_replaces_the_strips_it_is_given() {
+        let mut strips = Vec::new();
+        plan(1920, 1080, (16, 16), 8, &mut strips);
+        assert_eq!(plan(64, 16, (16, 16), 8, &mut strips), 0);
+        assert_eq!(strips, [Strip { y: 0, rows: 16 }]);
+    }
+
     #[test]
     fn strips_are_whole_mcu_rows_and_cover_the_image() {
-        let (strips, interval) = plan(1920, 1080, (16, 16), 8);
+        let (strips, interval) = planned(1920, 1080, (16, 16), 8);
         assert_eq!(strips.len(), 8);
         assert!(strips.iter().all(|s| s.y % 16 == 0));
         assert_eq!(strips.iter().map(|s| s.rows).sum::<usize>(), 1080);
@@ -364,7 +365,7 @@ mod tests {
 
     #[test]
     fn the_restart_interval_stays_within_sixteen_bits() {
-        let (strips, interval) = plan(16384, 16384, (16, 16), 2);
+        let (strips, interval) = planned(16384, 16384, (16, 16), 2);
         assert!(interval > 0);
         assert_eq!(strips.iter().map(|s| s.rows).sum::<usize>(), 16384);
         assert!(strips.len() > 2);
@@ -373,10 +374,10 @@ mod tests {
     #[test]
     fn one_strip_needs_no_restart() {
         assert_eq!(
-            plan(64, 16, (16, 16), 8),
+            planned(64, 16, (16, 16), 8),
             (vec![Strip { y: 0, rows: 16 }], 0)
         );
-        assert_eq!(plan(1920, 1080, (16, 16), 1).1, 0);
+        assert_eq!(planned(1920, 1080, (16, 16), 1).1, 0);
     }
 
     #[test]
