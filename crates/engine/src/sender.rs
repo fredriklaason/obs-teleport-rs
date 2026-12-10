@@ -41,7 +41,7 @@ use crate::governor::{self, Governor};
 use crate::tcpinfo::{self, TcpLog};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock};
 
-/// How much media a receiver may have queued before its video is dropped.
+/// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
 /// Hard cap on queued messages per receiver, whatever their timestamps say.
 /// A frame's parts count as one message.
@@ -1153,7 +1153,8 @@ struct Item {
 pub struct ReceiverInfo {
     pub addr: SocketAddr,
     pub name: String,
-    /// Media queued for it, in milliseconds.
+    /// Media queued for it, in milliseconds: the longer of its video and
+    /// its audio, each by its own timestamps.
     pub queued_ms: u32,
     /// Video frames dropped because it fell behind.
     pub dropped_frames: u64,
@@ -1287,6 +1288,21 @@ struct Queue {
     taking: Option<u64>,
 }
 
+impl Queue {
+    /// Capture time between the oldest and the newest queued item of a
+    /// kind. Each kind by its own timestamps: audio's may run ahead of or
+    /// behind video's (a source whose clock restarted).
+    fn span_ns(&self, kind: Kind) -> u64 {
+        let mut items = self.items.iter().filter(|i| i.kind == kind && !i.catch_up);
+        let first = items.next().map(|i| i.timestamp_ns);
+        let last = items.next_back().map(|i| i.timestamp_ns);
+        match (first, last) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        }
+    }
+}
+
 impl Conn {
     fn new(
         addr: SocketAddr,
@@ -1368,7 +1384,7 @@ impl Conn {
     }
 
     /// Queues an item. Video is dropped while the queue spans more than
-    /// [`MAX_QUEUED`] of media; audio and control are always kept up to a
+    /// [`MAX_QUEUED`] of video; audio and control are always kept up to a
     /// hard message cap. A frame in parts is kept or dropped whole, at its
     /// first part, so a receiver never gets half a frame.
     fn push(&self, item: Item, context: &str) {
@@ -1388,14 +1404,23 @@ impl Conn {
             // A new frame: the one before it, if unfinished, is over.
             queue.taking = None;
         }
-        let span = queue
-            .items
-            .iter()
-            .find(|i| i.kind != Kind::Control && !i.catch_up)
-            .map(|oldest| item.timestamp_ns.saturating_sub(oldest.timestamp_ns))
-            .unwrap_or(0);
+        // How far a frame is from the oldest frame queued, by video's own
+        // timestamps: audio's may run ahead of or behind them (a source
+        // whose clock restarted). Against a queued audio packet, a frame
+        // stamped before it would span nothing however much video waits,
+        // and one stamped well after it too much with none waiting.
+        let span = if item.kind == Kind::Video {
+            let mut queued = queue.items.iter();
+            queued
+                .find(|i| i.kind == Kind::Video && !i.catch_up)
+                .map_or(0, |oldest| {
+                    item.timestamp_ns.saturating_sub(oldest.timestamp_ns)
+                })
+        } else {
+            0
+        };
         let lagging = queue.items.len() - queue.continuations >= MAX_QUEUED_MESSAGES
-            || (item.kind == Kind::Video && span > MAX_QUEUED.as_nanos() as u64);
+            || span > MAX_QUEUED.as_nanos() as u64;
         if lagging && item.kind != Kind::Control {
             if item.kind == Kind::Video {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1463,35 +1488,17 @@ impl Conn {
         queueing || reported_drops || heard_after
     }
 
-    /// Capture time between the oldest and newest queued video frame. Only
-    /// video: audio timestamps may run ahead of or behind video's.
+    /// Capture time between the oldest and newest queued video frame.
     fn queued_video_ns(&self) -> u64 {
-        let queue = lock(&self.queue);
-        let mut video = queue
-            .items
-            .iter()
-            .filter(|i| i.kind == Kind::Video && !i.catch_up);
-        let first = video.next().map(|i| i.timestamp_ns);
-        let last = video.next_back().map(|i| i.timestamp_ns);
-        match (first, last) {
-            (Some(first), Some(last)) => last.saturating_sub(first),
-            _ => 0,
-        }
+        lock(&self.queue).span_ns(Kind::Video)
     }
 
-    /// Milliseconds of media between the oldest and newest queued item.
+    /// Milliseconds of media queued: the longer of the video and the audio
+    /// that wait. An audio-only receiver has only the second.
     fn queued_ms(&self) -> u32 {
         let queue = lock(&self.queue);
-        let mut media = queue
-            .items
-            .iter()
-            .filter(|i| i.kind != Kind::Control && !i.catch_up);
-        let first = media.next().map(|i| i.timestamp_ns);
-        let last = media.next_back().map(|i| i.timestamp_ns);
-        match (first, last) {
-            (Some(first), Some(last)) => (last.saturating_sub(first) / 1_000_000) as u32,
-            _ => 0,
-        }
+        let ns = queue.span_ns(Kind::Video).max(queue.span_ns(Kind::Audio));
+        (ns / 1_000_000) as u32
     }
 
     fn answer_ping(&self, t1: u64, t2: u64) {

@@ -306,12 +306,24 @@ Throughout, frames are shown in order within a connection and once, none
 between a disconnect and the next connect, the picture is never blanked
 (the receiver holds its last frame for 5 s, the plugin's default, and
 every fault ends well within that), audio that arrives is
-sample-exact and in order, and after a quiet spell at the end resident
-memory is within 48 MiB of where it was after warming up. Frames and audio
+sample-exact and in order, and after a quiet spell at the end the memory
+in use is within 48 MiB of where it was after warming up. Frames and audio
 lost around a fault are reported, not failed. The report lists, per fault,
 how often it fired and its recovery p50 and max, and every failure with
 its seed and time; `chaos-<scenario>.jsonl` has every fault as it
 happened.
+
+The memory judged is the heap in use: what is allocated and not freed,
+which the allocator tells on macOS. Resident memory is reported beside it
+and judged only where the heap is not read. It does not fall when memory
+is freed (the allocator keeps the pages), so at the end of a run it shows
+the most the run held at once, such as the video queued behind a slowed
+link: seed 7 ended a minute at 157 to 216 MiB resident from 58, with
+52 MiB in use from 24 and nothing leaked. Those 28 MiB are the engine's
+frame pools and codec buffers, which keep the size of the largest picture
+they have held, and BGRA is 8/3 of NV12. So the warm-up starts with a
+second of the largest picture in each pixel format the faults switch to,
+and the baseline has them.
 
 ### `--sync <duration>`
 

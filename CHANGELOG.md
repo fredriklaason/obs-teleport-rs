@@ -73,6 +73,27 @@
   so a flood of announcements cannot make a receiver start a thread per
   address at every connection attempt. A panic while reading one
   announcement skips it instead of freezing the Stream list.
+- A sender whose video is stamped apart from the audio beside it (a
+  source whose clock restarted) queues at most 500 ms of video for a
+  receiver that falls behind, as it does for any other. The limit was
+  measured from the oldest queued message, which is an audio packet as
+  often as a frame: video stamped before that packet was never over it.
+  BGRA 1080p60 stamped 16.5 s behind its audio, over a link slowed to
+  30 % for 2.8 s, queued 235 MiB; it now queues 65.
+- The "ms queued" a sender shows for each receiver, which is also the
+  queue peak in its minute log and the sender queue a receiver is told,
+  is the longer of the video and the audio waiting, each by its own
+  timestamps. It was the time from the oldest queued message to the
+  newest of either kind: with video stamped 10 s behind its audio and
+  500 ms of both waiting, it read 0 ms whenever a frame was the newest,
+  and with video 10 s ahead, 10 s too many.
+- Harness: `--chaos` judges memory by the heap in use where the
+  allocator tells it (macOS), and shows the largest picture in each
+  pixel format before the baseline, so the engine's frame pools are in
+  it. Resident memory, which it judged before, stays where a fault's
+  backlog put it after the backlog is freed: seed 7 failed at 157 to
+  216 MiB from 58 with 28 MiB more in use, all of it pools that had
+  grown to BGRA frames.
 
 ## 1.4.2 (2026-12-10)
 
