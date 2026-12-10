@@ -11,6 +11,7 @@ use crate::ffmpeg::types::*;
 use crate::ffmpeg::{self, EAGAIN, EOF, Ffmpeg};
 use crate::format::{self, PixelFormat};
 use crate::frame::{FrameRef, Plane};
+use crate::jpeg::MAX_DECODE_PIXELS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -163,8 +164,23 @@ impl VideoDecoder {
         self.hardware.is_some()
     }
 
-    /// (Re)creates the codec context, with a hardware device if given.
+    /// (Re)creates the codec context, with a hardware device if given. On
+    /// failure no context is left: `decode` and `flush` then do nothing,
+    /// rather than hand FFmpeg a context it never opened.
     fn open(&mut self, device: Option<(AVHWDeviceType, AVPixelFormat)>) -> Result<(), DecodeError> {
+        let opened = self.open_context(device);
+        if opened.is_err() {
+            self.hardware = None;
+            // SAFETY: frees the context if one was made and nulls it.
+            unsafe { self.ff.avcodec.avcodec_free_context(&mut self.ctx) };
+        }
+        opened
+    }
+
+    fn open_context(
+        &mut self,
+        device: Option<(AVHWDeviceType, AVPixelFormat)>,
+    ) -> Result<(), DecodeError> {
         let ff = self.ff;
         // SAFETY: every pointer is checked before use and owned by `self`.
         unsafe {
@@ -251,6 +267,9 @@ impl VideoDecoder {
         emit: &mut dyn FnMut(&FrameRef<'_>),
     ) -> Result<usize, DecodeError> {
         let ff = self.ff;
+        if self.ctx.is_null() {
+            return Err(DecodeError::Open("the decoder is not open".into()));
+        }
         let size = c_int::try_from(data.len())
             .map_err(|_| DecodeError::Corrupt("access unit too large".into()))?;
         let mut emitted = 0;
@@ -329,7 +348,10 @@ impl VideoDecoder {
     /// Drops frames held inside the decoder, e.g. before resuming at a
     /// keyframe after an error.
     pub fn flush(&mut self) {
-        // SAFETY: `ctx` is open.
+        if self.ctx.is_null() {
+            return;
+        }
+        // SAFETY: a non-null `ctx` is open (`open` frees one that failed).
         unsafe { self.ff.avcodec.avcodec_flush_buffers(self.ctx) };
     }
 }
@@ -342,7 +364,17 @@ impl VideoDecoder {
 unsafe fn frame_ref(frame: &AVFrame) -> Result<FrameRef<'_>, DecodeError> {
     let format = pixel_format(frame.format)
         .ok_or_else(|| DecodeError::UnsupportedFormat(format!("#{}", frame.format)))?;
-    let (width, height) = (frame.width as u32, frame.height as u32);
+    // Checked before slicing FFmpeg's planes, and capped as JPEG is: a
+    // stream announcing a giant picture would otherwise make every copy
+    // of each frame (pacer, held frame) hundreds of megabytes.
+    let (Ok(width), Ok(height)) = (u32::try_from(frame.width), u32::try_from(frame.height)) else {
+        return Err(DecodeError::UnsupportedFormat("negative size".into()));
+    };
+    if width == 0 || height == 0 || width as usize * height as usize > MAX_DECODE_PIXELS {
+        return Err(DecodeError::UnsupportedFormat(format!(
+            "{width}x{height} is over {MAX_DECODE_PIXELS} pixels"
+        )));
+    }
     let mut planes = Vec::with_capacity(3);
     for index in 0..format::plane_count(format) {
         let linesize = usize::try_from(frame.linesize[index])

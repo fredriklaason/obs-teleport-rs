@@ -53,6 +53,8 @@ const QUICK_RETRY_FOR: Duration = Duration::from_secs(5);
 /// Retry after a pairing failure; a new code restarts the receiver anyway.
 const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a connected sender may send nothing at all, pongs included.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which sender to show.
 #[derive(Clone, Debug, PartialEq)]
@@ -553,13 +555,15 @@ impl Receiver {
         {
             let shared = shared.clone();
             threads.push(spawn("teleport-decode", move || {
-                decode_worker(&shared, &jobs_rx)
+                crate::util::keep_running("JPEG decoder", || decode_worker(&shared, &jobs_rx))
             })?);
         }
         {
             let shared = shared.clone();
             threads.push(spawn("teleport-video-decode", move || {
-                stream_decode_worker(&shared, &stream_rx)
+                crate::util::keep_running("video decoder", || {
+                    stream_decode_worker(&shared, &stream_rx)
+                })
             })?);
         }
         {
@@ -691,21 +695,36 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             link: path.link,
             blocked_cable: blocked,
         };
-        let ended = match session(
-            shared,
-            stream,
-            route,
-            generation,
-            &decoders,
-            &mut |status| {
-                if matches!(status, Status::Connected { .. }) {
-                    connected_at = Some(Instant::now());
+        let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session(
+                shared,
+                stream,
+                route,
+                generation,
+                &decoders,
+                &mut |status| {
+                    if matches!(status, Status::Connected { .. }) {
+                        connected_at = Some(Instant::now());
+                    }
+                    report(status);
+                },
+            )
+        }));
+        let ended = match session {
+            Ok(Ok(())) => Status::Disconnected("sender closed the connection".into()),
+            Ok(Err(Ended(status))) => status,
+            // A panic costs the connection, not the receiver (docs/DESIGN.md
+            // D7). Shutting the socket down ends the session's pinger.
+            Err(_) => {
+                if let Some(socket) = lock(&shared.socket).as_ref() {
+                    let _ = socket.shutdown(Shutdown::Both);
                 }
-                report(status);
-            },
-        ) {
-            Ok(()) => Status::Disconnected("sender closed the connection".into()),
-            Err(Ended(status)) => status,
+                log::error!(
+                    "{}: the connection stopped after a panic",
+                    shared.config.name
+                );
+                Status::Disconnected("internal error".into())
+            }
         };
         if let Some(summary) = lock(&shared.stats).session_summary(clock::now()) {
             log::info!("{}: {summary}", shared.config.name);
@@ -1078,7 +1097,10 @@ fn session(
             None => return Ok(()),
         }
     }
-    socket.set_read_timeout(None)?;
+    // The sender answers a ping every PING_INTERVAL ahead of its media, so
+    // silence this long means it hung with the connection still open:
+    // end it and reconnect rather than show "Connected" forever.
+    socket.set_read_timeout(Some(SILENCE_TIMEOUT))?;
     log::info!(
         "{}: connected to '{}' at {addr} ({})",
         shared.config.name,
@@ -1299,9 +1321,7 @@ fn read_messages(
                 let opening =
                     stream_codec && shared.stream_started.load(Ordering::Acquire) != generation;
                 let sent = if catch_up || opening {
-                    decoder
-                        .send(job)
-                        .map_err(|e| TrySendError::Disconnected(e.0))
+                    send_unless_stopped(shared, decoder, job).map_err(TrySendError::Disconnected)
                 } else {
                     decoder.try_send(job)
                 };
@@ -1369,6 +1389,14 @@ fn read_messages(
 
 fn read_error(e: proto::ReadError) -> io::Error {
     match e {
+        proto::ReadError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            io::Error::new(io::ErrorKind::TimedOut, "the sender stopped answering")
+        }
         proto::ReadError::Io(e) => e,
         other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
     }
@@ -1717,7 +1745,24 @@ fn close_decoder(shared: &Shared, decoders: &Decoders) {
     // Waits behind the ended stream's queued packets, which the decoder
     // skips; it is gone only if the receiver is stopping.
     if let Some(job) = stream_control(shared, generation, Work::Close) {
-        let _ = decoders.stream.send(job);
+        let _ = send_unless_stopped(shared, &decoders.stream, job);
+    }
+}
+
+/// Waits for room in a decoder's queue, but gives up once the receiver is
+/// stopping: OBS's thread is then waiting to join this one.
+fn send_unless_stopped(shared: &Shared, decoder: &Tx<Job>, mut job: Job) -> Result<(), Job> {
+    loop {
+        match decoder.send_timeout(job, Duration::from_millis(50)) {
+            Ok(()) => return Ok(()),
+            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    return Err(back);
+                }
+                job = back;
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(back)) => return Err(back),
+        }
     }
 }
 

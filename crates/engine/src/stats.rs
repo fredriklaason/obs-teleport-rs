@@ -118,6 +118,9 @@ struct Period {
     capacity: VecDeque<(u64, u64)>,
 }
 
+/// Transit times kept per report period: minutes of frames at 60 fps.
+const MAX_TRANSITS: usize = 10_000;
+
 #[derive(Default)]
 pub(crate) struct Recorder {
     presented: VecDeque<Presented>,
@@ -175,7 +178,11 @@ impl Recorder {
     /// A frame captured at `capture` (the sender's capture time mapped onto
     /// the local clock) arrived at `arrived`: whole, or its first part.
     pub(crate) fn transit(&mut self, arrived: u64, capture: u64) {
-        self.period.transits.push(arrived.saturating_sub(capture));
+        // Emptied by each report; a sender that takes none would grow it
+        // for the whole connection.
+        if self.period.transits.len() < MAX_TRANSITS {
+            self.period.transits.push(arrived.saturating_sub(capture));
+        }
     }
 
     /// A frame in parts arrived: `bytes` in the parts after its first,

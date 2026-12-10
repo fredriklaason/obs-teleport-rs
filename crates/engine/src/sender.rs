@@ -56,6 +56,8 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 /// Connections allowed to be handshaking at once; more are closed at accept.
 const MAX_HANDSHAKING: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Unsent pongs kept per receiver.
+const MAX_PONGS: usize = 8;
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// How often each receiver gets a `SenderStats`.
 const STATS_INTERVAL_NS: u64 = 1_000_000_000;
@@ -201,13 +203,13 @@ impl Sender {
         {
             let shared = shared.clone();
             threads.push(spawn("teleport-encode", move || {
-                encode_worker(&shared, &jobs_rx)
+                crate::util::keep_running("encoder", || encode_worker(&shared, &jobs_rx))
             })?);
         }
         {
             let shared = shared.clone();
             threads.push(spawn("teleport-accept", move || {
-                accept_loop(&shared, &listeners)
+                crate::util::keep_running("listener", || accept_loop(&shared, &listeners))
             })?);
         }
 
@@ -820,8 +822,21 @@ fn accept(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr) {
     }
     let thread_shared = shared.clone();
     let spawned = spawn("teleport-conn", move || {
-        serve(&thread_shared, stream, addr, key);
-        lock(&thread_shared.sockets).remove(&key);
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serve(&thread_shared, stream, addr, key);
+        }));
+        let socket = lock(&thread_shared.sockets).remove(&key);
+        // A panic costs this receiver its connection, which it then makes
+        // again (docs/DESIGN.md D7); the shutdown ends its writer.
+        if served.is_err() {
+            log::error!(
+                "{}: {addr}: the connection stopped after a panic",
+                thread_shared.context()
+            );
+            if let Some((socket, _)) = socket {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
     });
     match spawned {
         Ok(handle) => {
@@ -1399,7 +1414,15 @@ impl Conn {
     }
 
     fn answer_ping(&self, t1: u64, t2: u64) {
-        lock(&self.pongs).push_back((t1, t2));
+        {
+            let mut pongs = lock(&self.pongs);
+            // A receiver pings every 500 ms; one that pings faster than it
+            // reads gets its newest answers, not this OBS's memory.
+            if pongs.len() >= MAX_PONGS {
+                pongs.pop_front();
+            }
+            pongs.push_back((t1, t2));
+        }
         // Take the queue lock so the writer cannot miss the wake-up.
         let _queue = lock(&self.queue);
         self.ready.notify_one();

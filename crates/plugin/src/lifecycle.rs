@@ -22,7 +22,9 @@ impl Lifecycle {
             .name("teleport-lifecycle".into())
             .spawn(move || {
                 for task in queue {
-                    task();
+                    // A panicking task must not end the thread: later tasks
+                    // would then run inline, on OBS's graphics thread.
+                    obs::guard("lifecycle task", (), task);
                 }
             });
         match thread {
@@ -45,10 +47,10 @@ impl Lifecycle {
         match &self.tasks {
             Some(tasks) => {
                 if let Err(mpsc::SendError(task)) = tasks.send(Box::new(task)) {
-                    task();
+                    obs::guard("lifecycle task", (), task);
                 }
             }
-            None => task(),
+            None => obs::guard("lifecycle task", (), task),
         }
     }
 }
