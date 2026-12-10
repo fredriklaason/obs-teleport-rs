@@ -432,8 +432,15 @@ fn main() -> ExitCode {
             .map(|b| report::compare(&outcome, s.name, b))
             .unwrap_or_default();
         let passed = outcome.checks.iter().all(|c| c.ok);
+        let link = outcome
+            .engine
+            .as_ref()
+            .and_then(|e| e.link_estimate_mbps)
+            .map_or(String::new(), |mbps| {
+                format!(", link estimate {mbps:.0} Mbit/s")
+            });
         eprintln!(
-            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing, {} skipped at start; audio {}",
+            "harness: {} {}: {:.1} fps, latency p50 {:.1} / p95 {:.1} ms, {} missing, {} skipped at start{link}; audio {}",
             s.name,
             if passed { "pass" } else { "FAIL" },
             outcome.fps_received,

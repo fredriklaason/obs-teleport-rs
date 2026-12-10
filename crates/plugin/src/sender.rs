@@ -263,6 +263,9 @@ impl Slot {
                     r.name, r.addr, r.queued_ms
                 )
             };
+            if let Some(link) = r.link_text() {
+                text += &format!(", {link}");
+            }
         }
         text
     }

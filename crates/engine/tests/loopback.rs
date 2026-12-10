@@ -674,6 +674,24 @@ fn the_receiver_reports_latency_and_rates_and_the_sender_lists_it() {
     let receivers = sender.receivers();
     assert_eq!(receivers.len(), 1);
     assert_eq!(receivers[0].name, "test receiver");
+
+    // Reports go out with every ping, twice a second; the first that
+    // covers frames counts them and their transit.
+    let deadline = Instant::now() + WAIT;
+    let report = loop {
+        let report = sender.receivers()[0].report;
+        if let Some(report) = report.filter(|r| r.rtt_min_us > 0 && r.transit_floor_us > 0) {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no report with frames: {report:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(report.rtt_min_us <= report.rtt_us, "{report:?}");
+    assert!(report.transit_floor_us < 1_000_000, "{report:?}");
+    assert_eq!(report.dropped, 0, "{report:?}");
 }
 
 #[test]

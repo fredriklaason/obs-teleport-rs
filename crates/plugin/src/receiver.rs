@@ -703,7 +703,7 @@ fn stream_items() -> Vec<(String, String)> {
 fn codec_name(codec: &Codec) -> &'static str {
     match codec {
         // A sender names only stream codecs; the capability is JPEG anyway.
-        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe => "JPEG",
+        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe | Codec::Reports => "JPEG",
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",

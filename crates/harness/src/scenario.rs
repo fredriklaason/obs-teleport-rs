@@ -392,6 +392,8 @@ pub struct EngineStats {
     pub mbit_per_s: f64,
     pub rtt_ms: Option<f64>,
     pub dropped_frames: u64,
+    /// The link capacity the receiver's last report estimated, if any.
+    pub link_estimate_mbps: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -807,6 +809,12 @@ fn run_inner(
         .map(|(a, b)| 100.0 * (b - a) / (elapsed + 0.5));
 
     outcome.sender_dropped = sender.dropped_frames();
+    let link_estimate_mbps = sender
+        .receivers()
+        .first()
+        .and_then(|r| r.report)
+        .map(|r| f64::from(r.capacity_kbps) / 1e3)
+        .filter(|&mbps| mbps > 0.0);
     outcome.engine = receiver.stats().map(|s| EngineStats {
         transit_ms: s.transit_ms,
         receive_ms: s.receive_ms,
@@ -815,6 +823,7 @@ fn run_inner(
         mbit_per_s: mbit_per_s.unwrap_or(s.mbit_per_s),
         rtt_ms: s.rtt_ms,
         dropped_frames: s.dropped_frames,
+        link_estimate_mbps,
     });
     drop(receiver);
     drop(sender);

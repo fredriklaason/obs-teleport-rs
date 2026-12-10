@@ -27,8 +27,8 @@ use proto::announce::{Announce, Auth};
 use proto::pairing::PairingCode;
 use proto::secure::Session;
 use proto::{
-    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, SenderStats,
-    StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
+    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong,
+    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 use crate::clock;
@@ -725,7 +725,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
         id: shared.config.id.clone(),
         name: shared.config.name.clone(),
-        codecs: vec![shared.config.codec, Codec::Subscribe],
+        codecs: vec![shared.config.codec, Codec::Subscribe, Codec::Reports],
         auth: auth(&shared.config),
     };
     if let Err(e) = proto::write_message(&mut socket, &Message::Hello(ours.clone())) {
@@ -825,6 +825,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         match proto::read_message(&mut reader) {
             Ok(Some(Message::Bye(_)) | None) => break,
             Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
+            Ok(Some(Message::ReceiverReport(report))) => *lock(&conn.report) = Some(report),
             Ok(Some(Message::KeyframeRequest)) => {
                 let _stream = lock(&shared.stream);
                 shared.send_gop(&conn);
@@ -935,6 +936,25 @@ pub struct ReceiverInfo {
     pub video: bool,
     /// Audio tracks it takes: bit n is OBS mix n + 1.
     pub tracks: u8,
+    /// Its latest report, if it sends them.
+    pub report: Option<ReceiverReport>,
+}
+
+impl ReceiverInfo {
+    /// The link to it as its reports estimate it, like "link ~2.3 Gbit/s",
+    /// or `None` before an estimate.
+    pub fn link_text(&self) -> Option<String> {
+        self.report.and_then(|r| link_text(r.capacity_kbps))
+    }
+}
+
+/// "link ~2.3 Gbit/s" or "link ~640 Mbit/s"; `None` for 0 (unknown).
+fn link_text(kbps: u32) -> Option<String> {
+    match kbps {
+        0 => None,
+        1_000_000.. => Some(format!("link ~{:.1} Gbit/s", f64::from(kbps) / 1e6)),
+        _ => Some(format!("link ~{:.0} Mbit/s", f64::from(kbps) / 1e3)),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1010,6 +1030,8 @@ struct Conn {
     awaiting_keyframe: AtomicBool,
     /// Last time this receiver was sent the cached group of pictures.
     last_gop: Mutex<Option<Instant>>,
+    /// Its latest [`ReceiverReport`], if it sends them.
+    report: Mutex<Option<ReceiverReport>>,
     /// When it connected, and what was written to it since, for the log.
     connected_at: u64,
     sent_frames: AtomicU64,
@@ -1052,6 +1074,7 @@ impl Conn {
             ),
             awaiting_keyframe: AtomicBool::new(false),
             last_gop: Mutex::new(None),
+            report: Mutex::new(None),
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
@@ -1176,6 +1199,7 @@ impl Conn {
             dropped_frames: self.dropped.load(Ordering::Relaxed),
             video: self.video,
             tracks: self.tracks,
+            report: *lock(&self.report),
         }
     }
 
@@ -1212,8 +1236,11 @@ impl Conn {
                         self.dropped.load(Ordering::Relaxed),
                     );
                     let seconds = last_stats.saturating_sub(last_log) as f64 / 1e9;
+                    let link = lock(&self.report)
+                        .and_then(|r| link_text(r.capacity_kbps))
+                        .map_or(String::new(), |link| format!(", {link}"));
                     log::info!(
-                        "{context}: to '{}': {:.0} fps, {:.0} Mbit/s, encode {:.1} ms, queue peak {peak_queue_ms} ms, {} dropped ({} total)",
+                        "{context}: to '{}': {:.0} fps, {:.0} Mbit/s, encode {:.1} ms, queue peak {peak_queue_ms} ms, {} dropped ({} total){link}",
                         self.name,
                         (totals.0 - logged.0) as f64 / seconds,
                         (totals.1 - logged.1) as f64 * 8.0 / 1e6 / seconds,
@@ -1284,4 +1311,16 @@ impl Conn {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(name.to_owned()).spawn(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_text;
+
+    #[test]
+    fn the_link_reads_in_gigabits_from_one_and_is_absent_when_unknown() {
+        assert_eq!(link_text(0), None);
+        assert_eq!(link_text(941_176).as_deref(), Some("link ~941 Mbit/s"));
+        assert_eq!(link_text(2_403_000).as_deref(), Some("link ~2.4 Gbit/s"));
+    }
 }

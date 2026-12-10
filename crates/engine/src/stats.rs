@@ -94,12 +94,36 @@ struct Session {
     audio_next_ns: Option<u64>,
 }
 
+/// How long link-capacity samples count toward the estimate.
+const CAPACITY_WINDOW_NS: u64 = 3 * SECOND;
+
+/// A frame whose parts after the first carry fewer bytes than this says
+/// little about the link: its spread is mostly timer and scheduling noise.
+const MIN_TRAIN_BYTES: usize = 32 * 1024;
+
+/// What the next [`proto::ReceiverReport`] says, gathered between reports.
+#[derive(Default)]
+struct Period {
+    /// Capture to arrival of each frame since the last report.
+    transits: Vec<u64>,
+    /// Frames dropped for being behind since the last report.
+    behind: u32,
+    /// Lowest median transit of a period in this connection.
+    floor_ns: Option<u64>,
+    /// The latest clock exchange's round trip, and the fastest.
+    rtt_ns: Option<u64>,
+    rtt_min_ns: Option<u64>,
+    /// Link capacity from frames that arrived in parts: (when, bit/s).
+    capacity: VecDeque<(u64, u64)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Recorder {
     presented: VecDeque<Presented>,
     arrivals: VecDeque<(u64, usize)>,
     dropped: u64,
     session: Session,
+    period: Period,
     pub(crate) sender: Option<proto::SenderStats>,
     pub(crate) rtt_ns: Option<u64>,
 }
@@ -139,6 +163,86 @@ impl Recorder {
 
     pub(crate) fn dropped(&mut self) {
         self.dropped += 1;
+    }
+
+    /// A frame dropped because this receiver is behind.
+    pub(crate) fn dropped_behind(&mut self) {
+        self.dropped += 1;
+        self.period.behind = self.period.behind.saturating_add(1);
+    }
+
+    /// A frame captured at `capture` (the sender's capture time mapped onto
+    /// the local clock) arrived whole at `arrived`.
+    pub(crate) fn transit(&mut self, arrived: u64, capture: u64) {
+        self.period.transits.push(arrived.saturating_sub(capture));
+    }
+
+    /// A frame in parts arrived: `bytes` in the parts after its first,
+    /// which arrived `spread_ns` after the first. A frame leaves the sender
+    /// as a burst, so the bottleneck spaces its parts out at the link's
+    /// rate (packet-train dispersion); a link faster than the encoder makes
+    /// parts and this reads low.
+    pub(crate) fn train(&mut self, now: u64, bytes: usize, spread_ns: u64) {
+        if bytes < MIN_TRAIN_BYTES || spread_ns == 0 {
+            return;
+        }
+        let bits_per_s = (bytes as u128 * 8 * u128::from(SECOND) / u128::from(spread_ns)) as u64;
+        let capacity = &mut self.period.capacity;
+        capacity.push_back((now, bits_per_s));
+        while capacity
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) > CAPACITY_WINDOW_NS)
+        {
+            capacity.pop_front();
+        }
+    }
+
+    /// The round trip of one clock exchange.
+    pub(crate) fn exchange(&mut self, rtt_ns: u64) {
+        let period = &mut self.period;
+        period.rtt_ns = Some(rtt_ns);
+        period.rtt_min_ns = Some(period.rtt_min_ns.map_or(rtt_ns, |min| min.min(rtt_ns)));
+    }
+
+    /// The report for the period since the last one, which starts a new
+    /// period.
+    pub(crate) fn report(&mut self, now: u64) -> proto::ReceiverReport {
+        let period = &mut self.period;
+        let us = |ns: u64| u32::try_from(ns / 1_000).unwrap_or(u32::MAX);
+        let frames = period.transits.len();
+        let (p50, p90) = if frames == 0 {
+            (0, 0)
+        } else {
+            let p50 = percentile(period.transits.iter().copied(), 50);
+            period.floor_ns = Some(period.floor_ns.map_or(p50, |floor| floor.min(p50)));
+            (p50, percentile(period.transits.iter().copied(), 90))
+        };
+        let capacity = &mut period.capacity;
+        while capacity
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) > CAPACITY_WINDOW_NS)
+        {
+            capacity.pop_front();
+        }
+        let capacity_kbps = if capacity.is_empty() {
+            0
+        } else {
+            u32::try_from(percentile(capacity.iter().map(|(_, bps)| *bps), 80) / 1_000)
+                .unwrap_or(u32::MAX)
+        };
+        let report = proto::ReceiverReport {
+            frames: u32::try_from(frames).unwrap_or(u32::MAX),
+            transit_p50_us: us(p50),
+            transit_p90_us: us(p90),
+            transit_floor_us: period.floor_ns.map_or(0, us),
+            rtt_us: period.rtt_ns.map_or(0, us),
+            rtt_min_us: period.rtt_min_ns.map_or(0, us),
+            dropped: period.behind,
+            capacity_kbps,
+        };
+        period.transits.clear();
+        period.behind = 0;
+        report
     }
 
     /// One frame handed to OBS at `now`. Times are on the local clock;
@@ -268,6 +372,65 @@ mod tests {
                 "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio"
             )
         );
+    }
+
+    #[test]
+    fn a_report_covers_its_period_and_keeps_the_floor_and_fastest_round_trip() {
+        let mut recorder = Recorder::default();
+        let ms = 1_000_000;
+        // Ten frames with transit 4..13 ms, one dropped as behind.
+        for i in 0..10 {
+            recorder.transit(100 * ms + (4 + i) * ms, 100 * ms);
+        }
+        recorder.dropped_behind();
+        recorder.exchange(300_000);
+        recorder.exchange(450_000);
+        let report = recorder.report(SECOND);
+        assert_eq!(
+            report,
+            proto::ReceiverReport {
+                frames: 10,
+                transit_p50_us: 8_000,
+                transit_p90_us: 12_000,
+                transit_floor_us: 8_000,
+                rtt_us: 450,
+                rtt_min_us: 300,
+                dropped: 1,
+                capacity_kbps: 0,
+            }
+        );
+        // The next period starts empty; the floor and minimum stay.
+        recorder.transit(20 * ms, 0);
+        let report = recorder.report(2 * SECOND);
+        assert_eq!(
+            (
+                report.frames,
+                report.transit_p50_us,
+                report.transit_floor_us,
+                report.dropped,
+                report.rtt_min_us
+            ),
+            (1, 20_000, 8_000, 0, 300)
+        );
+        assert_eq!(recorder.report(3 * SECOND).frames, 0);
+    }
+
+    #[test]
+    fn capacity_is_the_80th_percentile_of_recent_frame_trains() {
+        let mut recorder = Recorder::default();
+        let ms = 1_000_000;
+        // 1 MB spread over 8.5 ms is 941 Mbit/s; slower trains (the
+        // encoder pacing parts) pull the median down but not the p80.
+        for i in 0..10 {
+            let spread = if i < 7 { 12 * ms } else { 8_500_000 };
+            recorder.train(i * 16 * ms, 1_000_000, spread);
+        }
+        // Too small to count.
+        recorder.train(200 * ms, 1_000, 1_000);
+        let kbps = recorder.report(SECOND).capacity_kbps;
+        assert_eq!(kbps, 941_176);
+        // Samples age out after three seconds.
+        assert_eq!(recorder.report(5 * SECOND).capacity_kbps, 0);
     }
 
     #[test]

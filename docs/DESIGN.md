@@ -125,6 +125,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `KeyframeRequest` | R→S | used after decode errors; see §6 |
 | `Subscribe` | R→S | video wanted, audio tracks wanted; once, before the first `Ping`, only to senders that ask (below) |
 | `SenderStats` | S→R | queue depth, dropped frames, encoder time |
+| `ReceiverReport` | R→S | transit p50/p90 and its floor, round trip and its minimum, frames dropped as behind, link capacity estimate; twice a second, only to senders that ask (below) |
 | `Bye` | both | reason code |
 
 **Negotiation (`proto::negotiate`).** The sender advertises the streams it can
@@ -158,6 +159,25 @@ audio-only receiver lists every codec id it knows in its Hello whether or
 not it can decode them, so any sender admits it; against a 1.2.x sender,
 which never lists id 5 and sends everything, it drops video before
 decoding. A 1.2.x receiver reads id 5 as `Unknown(5)`.
+
+**Receiver reports.** A sender lists the pseudo-codec `Reports` (id 6)
+after `Subscribe`. A receiver sends such a sender a `ReceiverReport` after
+every `Ping`, twice a second, covering the frames since the last report:
+capture-to-arrival transit (median, 90th percentile, and the lowest median
+of the connection as the empty-link floor), the latest and fastest clock
+round trip, frames it dropped as behind, and the link capacity in kbit/s
+(0 until known). Capacity is packet-train dispersion: a frame leaves the
+sender as a burst of parts, so the bytes after its first part divided by
+the time from its first part's arrival to its last is the bottleneck rate.
+The report gives the 80th percentile over the last 3 s of frames whose
+later parts carry at least 32 KiB. It needs frames in parts, so it stays 0
+for codec streams and frames with alpha, and on a link faster than the
+encoder makes parts it reads low (a lower bound). Over the harness relay it
+lands within 3 % of 940 and 2350 Mbit/s. The sender keeps the latest
+report per receiver; the Tools dialog and the minute log show the estimate
+("link ~2.4 Gbit/s"). Rate control (docs/plans/rate-control.md) acts on
+it. A 1.2.x receiver reads id 6 as `Unknown(6)` and sends no reports; a
+1.2.x sender never lists it and gets none.
 
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
 by `proto` tests. Any format change updates the fixtures and the protocol version
@@ -359,7 +379,7 @@ out darker on the receiver.
   Docs say exactly which interval it covers.
 - **Stats.** Receiver: fps in/out, dropped frames, bitrate, decode backend
   (hardware/software/JPEG). Sender (Tools dialog, per receiver): address, codec,
-  queue depth, drops.
+  queue depth, drops, and the link estimate from the receiver's reports (§4).
 - **Field log.** For reports after a stream, OBS's log gets one line per
   connection per minute on each side (receiver: the latency readout; sender:
   fps, Mbit/s, encode time, peak queue and drops to that receiver) and one
