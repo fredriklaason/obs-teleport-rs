@@ -59,7 +59,8 @@ Shared infrastructure for this plan and the auto-mode plan.
   ping thread, to senders with the capability:
   - `transit_us` p50 and p90 over the last report period
   - `transit_floor_us`: lowest p50 seen in this connection (the empty-link
-    baseline)
+    baseline), leaving out its first reports, measured before the clock
+    estimate settled (DESIGN.md, "Receiver reports")
   - `rtt_us` current and minimum
   - `dropped`: frames the receiver dropped as behind since the last report
   - `capacity_kbps`: link capacity estimate (below), 0 if unknown

@@ -171,7 +171,17 @@ of the connection as the empty-link floor; for a frame in parts, to its
 first part, so it measures the wait behind earlier bytes and not the
 frame's own size), the latest and fastest clock
 round trip, frames it dropped as behind, and the link capacity in kbit/s
-(0 until known). Capacity is packet-train dispersion: a frame leaves the
+(0 until known). The floor leaves out a connection's first reports. Until
+the second clock exchange the first alone places the sender's clock, off
+by up to half its round trip (§7), so transits can read that much too
+short, or 0; the estimate then moves to the better one at 20 ms a second.
+A report's period counts if it began at least the first round trip's
+worth of that movement after the second exchange: 15 ms for a 0.3 ms
+round trip, a second for a first Pong read 20 ms late. The floor never
+rises, so one period that read short would understate it for the whole
+connection, and every later report would read as queueing. Until a period
+counts, a report gives its own median as the floor. Capacity is
+packet-train dispersion: a frame leaves the
 sender as a burst of parts, so the bytes after its first part divided by
 the time from its first part's arrival to its last is the bottleneck rate.
 The report gives the 80th percentile over the last 3 s of frames whose

@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use proto::clock::SETTLING_SLEW_PER_SECOND;
+
 use crate::tcpinfo::{TcpInfo, TcpLog};
 
 const SECOND: u64 = 1_000_000_000;
@@ -111,8 +113,15 @@ struct Period {
     transits: Vec<u64>,
     /// Frames dropped for being behind since the last report.
     behind: u32,
-    /// Lowest median transit of a period in this connection.
+    /// Lowest median transit of a period in this connection that began
+    /// once the clock had settled.
     floor_ns: Option<u64>,
+    /// When this period began: the last report.
+    began: Option<u64>,
+    /// The round trip of this connection's first clock exchange, and from
+    /// when transits no longer carry its error (see [`Recorder::exchange`]).
+    first_rtt_ns: Option<u64>,
+    settled_at: Option<u64>,
     /// The latest clock exchange's round trip, and the fastest.
     rtt_ns: Option<u64>,
     rtt_min_ns: Option<u64>,
@@ -209,11 +218,33 @@ impl Recorder {
         }
     }
 
-    /// The round trip of one clock exchange.
-    pub(crate) fn exchange(&mut self, rtt_ns: u64) {
+    /// The round trip of one clock exchange, which arrived at `now`.
+    ///
+    /// Until the second exchange the first alone places the sender's clock,
+    /// wrong by up to half its round trip: a Pong read 10 ms late maps
+    /// captures 5 ms late, and transits read that much too short, or 0.
+    /// From the second exchange the offset moves to the better estimate at
+    /// [`SETTLING_SLEW_PER_SECOND`]. A better one is at most the first
+    /// round trip away, so that far on from the second exchange the clock
+    /// has settled. A period begun earlier does not set the floor:
+    /// the floor never rises, so one such period would understate it for
+    /// the whole connection, and every later report would read as queueing.
+    ///
+    /// Receivers of one sender share an estimate, so beside another
+    /// receiver the clock is usually placed already, and this waits longer
+    /// than it must.
+    pub(crate) fn exchange(&mut self, now: u64, rtt_ns: u64) {
         let period = &mut self.period;
         period.rtt_ns = Some(rtt_ns);
         period.rtt_min_ns = Some(period.rtt_min_ns.map_or(rtt_ns, |min| min.min(rtt_ns)));
+        match period.first_rtt_ns {
+            None => period.first_rtt_ns = Some(rtt_ns),
+            Some(first) if period.settled_at.is_none() => {
+                let settling = (first as f64 / SETTLING_SLEW_PER_SECOND) as u64;
+                period.settled_at = Some(now.saturating_add(settling));
+            }
+            Some(_) => {}
+        }
     }
 
     /// The report for the period since the last one, which starts a new
@@ -222,11 +253,17 @@ impl Recorder {
         let period = &mut self.period;
         let us = |ns: u64| u32::try_from(ns / 1_000).unwrap_or(u32::MAX);
         let frames = period.transits.len();
+        let settled = period
+            .began
+            .zip(period.settled_at)
+            .is_some_and(|(began, settled_at)| began >= settled_at);
         let (p50, p90) = if frames == 0 {
             (0, 0)
         } else {
             let p50 = percentile(period.transits.iter().copied(), 50);
-            period.floor_ns = Some(period.floor_ns.map_or(p50, |floor| floor.min(p50)));
+            if settled {
+                period.floor_ns = Some(period.floor_ns.map_or(p50, |floor| floor.min(p50)));
+            }
             (p50, percentile(period.transits.iter().copied(), 90))
         };
         let capacity = &mut period.capacity;
@@ -246,7 +283,8 @@ impl Recorder {
             frames: u32::try_from(frames).unwrap_or(u32::MAX),
             transit_p50_us: us(p50),
             transit_p90_us: us(p90),
-            transit_floor_us: period.floor_ns.map_or(0, us),
+            // With no floor yet, the period's own median: no queueing.
+            transit_floor_us: us(period.floor_ns.unwrap_or(p50)),
             rtt_us: period.rtt_ns.map_or(0, us),
             rtt_min_us: period.rtt_min_ns.map_or(0, us),
             dropped: period.behind,
@@ -254,6 +292,7 @@ impl Recorder {
         };
         period.transits.clear();
         period.behind = 0;
+        period.began = Some(now);
         report
     }
 
@@ -454,14 +493,16 @@ mod tests {
     fn a_report_covers_its_period_and_keeps_the_floor_and_fastest_round_trip() {
         let mut recorder = Recorder::default();
         let ms = 1_000_000;
+        // Two seconds into a connection: its clock settled long ago.
+        recorder.exchange(0, 300_000);
+        recorder.exchange(SECOND / 2, 450_000);
+        recorder.report(2 * SECOND);
         // Ten frames with transit 4..13 ms, one dropped as behind.
         for i in 0..10 {
-            recorder.transit(100 * ms + (4 + i) * ms, 100 * ms);
+            recorder.transit(2_100 * ms + (4 + i) * ms, 2_100 * ms);
         }
         recorder.dropped_behind();
-        recorder.exchange(300_000);
-        recorder.exchange(450_000);
-        let report = recorder.report(SECOND);
+        let report = recorder.report(3 * SECOND);
         assert_eq!(
             report,
             proto::ReceiverReport {
@@ -476,8 +517,8 @@ mod tests {
             }
         );
         // The next period starts empty; the floor and minimum stay.
-        recorder.transit(20 * ms, 0);
-        let report = recorder.report(2 * SECOND);
+        recorder.transit(3_120 * ms, 3_100 * ms);
+        let report = recorder.report(4 * SECOND);
         assert_eq!(
             (
                 report.frames,
@@ -488,7 +529,58 @@ mod tests {
             ),
             (1, 20_000, 8_000, 0, 300)
         );
-        assert_eq!(recorder.report(3 * SECOND).frames, 0);
+        assert_eq!(recorder.report(5 * SECOND).frames, 0);
+    }
+
+    /// (median, floor) of the report at `now`, in microseconds.
+    fn transit_and_floor(recorder: &mut Recorder, now: u64) -> (u32, u32) {
+        let report = recorder.report(now);
+        (report.transit_p50_us, report.transit_floor_us)
+    }
+
+    #[test]
+    fn the_floor_is_not_taken_from_a_period_begun_before_the_clock_settled() {
+        let mut recorder = Recorder::default();
+        let ms = 1_000_000;
+        // The first Pong was read 6 ms late: the one exchange so far puts
+        // captures 3 ms late, and a frame 2 ms on its way reads as 0.
+        recorder.exchange(0, 6 * ms);
+        recorder.report(0);
+        recorder.transit(100 * ms, 101 * ms);
+        // With no floor yet a report gives its own median: no queueing.
+        assert_eq!(transit_and_floor(&mut recorder, 500 * ms), (0, 0));
+        // The second exchange is a good one. The clock moves to it at 20 ms
+        // a second, across at most the first round trip: 300 ms from now.
+        // This period began before that.
+        recorder.exchange(500 * ms, 300_000);
+        recorder.transit(600 * ms, 599 * ms);
+        assert_eq!(transit_and_floor(&mut recorder, 1_000 * ms), (1_000, 1_000));
+        // This one began after it, and is the first to count.
+        recorder.transit(1_100 * ms, 1_098 * ms);
+        assert_eq!(transit_and_floor(&mut recorder, 1_500 * ms), (2_000, 2_000));
+        recorder.transit(1_600 * ms, 1_591 * ms);
+        assert_eq!(transit_and_floor(&mut recorder, 2_000 * ms), (9_000, 2_000));
+    }
+
+    #[test]
+    fn a_slower_first_exchange_takes_the_clock_longer_to_settle() {
+        let mut recorder = Recorder::default();
+        let ms = 1_000_000;
+        // 30 ms around the first exchange: up to 1.5 s for the clock to
+        // cross to the second's estimate, which came at 0.5 s.
+        recorder.exchange(0, 30 * ms);
+        recorder.report(0);
+        recorder.exchange(500 * ms, 300_000);
+        for period in 1..=4 {
+            let now = period * 500 * ms;
+            recorder.transit(now - 100 * ms, now - 100 * ms);
+            assert_eq!(transit_and_floor(&mut recorder, now), (0, 0), "{period}");
+        }
+        // The period from 2.0 s is the first to count.
+        recorder.transit(2_200 * ms, 2_197 * ms);
+        assert_eq!(transit_and_floor(&mut recorder, 2_500 * ms), (3_000, 3_000));
+        recorder.transit(2_700 * ms, 2_695 * ms);
+        assert_eq!(transit_and_floor(&mut recorder, 3_000 * ms), (5_000, 3_000));
     }
 
     #[test]
