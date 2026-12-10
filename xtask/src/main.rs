@@ -20,6 +20,10 @@ mod package;
 mod tone;
 
 const PLUGIN: &str = "obs-teleport-rs";
+const REPOSITORY: &str = "https://github.com/fredriklaason/obs-teleport-rs";
+/// The plugin's identity: the macOS bundle identifier and `id` in
+/// `manifest.json`. Never change it; OBS will match updates by it.
+const PLUGIN_ID: &str = "com.obs-teleport-rs.plugin";
 
 /// Source and filter types the plugin must register: (id, display name).
 const SOURCE_TYPES: &[(&CStr, &str)] = &[
@@ -101,7 +105,12 @@ fn workspace_root() -> PathBuf {
 /// Windows.
 fn bundle(release: bool) -> Result<PathBuf, String> {
     let profile_dir = build(release, None)?;
-    lay_out(&profile_dir, &profile_dir.join(library_file(None)))
+    let os_arch = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    lay_out(
+        &profile_dir,
+        &profile_dir.join(library_file(None)),
+        &os_arch,
+    )
 }
 
 /// Runs `cargo build` for the plugin and returns the directory the library
@@ -158,7 +167,7 @@ fn library_file(target: Option<&str>) -> String {
 
 /// Lays `library` out in `dir` the way OBS loads it and returns the bundle or
 /// plugin folder. The OS is the host's: macOS bundles are signed here.
-fn lay_out(dir: &Path, library: &Path) -> Result<PathBuf, String> {
+fn lay_out(dir: &Path, library: &Path, os_arch: &str) -> Result<PathBuf, String> {
     if cfg!(target_os = "macos") {
         let bundle = dir.join(format!("{PLUGIN}.plugin"));
         let macos = bundle.join("Contents/MacOS");
@@ -166,6 +175,8 @@ fn lay_out(dir: &Path, library: &Path) -> Result<PathBuf, String> {
         copy(library, &macos.join(PLUGIN))?;
         std::fs::write(bundle.join("Contents/Info.plist"), info_plist())
             .map_err(|e| e.to_string())?;
+        // Written before signing: the signature seals Resources.
+        write_manifest(&bundle.join("Contents/Resources"), os_arch)?;
         let signed = Command::new("codesign")
             .args(["--force", "--sign", "-"])
             .arg(&bundle)
@@ -185,8 +196,39 @@ fn lay_out(dir: &Path, library: &Path) -> Result<PathBuf, String> {
         let bin = folder.join("bin/64bit");
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
         copy(library, &bin.join(format!("{PLUGIN}.{extension}")))?;
+        write_manifest(&folder.join("data"), os_arch)?;
         Ok(folder)
     }
+}
+
+/// `manifest.json` in the plugin's data folder. OBS 32 reads it for the
+/// name and version its Plugin Manager shows (`obs_module_load_metadata`),
+/// and it identifies the plugin to OBS's plugin catalog once that exists.
+/// `id` must never change: it is how OBS will tell this plugin apart.
+fn write_manifest(data: &Path, os_arch: &str) -> Result<(), String> {
+    std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
+    let manifest = format!(
+        r#"{{
+  "id": "{PLUGIN_ID}",
+  "name": "{PLUGIN}",
+  "display_name": "Teleport RS",
+  "version": "{version}",
+  "os_arch": "{os_arch}",
+  "description": "Send scenes and sources between OBS instances on a LAN",
+  "long_description": "Sends video and audio between OBS Studio instances on a local network: a whole output, a scene or a single source, to a Teleport RS source on another machine.",
+  "urls": {{
+    "repository": "{REPOSITORY}",
+    "website": "{REPOSITORY}",
+    "support": "{REPOSITORY}/issues"
+  }},
+  "has_banner": false,
+  "has_icon": false
+}}
+"#,
+        version = env!("CARGO_PKG_VERSION")
+    );
+    let path = data.join("manifest.json");
+    std::fs::write(&path, manifest).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 fn copy(from: &Path, to: &Path) -> Result<(), String> {
@@ -204,7 +246,7 @@ fn info_plist() -> String {
 	<key>CFBundleExecutable</key>
 	<string>{PLUGIN}</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.obs-teleport-rs.plugin</string>
+	<string>{PLUGIN_ID}</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
@@ -340,6 +382,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type Startup = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> bool;
     type OpenModule = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char) -> c_int;
     type InitModule = unsafe extern "C" fn(*mut c_void) -> bool;
+    type ModuleString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
     type DisplayName = unsafe extern "C" fn(*const c_char) -> *const c_char;
     type CreatePrivate =
         unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void;
@@ -394,6 +437,18 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
 
     let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("path without NUL");
     let (config_c, binary_c) = (cstr(config), cstr(binary));
+    // Where OBS looks for the plugin's data, `manifest.json` included:
+    // `Contents/Resources` in the bundle, else `<plugin>/data` beside `bin/64bit`.
+    let data = if cfg!(target_os = "macos") {
+        binary
+            .parent()
+            .and_then(Path::parent)
+            .map(|c| c.join("Resources"))
+    } else {
+        binary.ancestors().nth(3).map(|p| p.join("data"))
+    }
+    .ok_or("the plugin binary is not inside a plugin folder")?;
+    let data_c = cstr(&data);
 
     // SAFETY: libobs is an OBS 32 libobs (function contract).
     let lib = unsafe { open_global(libobs) }?;
@@ -434,6 +489,13 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     };
     // SAFETY: `set_log_handler` is base_set_log_handler.
     unsafe { obslog::install(set_log_handler) };
+    // SAFETY: as above.
+    let (module_name, module_version): (ModuleString, ModuleString) = unsafe {
+        (
+            func(&lib, b"obs_get_module_name")?,
+            func(&lib, b"obs_get_module_version")?,
+        )
+    };
     // SAFETY: as above.
     let (source_name, output_name): (DisplayName, DisplayName) = unsafe {
         (
@@ -489,6 +551,31 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     }
 
     /// Checks one registered type's display name.
+    /// The name and version libobs read from the plugin's `manifest.json`;
+    /// without one, the name falls back to `obs_module_name` and the version
+    /// is null.
+    fn check_manifest(name: *const c_char, version: *const c_char) -> Result<String, String> {
+        // SAFETY: libobs returns NUL-terminated strings owned by the module.
+        let read = |s: *const c_char| {
+            (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
+        };
+        let (name, version) = (read(name), read(version));
+        let expected = (Some("Teleport RS"), Some(env!("CARGO_PKG_VERSION")));
+        if (name.as_deref(), version.as_deref()) == expected {
+            Ok(format!(
+                "  manifest.json: {:?} {:?}",
+                expected.0.unwrap_or_default(),
+                expected.1.unwrap_or_default()
+            ))
+        } else {
+            Err(format!(
+                "libobs reports the module as {name:?} version {version:?}, expected {:?} {:?}; is manifest.json in the data folder?",
+                expected.0.unwrap_or_default(),
+                expected.1.unwrap_or_default()
+            ))
+        }
+    }
+
     fn check_name(
         kind: &str,
         name: *const c_char,
@@ -1255,7 +1342,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             return Err("obs_reset_audio failed".into());
         }
         let mut module = std::ptr::null_mut();
-        let opened = open_module(&mut module, binary_c.as_ptr(), config_c.as_ptr());
+        let opened = open_module(&mut module, binary_c.as_ptr(), data_c.as_ptr());
         let result = if opened != 0 {
             Err(format!(
                 "obs_open_module returned {opened} for {}",
@@ -1270,7 +1357,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let outputs = OUTPUT_TYPES
                 .iter()
                 .map(|(id, expected)| check_name("output", output_name(id.as_ptr()), id, expected));
-            sources
+            let manifest = std::iter::once_with(|| {
+                check_manifest(module_name(module), module_version(module))
+            });
+            manifest
+                .chain(sources)
                 .chain(outputs)
                 .chain(
                     LIFECYCLE

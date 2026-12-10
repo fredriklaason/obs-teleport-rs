@@ -15,10 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{PLUGIN, build, copy, lay_out, library_file, workspace_root};
+use crate::{PLUGIN, REPOSITORY, build, copy, lay_out, library_file, workspace_root};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPOSITORY: &str = "https://github.com/fredriklaason/obs-teleport-rs";
 
 /// Builds the package for this host and returns its path.
 pub fn package(target: Option<&str>) -> Result<PathBuf, String> {
@@ -90,7 +89,8 @@ fn macos(dist: &Path) -> Result<PathBuf, String> {
     for target in TARGETS {
         libraries.push(build(true, Some(target))?.join(library_file(Some(target))));
     }
-    let name = format!("{PLUGIN}-{VERSION}-macos-universal");
+    let os_arch = "macos-universal";
+    let name = format!("{PLUGIN}-{VERSION}-{os_arch}");
     let dir = stage(dist, &name)?;
     let universal = dist.join(format!("{name}.dylib"));
     run(Command::new("lipo")
@@ -98,7 +98,7 @@ fn macos(dist: &Path) -> Result<PathBuf, String> {
         .args(&libraries)
         .arg("-output")
         .arg(&universal))?;
-    lay_out(&dir, &universal)?;
+    lay_out(&dir, &universal, os_arch)?;
     fs::remove_file(&universal).map_err(|e| e.to_string())?;
 
     write(&dir.join("install.command"), MACOS_INSTALL, true)?;
@@ -150,9 +150,10 @@ fn arch(target: Option<&str>) -> &str {
 
 fn linux(dist: &Path, target: Option<&str>) -> Result<PathBuf, String> {
     let library = build(true, target)?.join(library_file(target));
-    let name = format!("{PLUGIN}-{VERSION}-linux-{}", arch(target));
+    let os_arch = format!("linux-{}", arch(target));
+    let name = format!("{PLUGIN}-{VERSION}-{os_arch}");
     let dir = stage(dist, &name)?;
-    lay_out(&dir, &library)?;
+    lay_out(&dir, &library, &os_arch)?;
     write(&dir.join("install.sh"), LINUX_INSTALL, true)?;
     common_files(
         &dir,
@@ -191,9 +192,10 @@ fn windows(dist: &Path, target: Option<&str>) -> Result<PathBuf, String> {
         "aarch64" => "arm64",
         _ => "x64",
     };
-    let name = format!("{PLUGIN}-{VERSION}-windows-{arch}");
+    let os_arch = format!("windows-{arch}");
+    let name = format!("{PLUGIN}-{VERSION}-{os_arch}");
     let dir = stage(dist, &name)?;
-    lay_out(&dir, &library)?;
+    lay_out(&dir, &library, &os_arch)?;
     common_files(
         &dir,
         "Run the installer, or copy the obs-teleport-rs folder to\n\
@@ -262,6 +264,7 @@ FunctionEnd
 
 Section
     RMDir /r "$INSTDIR\bin"
+    RMDir /r "$INSTDIR\data"
     SetOutPath "$INSTDIR"
     File /r "{source}\*"
     WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -281,6 +284,7 @@ FunctionEnd
 
 Section "Uninstall"
     RMDir /r "$INSTDIR\bin"
+    RMDir /r "$INSTDIR\data"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKLM "${{UNINSTALL_KEY}}"
