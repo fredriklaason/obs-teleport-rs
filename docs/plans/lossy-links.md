@@ -95,6 +95,22 @@ Corrections to the proposal:
 
 ## Phase 0: measure (instrumentation and manual runs)
 
+**Status (2026-12-10): field log built, not yet released; the Wi-Fi and
+netem runs by hand are still to do.** `engine::tcpinfo` reads the
+counters, and the sender's minute line ends with "TCP 3 resent, 0
+timeouts, srtt 0.42 ms" (change since the previous line, round trip now),
+the receiver's with "TCP srtt 0.42 ms", and both end-of-connection lines
+with totals. Differences from the plan: Windows counts bytes resent, not
+segments (`BytesRetrans`; `FastRetrans` misses timeout resends), so its
+line reads "TCP 12 KB resent". macOS reports no timeout count and its
+round trip in whole milliseconds (loopback reads 1 ms), so on a LAN it
+says little; Linux reports timeouts only from kernel 6.7
+(`tcpi_total_rto`). What an OS does not report is left out of the line.
+The receiver's counters cover only the pings and reports it sends, so its
+line shows a resend count only when it is above 0. A minute of 720p60 over
+macOS loopback showed "TCP 2 resent": a clean link is not always 0, which
+the go/no-go below should allow for.
+
 Nothing here changes behaviour.
 
 - Field log. Add to each side's minute line the TCP counters the OS

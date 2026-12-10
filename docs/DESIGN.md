@@ -487,7 +487,21 @@ out darker on the receiver.
   minute p95 and average bitrate. The receiver also counts audio gaps: a
   packet of the played track that starts more than 2 ms before or after the
   previous one ends, by the sender's clock (lost or re-timed audio, which OBS
-  fills or cuts). About 13 KB per hour per side.
+  fills or cuts). Both lines end with the TCP counters the OS keeps for
+  the connection's socket (`engine::tcpinfo`): what was sent again and the
+  retransmission timeouts since the previous line, and the smoothed round
+  trip ("TCP 3 resent, 0 timeouts, srtt 0.42 ms"); the summary gives
+  totals. Linux reads `TCP_INFO` (segments, round trip in µs, timeouts from
+  kernel 6.7), macOS `TCP_CONNECTION_INFO` (segments, round trip in whole
+  milliseconds, no timeouts), Windows `SIO_TCP_INFO` (bytes, timeouts,
+  round trip in µs; Windows 10 1703 and later). What an OS does not report
+  is left out rather than shown as 0, and a reading that fails leaves TCP
+  out of that line; the next one covers both minutes. Video flows from the
+  sender, so its line is the one that shows resends on the way to the
+  receiver. The receiver's socket sends only pings and reports, so its
+  line gives the round trip, and resends only when it made some ("TCP
+  srtt 0.42 ms, receiver resent 2"). A clean link can show a few resends:
+  a minute over macOS loopback showed 2. About 14 KB per hour per side.
 - **Holding the last frame.** When a connection ends, the source keeps its
   last frame on screen instead of going black, and blanks only once
   `ReceiverConfig::hold` (the "When the Sender Is Gone" setting, 5 s by
