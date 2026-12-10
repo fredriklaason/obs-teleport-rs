@@ -15,6 +15,13 @@
   over. Starting over put every timestamp off by half the difference
   between the new path's two directions, 21 ms on a path 40 ms slower
   from the sender than to it.
+- A receiver on a worse kind of path than the sender offers (Wi-Fi or a
+  VPN while a cable works, as after such a move) checks every 10 s for a
+  better one and moves to it with no freeze: the new connection streams
+  beside the old one for a second, then takes over from the next frame,
+  with nothing shown twice and the same delay. The status line says
+  "Moved from Wi-Fi to wired 1 Gbit/s." A faster path of the same kind is
+  still used only on the next connection.
 - The once-a-minute log line on each side, and the line logged when a
   connection ends, carry the TCP counters the operating system keeps for
   the connection: segments resent (bytes on Windows) and retransmission

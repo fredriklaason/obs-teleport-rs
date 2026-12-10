@@ -145,9 +145,9 @@ numbers:
 ## Phase 1: fail over to another path (TCP, no wire change)
 
 **Status (2026-12-10): built.** Failover, the status line, the loopback
-tests, the chaos fault `path-dies`, a smoke check of the freeze in OBS
-and the shorter settle are in; coming back is not. It differs from the
-plan here:
+tests, the chaos fault `path-dies`, a smoke check of the freeze in OBS,
+the shorter settle and coming back are in. It differs from the plan
+here:
 
 - Quiet is not "nothing for 500 ms": an encoder restart, a codec change
   or an audio-only stream can carry nothing that long while the sender is
@@ -173,7 +173,7 @@ plan here:
   from 5 s and more. In OBS (`cargo xtask smoke --release`, which
   silences the Wi-Fi address of a relay and lets the source move to a
   loopback one) the picture was frozen 1567 to 1617 ms in four runs with
-  the 1 s settle, and 833 to 917 ms in five with the shorter one below.
+  the 1 s settle, and 800 to 917 ms in nine with the shorter one below.
 - Shorter settle: a connection that took over picks its delay from 10
   frames from 100 ms in (`Timing::took_over`), not after 1 s. Counting
   from the first frame (frozen 700 to 750 ms, three runs) picked a delay
@@ -187,6 +187,30 @@ plan here:
   with one source the new connection started over from its first
   exchange. It now keeps it across a failover (on a path 40 ms slower
   from the sender than to it, starting over moved timestamps 21 ms).
+- Coming back is built as planned, make-before-break, with these
+  choices. Only a better kind of link (wired over unknown over Wi-Fi
+  over virtual) is moved to, not a faster link of the same kind, so two
+  near-equal paths cannot take turns. The other addresses are connected
+  every 10 s and those over a link that is not better are closed before
+  any Hello, so the sender logs nothing for them. The new connection
+  streams beside the old for 1 s on a thread of its own that keeps the
+  last 300 ms of media; at the swap the next session starts with that
+  and leaves out what the old one already handed the sink (H.264/HEVC
+  from a keyframe, decoded and not shown up to there), so the decoders
+  do not spend the swap on frames already shown. The generation counter,
+  hold and prompt destroy are unchanged: to them the swap is one session
+  ending and the next starting. The picture source keeps its delay.
+  Measured on loopback (a receiver moved from 127.0.0.1 to the sender's
+  Wi-Fi address, frames and audio every 16 ms): no frame or audio packet
+  repeated or out of order in 14 runs, and the widest gap between shown
+  frames at the move was the push interval, 20 ms, in 9 of 10 runs and
+  37 ms (one frame skipped) in one; before the session skipped what was
+  already shown, 3 of 4 runs skipped one or two frames. In OBS
+  (`cargo xtask smoke --release`, moving back from the loopback relay to
+  the Wi-Fi one after the failover): no tick showed an older frame in
+  four runs, and the longest stretch without a new frame from the
+  revival on was 17 to 33 ms, one 60 fps tick at most. H.264/HEVC
+  coming back is covered by the code path only, not measured.
 
 - While a connection is streaming video and nothing at all has arrived
   for 500 ms (frames come every 17 ms, pongs every 500 ms), race the

@@ -2463,3 +2463,103 @@ fn a_path_quiet_for_a_moment_is_kept() {
     assert_eq!(sender.receiver_count(), 1);
     drop(receiver);
 }
+
+#[test]
+fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "comes back");
+    // Loopback ranks below every other link, so the sender's addresses on
+    // this machine's network rank better than the path it starts on.
+    let worse = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let id = "comes-back-paths";
+    let receiver = path_receiver(&discovery, id, worse.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| {
+            let samples = [0.25f32; 768];
+            while !stop.load(Ordering::Acquire) {
+                let now = engine::clock::now();
+                push_frame(&sender, 100, now);
+                sender.push_audio(AUDIO_TRACK, &[&samples], 768, 48_000, now);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+        // The better path is tried 10 s into the connection and streams
+        // beside it for 1 s before the move.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let events = sink.events.lock().unwrap().clone();
+            if connections(&events).len() >= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never moved: {events:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // The connection over the worse path ends with the move.
+        let deadline = Instant::now() + WAIT;
+        while sender.receiver_count() != 1 {
+            assert!(Instant::now() < deadline, "the old connection never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    let events = sink.events.lock().unwrap().clone();
+    drop(receiver);
+
+    let moved = connections(&events);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    let Status::Connected {
+        addr,
+        moved_from,
+        failed_over,
+        ..
+    } = &moved[1]
+    else {
+        unreachable!()
+    };
+    assert_ne!(*addr, worse.addr);
+    assert!(moved_from.is_some() && failed_over.is_none(), "{moved:?}");
+    assert!(!disconnected(&events), "{events:?}");
+    assert_eq!(clears(&events), 0, "blanked: {events:?}");
+
+    // Every frame and audio packet once, in order, with no gap at the move.
+    let mut at_move = None;
+    let (mut videos, mut audios) = (Vec::new(), Vec::new());
+    for event in &events {
+        match event {
+            Event::Video { timestamp_ns, .. } => videos.push(*timestamp_ns),
+            Event::Audio { timestamp_ns, .. } => audios.push(*timestamp_ns),
+            Event::Status(Status::Connected {
+                moved_from: Some(_),
+                ..
+            }) => at_move = Some((videos.len(), audios.len())),
+            _ => {}
+        }
+    }
+    let (video_at, audio_at) = at_move.unwrap();
+    for (what, stamps, at) in [("video", &videos, video_at), ("audio", &audios, audio_at)] {
+        assert!(
+            stamps.windows(2).all(|w| w[1] > w[0]),
+            "{what} out of order or repeated around {at}: {:?}",
+            &stamps[at.saturating_sub(5)..(at + 5).min(stamps.len())]
+        );
+        let widest = |stamps: &[u64]| stamps.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        let gap = widest(&stamps[at.saturating_sub(10)..(at + 10).min(stamps.len())]);
+        eprintln!(
+            "{what}: {} ms at most between stamps either side of the move, {} ms over the 2 s before",
+            gap as f64 / 1e6,
+            widest(&stamps[at.saturating_sub(130)..at.saturating_sub(10)]) as f64 / 1e6
+        );
+        assert!(
+            gap < 100_000_000,
+            "{what} skipped {} ms at the move",
+            gap as f64 / 1e6
+        );
+    }
+}

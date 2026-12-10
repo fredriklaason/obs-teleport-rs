@@ -225,8 +225,9 @@ for it with a Hello capability, as `VideoPart` is.
   answers, the others get 250 ms more; then the best that answered is kept
   and the rest closed before any Hello. Best is ranked by the local
   interface the socket uses (`engine::netinfo`): wired, unknown, Wi-Fi,
-  virtual (VPN, VM bridges), then link speed, then connect time. A better
-  path that appears mid-stream is used on the next connection.
+  virtual (VPN, VM bridges), then link speed, then connect time. A path
+  over a better kind of link that appears mid-stream is moved to (coming
+  back, below); one that is only faster is used on the next connection.
   `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
   `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
   reports Wi-Fi as Ethernet otherwise); any of it may be unknown.
@@ -247,6 +248,23 @@ for it with a Hello capability, as `VideoPart` is.
   connection at once; the old one ends on its write timeout once the
   socket buffers fill, or when the path carries the receiver's close. It
   is not ended by receiver id: duplicated sources share one.
+- **Coming back.** While a connection streams over a path whose kind of
+  link ranks below wired (by the ranking above), its watcher tries the
+  sender's other addresses every 10 s, closing before any Hello those
+  whose local link is not a better kind. One that answers runs the
+  handshake and streams beside the connection in use for 1 s: a thread
+  reads it, keeping the last 300 ms of media from a frame that decodes
+  alone, and another pings it, its pongs adding to the shared estimate of
+  the sender's clock (§7). Then, at its next message, its reader stops
+  and the watcher ends the old connection as failover does. The session
+  over the better path starts with the kept media and goes on from where
+  the old one stopped: video at or before the last frame handed to the
+  sink is left out (JPEG) or decoded and not shown (H.264/HEVC, from a
+  keyframe), audio at or before the last packet played is left out, and
+  the picture source keeps the delay it picked. The status line says
+  "Moved from Wi-Fi to wired 1 Gbit/s." A path only faster on the same
+  kind of link is not moved to, so two near-equal paths cannot take
+  turns.
 - **Blocked cable.** A candidate that times out (not refused) at a
   link-local address, over a local wired interface that has only
   link-local addresses, is a direct cable the sender's firewall drops:

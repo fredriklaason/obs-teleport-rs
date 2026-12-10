@@ -2728,7 +2728,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         let pushed: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         let mut events: Vec<String> = Vec::new();
-        let (cut, revived) = std::thread::scope(|scope| {
+        let (cut, revived, back_at) = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let interval = Duration::from_nanos(16_666_667);
                 let start = Instant::now();
@@ -2805,8 +2805,23 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 });
                 in_use.set_silent(false);
                 let revived = obs_now();
+                // Coming back: the better path is tried 10 s into the
+                // connection that took over and streams beside it for 1 s.
+                let back = wait_for(&|t| t.contains("Moved from"), Duration::from_secs(14));
+                let back_at = obs_now();
+                events.push(match back {
+                    Some(ref text) => format!("moved back: {text}"),
+                    None => format!("did not move back: {}", status(source)),
+                });
                 std::thread::sleep(Duration::from_secs(2));
-                Ok::<_, String>((cut, revived))
+                let before = (remembered.carried(), announced.carried());
+                std::thread::sleep(Duration::from_millis(300));
+                events.push(format!(
+                    "carried over 300 ms at the end: {} kB on the remembered path, {} kB on the announced one",
+                    (remembered.carried() - before.0) / 1000,
+                    (announced.carried() - before.1) / 1000
+                ));
+                Ok::<_, String>((cut, revived, back.map(|_| back_at)))
             })();
             stop.store(true, Ordering::Release);
             result
@@ -2827,14 +2842,21 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         let mut newest: Option<usize> = None;
         // Render ticks that showed a frame newer than any before.
         let mut fresh: Vec<(u64, usize)> = Vec::new();
+        // Ticks that showed a frame older than one shown before them.
+        let mut backward: Vec<u64> = Vec::new();
         for &(tick, y) in &records {
             let (Some(a), Some(b), Some(c)) = (digit(y[0]), digit(y[1]), digit(y[2])) else {
                 continue;
             };
             let i = a + b * LEVELS + c * LEVELS * LEVELS;
-            if i < pushed.len() && pushed[i] <= tick && newest.is_none_or(|n| i > n) {
+            if i >= pushed.len() || pushed[i] > tick {
+                continue;
+            }
+            if newest.is_none_or(|n| i > n) {
                 newest = Some(i);
                 fresh.push((tick, i));
+            } else if newest.is_some_and(|n| i < n) {
+                backward.push(tick);
             }
         }
         let ms = |ns: u64| ns as f64 / 1e6;
@@ -2897,11 +2919,31 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 stretch(tick..tick + TWO_S)
             );
         }
+        // The move back happens between the revival and the status saying
+        // so, which is read every 50 ms.
+        let end = records.last().map_or(revived, |&(tick, _)| tick);
+        let back_frozen = longest(revived + 500_000_000..end);
+        if let Some(at) = back_at {
+            line += &format!(
+                "\n    coming back: longest stretch without a new frame {:.0} ms from 0.5 s after the revival on; {} tick(s) showed an older frame than one before; the 2 s after the move: {}",
+                ms(back_frozen),
+                backward.len(),
+                stretch(at..at + TWO_S)
+            );
+        }
         for event in &events {
             line += &format!("\n    {event}");
         }
         if back.is_none() || Duration::from_nanos(frozen) >= LONGEST {
             return Err(format!("{line}\n  frozen for {LONGEST:?} or more"));
+        }
+        if back_at.is_none() {
+            return Err(format!("{line}\n  did not move back to the better path"));
+        }
+        if !backward.is_empty() || back_frozen >= 200_000_000 {
+            return Err(format!(
+                "{line}\n  moving back showed an older frame or froze 200 ms or more"
+            ));
         }
         Ok(line)
     }
