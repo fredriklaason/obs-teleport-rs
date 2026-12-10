@@ -158,7 +158,9 @@ fn linux(dist: &Path, target: Option<&str>) -> Result<PathBuf, String> {
     common_files(
         &dir,
         "Quit OBS, then run ./install.sh. It copies the obs-teleport-rs folder\n\
-         to ~/.config/obs-studio/plugins. Pass --uninstall to remove it.\n\
+         to ~/.local/share/obs-studio/plugins, where OBS 33 and newer look, and\n\
+         to ~/.config/obs-studio/plugins for OBS 32. Pass --uninstall to remove\n\
+         both.\n\
          Built on Ubuntu 24.04 (glibc 2.39); the Flatpak OBS is not supported.",
     )?;
     let archive = dist.join(format!("{name}.tar.gz"));
@@ -173,17 +175,27 @@ fn linux(dist: &Path, target: Option<&str>) -> Result<PathBuf, String> {
 
 const LINUX_INSTALL: &str = r#"#!/bin/sh
 # Installs Teleport RS for this user; --uninstall removes it. Quit OBS first.
+# OBS 33 loads plugins from $XDG_DATA_HOME; OBS 32 only from $XDG_CONFIG_HOME,
+# which OBS 33 flags as legacy and skips when the plugin already loaded.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-dest="${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugins"
-rm -rf "$dest/obs-teleport-rs"
+plugin=obs-teleport-rs
+new="${XDG_DATA_HOME:-$HOME/.local/share}/obs-studio/plugins"
+legacy="${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugins"
+rm -rf "$new/$plugin" "$legacy/$plugin"
 if [ "${1:-}" = "--uninstall" ]; then
     echo "Removed Teleport RS."
     exit 0
 fi
-mkdir -p "$dest"
-cp -R "$here/obs-teleport-rs" "$dest/"
-echo "Installed $dest/obs-teleport-rs. Start OBS to use it."
+mkdir -p "$new" "$legacy"
+# Each location gets only its own layout: <plugin>/<plugin>.so for OBS 33,
+# <plugin>/bin/64bit/<plugin>.so for OBS 32.
+cp -R "$here/$plugin" "$new/"
+rm -rf "$new/$plugin/bin"
+cp -R "$here/$plugin" "$legacy/"
+rm -f "$legacy/$plugin/$plugin.so"
+echo "Installed $new/$plugin (OBS 33 and newer)"
+echo "and $legacy/$plugin (OBS 32). Start OBS to use it."
 "#;
 
 fn windows(dist: &Path, target: Option<&str>) -> Result<PathBuf, String> {
@@ -265,6 +277,7 @@ FunctionEnd
 Section
     RMDir /r "$INSTDIR\bin"
     RMDir /r "$INSTDIR\data"
+    Delete "$INSTDIR\{PLUGIN}.dll"
     SetOutPath "$INSTDIR"
     File /r "{source}\*"
     WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -285,6 +298,7 @@ FunctionEnd
 Section "Uninstall"
     RMDir /r "$INSTDIR\bin"
     RMDir /r "$INSTDIR\data"
+    Delete "$INSTDIR\{PLUGIN}.dll"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKLM "${{UNINSTALL_KEY}}"

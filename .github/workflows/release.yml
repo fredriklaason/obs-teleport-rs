@@ -73,10 +73,16 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/unpack"
           # The runner sets XDG_CONFIG_HOME; point it into the throwaway home.
           HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config" \
+            XDG_DATA_HOME="$RUNNER_TEMP/home/.local/share" \
             "$RUNNER_TEMP"/unpack/*/install.sh
-          folder="$RUNNER_TEMP/home/.config/obs-studio/plugins/obs-teleport-rs"
-          test -f "$folder/bin/64bit/obs-teleport-rs.so"
+          # OBS 33's layout, which the smoke test loads, and OBS 32's.
+          folder="$RUNNER_TEMP/home/.local/share/obs-studio/plugins/obs-teleport-rs"
+          legacy="$RUNNER_TEMP/home/.config/obs-studio/plugins/obs-teleport-rs"
+          test -f "$folder/obs-teleport-rs.so" && test ! -e "$folder/bin"
+          test -f "$legacy/bin/64bit/obs-teleport-rs.so" && test ! -e "$legacy/obs-teleport-rs.so"
+          test -f "$folder/data/manifest.json" && test -f "$legacy/data/manifest.json"
           echo "PLUGIN_BUNDLE=$folder" >> "$GITHUB_ENV"
+          echo "PLUGIN_LEGACY=$legacy" >> "$GITHUB_ENV"
       - name: Install (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -84,7 +90,11 @@ jobs:
           $installer = Get-ChildItem dist\*-installer.exe | Select-Object -First 1
           Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait
           $folder = "$env:ProgramData\obs-studio\plugins\obs-teleport-rs"
-          if (-not (Test-Path "$folder\bin\64bit\obs-teleport-rs.dll")) { throw "installer did not place the DLL" }
+          # OBS 33's layout, which the smoke test loads, and OBS 32's.
+          foreach ($dll in "$folder\obs-teleport-rs.dll", "$folder\bin\64bit\obs-teleport-rs.dll") {
+            if (-not (Test-Path $dll)) { throw "installer did not place $dll" }
+          }
+          if (-not (Test-Path "$folder\data\manifest.json")) { throw "installer did not place manifest.json" }
           if (-not (Test-Path "$folder\uninstall.exe")) { throw "installer did not write the uninstaller" }
           "PLUGIN_BUNDLE=$folder" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -125,16 +135,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config" \
+            XDG_DATA_HOME="$RUNNER_TEMP/home/.local/share" \
             "$RUNNER_TEMP"/unpack/*/install.sh --uninstall
-          test ! -e "$PLUGIN_BUNDLE"
+          test ! -e "$PLUGIN_BUNDLE" && test ! -e "$PLUGIN_LEGACY"
       - name: Uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           # The NSIS uninstaller copies itself to %TEMP% and returns at once.
           Start-Process -FilePath "$env:PLUGIN_BUNDLE\uninstall.exe" -ArgumentList "/S" -Wait
-          for ($i = 0; $i -lt 30 -and (Test-Path "$env:PLUGIN_BUNDLE\bin"); $i++) { Start-Sleep 1 }
-          if (Test-Path "$env:PLUGIN_BUNDLE\bin") { throw "uninstaller left the plugin" }
+          for ($i = 0; $i -lt 30 -and (Test-Path "$env:PLUGIN_BUNDLE"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$env:PLUGIN_BUNDLE") { throw "uninstaller left the plugin folder" }
 
       - uses: actions/upload-artifact@v4
         with:
