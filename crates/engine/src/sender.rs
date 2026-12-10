@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -165,10 +165,8 @@ impl Sender {
             name: crate::util::fit_name(config.name),
             ..config
         };
-        let ip = config.bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let listener = TcpListener::bind((ip, config.port))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
+        let listeners = listen(config.bind, config.port)?;
+        let port = listeners[0].local_addr()?.port();
 
         let config_quality = config.quality;
         let stream_info = StreamInfo {
@@ -209,7 +207,7 @@ impl Sender {
         {
             let shared = shared.clone();
             threads.push(spawn("teleport-accept", move || {
-                accept_loop(&shared, &listener)
+                accept_loop(&shared, &listeners)
             })?);
         }
 
@@ -728,47 +726,110 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     }
 }
 
-fn accept_loop(shared: &Arc<Shared>, listener: &TcpListener) {
+/// Listening sockets, non-blocking, all on one port. Pinned to an address,
+/// just that address. Otherwise IPv4 and IPv6 on every interface, so a
+/// receiver on a bare cable reaches it over IPv6 link-local (fe80::), which
+/// every OS assigns at once, while IPv4 link-local can take Windows a minute:
+/// one dual-stack socket where the OS allows it, else one socket per family
+/// (IPv6 only if it can be had).
+fn listen(bind: Option<IpAddr>, port: u16) -> io::Result<Vec<TcpListener>> {
+    let listeners = match bind {
+        Some(ip) => vec![TcpListener::bind((ip, port))?],
+        None => match dual_stack(port) {
+            Ok(listener) => vec![listener],
+            Err(e) => {
+                log::debug!("no dual-stack listener ({e}); listening on IPv4 and IPv6 apart");
+                let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+                let port = v4.local_addr()?.port();
+                let mut listeners = vec![v4];
+                match v6_only(port) {
+                    Ok(v6) => listeners.push(v6),
+                    Err(e) => log::debug!("no IPv6 listener: {e}"),
+                }
+                listeners
+            }
+        },
+    };
+    for listener in &listeners {
+        listener.set_nonblocking(true)?;
+    }
+    Ok(listeners)
+}
+
+fn dual_stack(port: u16) -> io::Result<TcpListener> {
+    v6_listener(port, false)
+}
+
+fn v6_only(port: u16) -> io::Result<TcpListener> {
+    v6_listener(port, true)
+}
+
+fn v6_listener(port: u16, only_v6: bool) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(only_v6)?;
+    // As std's `TcpListener::bind` does on Unix, so a restarted sender
+    // gets its fixed port back while old connections linger in TIME_WAIT.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+fn accept_loop(shared: &Arc<Shared>, listeners: &[TcpListener]) {
     while !shared.stop.load(Ordering::Acquire) {
         expire_handshakes(shared);
-        match listener.accept() {
-            Ok((stream, addr)) => {
-                let key = shared.next_socket.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut sockets = lock(&shared.sockets);
-                    let handshaking = sockets.values().filter(|(_, d)| d.is_some()).count();
-                    if handshaking >= MAX_HANDSHAKING {
-                        log::debug!("{}: {addr}: too many handshakes; closed", shared.context());
-                        continue;
-                    }
-                    let Ok(clone) = stream.try_clone() else {
-                        continue;
-                    };
-                    if shared.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    sockets.insert(key, (clone, Some(Instant::now() + HANDSHAKE_DEADLINE)));
+        let mut accepted = false;
+        for listener in listeners {
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    accepted = true;
+                    // An IPv4 peer on the dual-stack socket reads as
+                    // ::ffff:a.b.c.d; everything downstream wants a.b.c.d.
+                    let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                    accept(shared, stream, addr);
                 }
-                let thread_shared = shared.clone();
-                let spawned = spawn("teleport-conn", move || {
-                    serve(&thread_shared, stream, addr, key);
-                    lock(&thread_shared.sockets).remove(&key);
-                });
-                match spawned {
-                    Ok(handle) => {
-                        let mut threads = lock(&shared.conn_threads);
-                        threads.retain(|t| !t.is_finished());
-                        threads.push(handle);
-                    }
-                    Err(e) => log::warn!("{}: cannot serve {addr}: {e}", shared.context()),
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
-            Err(e) => {
-                log::warn!("{}: accept failed: {e}", shared.context());
-                std::thread::sleep(ACCEPT_POLL);
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => log::warn!("{}: accept failed: {e}", shared.context()),
             }
         }
+        if !accepted {
+            std::thread::sleep(ACCEPT_POLL);
+        }
+    }
+}
+
+/// Starts serving one accepted connection on its own thread.
+fn accept(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr) {
+    let key = shared.next_socket.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut sockets = lock(&shared.sockets);
+        let handshaking = sockets.values().filter(|(_, d)| d.is_some()).count();
+        if handshaking >= MAX_HANDSHAKING {
+            log::debug!("{}: {addr}: too many handshakes; closed", shared.context());
+            return;
+        }
+        let Ok(clone) = stream.try_clone() else {
+            return;
+        };
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        sockets.insert(key, (clone, Some(Instant::now() + HANDSHAKE_DEADLINE)));
+    }
+    let thread_shared = shared.clone();
+    let spawned = spawn("teleport-conn", move || {
+        serve(&thread_shared, stream, addr, key);
+        lock(&thread_shared.sockets).remove(&key);
+    });
+    match spawned {
+        Ok(handle) => {
+            let mut threads = lock(&shared.conn_threads);
+            threads.retain(|t| !t.is_finished());
+            threads.push(handle);
+        }
+        Err(e) => log::warn!("{}: cannot serve {addr}: {e}", shared.context()),
     }
 }
 

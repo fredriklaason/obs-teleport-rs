@@ -193,8 +193,33 @@ for it with a Hello capability, as `VideoPart` is.
   binds the listener and restricts mDNS announcements to that interface. The
   receiver has an optional "Connect from interface" setting, applied with
   `socket2` bind before connect. Taken from moonlight-obs 0.3.1's stream-IP pinning.
+- **Listening.** With no interface pinned, the sender listens on one
+  dual-stack socket (`[::]`, `IPV6_V6ONLY` off), or on `0.0.0.0` plus an
+  IPv6-only socket where dual-stack is refused. IPv4 peers on the
+  dual-stack socket are mapped back to plain IPv4 addresses.
+- **Link-local.** Discovery keeps the scope id mdns-sd reports for
+  `fe80::` addresses (the interface they were heard on), so a sender on a
+  bare cable is reachable at once over IPv6 link-local; Windows takes up to
+  a minute to self-assign 169.254.x.x. A link-local IPv6 address without a
+  scope is dropped. The sender's Interface list still hides link-local
+  addresses.
+- **Racing paths.** The receiver connects to every address of a sender at
+  once (plus the remembered one), each with the 1 s timeout. Once one
+  answers, the others get 250 ms more; then the best that answered is kept
+  and the rest closed before any Hello. Best is ranked by the local
+  interface the socket uses (`engine::netinfo`): wired, unknown, Wi-Fi,
+  virtual (VPN, VM bridges), then link speed, then connect time. A better
+  path that appears mid-stream is used on the next connection.
+  `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
+  `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
+  reports Wi-Fi as Ethernet otherwise); any of it may be unknown.
+- **Blocked cable.** A candidate that times out (not refused) at a
+  link-local address, over a local wired interface that has only
+  link-local addresses, is a direct cable the sender's firewall drops:
+  Windows files such a network as public. The status line says so and
+  what to change on the sender, whether or not another path connected.
 - **Remembered hosts.** The receiver stores the last-good address per sender `id`
-  and tries it when discovery has nothing. Manual `host:port` entries take
+  and tries it alongside what discovery has. Manual `host:port` entries take
   precedence, as upstream does.
 - Every socket operation has a timeout (connect 1 s, read/write 2 s). Shutdown
   closes sockets to unblock readers, so destroy never waits on the network.

@@ -1,5 +1,10 @@
 # Plan: Auto mode and the direct cable
 
+Status: Part A is built (A1, A2, the "blocked" line, A4), unreleased.
+macOS reads Wi-Fi from the `SIOCGIFFUNCTIONALTYPE` ioctl rather than
+SystemConfiguration. Not yet tried on two real PCs with a cable. Parts B
+and C (apart from the blocked line) are not started.
+
 Goal: a streamer plugs one Ethernet cable between the two PCs, ticks
 "send", picks the stream on the other side, and gets the best path and
 codec without setting an IP address, a codec or a quality. When something

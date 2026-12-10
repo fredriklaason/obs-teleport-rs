@@ -756,6 +756,36 @@ fn a_receiver_connects_from_the_address_it_is_bound_to() {
     assert_eq!(receivers[0].addr.ip().to_string(), "127.0.0.1");
 }
 
+#[test]
+fn a_receiver_reaches_the_sender_over_ipv6() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("no IPv6 loopback; skipping");
+        return;
+    }
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "six");
+    let sink = Arc::new(Recorder::default());
+    let _receiver = Receiver::start(
+        ReceiverConfig {
+            id: "six".into(),
+            name: "six".into(),
+            target: Target::Manual(format!("[::1]:{}", sender.port())),
+            bind: None,
+            pairing: None,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
+            hold: HOLD,
+        },
+        sink.clone(),
+        discovery.clone(),
+    )
+    .unwrap();
+    wait_connected(&sender, &[&sink]);
+    assert_eq!(sender.receivers()[0].addr.ip().to_string(), "::1");
+    push_frame(&sender, 100, engine::clock::now());
+    sink.wait_for("the frame", |e| !Recorder::videos(e).is_empty());
+}
+
 fn code() -> PairingCode {
     PairingCode::generate().unwrap()
 }

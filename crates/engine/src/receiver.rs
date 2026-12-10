@@ -28,7 +28,8 @@ use proto::{
 };
 
 use crate::clock;
-use crate::discovery::Discovery;
+use crate::discovery::{Discovery, is_link_local};
+use crate::netinfo::{self, Link, Medium};
 use crate::stats::{Recorder, Stats};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, lock, sleep_unless};
 
@@ -36,6 +37,10 @@ use crate::util::{Episode, STATS_LOG_INTERVAL_NS, lock, sleep_unless};
 /// clock (a device reopened), not a late frame, and is shown.
 const TIMESTAMP_RESTART_NS: u64 = 1_000_000_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Once one path to the sender answers, how long the others get to answer
+/// too before the best of those that did is taken. A LAN connects in a few
+/// milliseconds; a path that has not answered by then is slow or blocked.
+const RACE_GRACE: Duration = Duration::from_millis(250);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const SEARCH_RETRY: Duration = Duration::from_millis(500);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -153,6 +158,11 @@ pub enum Status {
     Connecting(SocketAddr),
     Connected {
         addr: SocketAddr,
+        /// The local link it is reached over.
+        link: Link,
+        /// A direct cable to the sender that its firewall blocks (see
+        /// [`blocked_cable`]), while this connection goes another way.
+        blocked_cable: Option<SocketAddr>,
         sender: String,
         /// The video codec the sender sends.
         codec: Codec,
@@ -633,33 +643,39 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             continue;
         }
 
-        let mut connected = None;
-        for addr in candidates {
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if shared
-                .config
-                .bind
-                .is_some_and(|ip| ip.is_ipv4() != addr.is_ipv4())
-            {
-                continue;
-            }
-            report(Status::Connecting(addr));
-            match connect(addr, shared.config.bind) {
-                Ok(stream) => {
-                    connected = Some((stream, addr));
-                    break;
-                }
-                Err(e) => log::debug!("{}: {addr}: {e}", shared.config.name),
-            }
-            shared.release_hold();
+        let candidates: Vec<SocketAddr> = candidates
+            .into_iter()
+            .filter(|addr| {
+                shared
+                    .config
+                    .bind
+                    .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
+            })
+            .collect();
+        if let Some(first) = candidates.first() {
+            report(Status::Connecting(*first));
         }
-        let Some((stream, addr)) = connected else {
-            report(Status::Disconnected("sender not reachable".into()));
+        let raced = race(&candidates, shared.config.bind, &shared.stop);
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        shared.release_hold();
+        let blocked = blocked_cable(&raced.failed);
+        let Some(path) = raced.best else {
+            let why = match blocked {
+                // The status line adds its own full stop.
+                Some(_) => format!(
+                    "{} {}",
+                    cable_blocked_text(&sender_name(shared)),
+                    BLOCKED_HOW.trim_end_matches('.')
+                ),
+                None => "sender not reachable".into(),
+            };
+            report(Status::Disconnected(why));
             shared.idle(retry(quick_until, RECONNECT_DELAY));
             continue;
         };
+        let (stream, addr) = (path.stream, path.addr);
 
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
@@ -668,12 +684,24 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         *lock(&shared.own_clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
         let mut connected_at = None;
-        let ended = match session(shared, stream, addr, generation, &decoders, &mut |status| {
-            if matches!(status, Status::Connected { .. }) {
-                connected_at = Some(Instant::now());
-            }
-            report(status);
-        }) {
+        let route = Route {
+            addr,
+            link: path.link,
+            blocked_cable: blocked,
+        };
+        let ended = match session(
+            shared,
+            stream,
+            route,
+            generation,
+            &decoders,
+            &mut |status| {
+                if matches!(status, Status::Connected { .. }) {
+                    connected_at = Some(Instant::now());
+                }
+                report(status);
+            },
+        ) {
             Ok(()) => Status::Disconnected("sender closed the connection".into()),
             Err(Ended(status)) => status,
         };
@@ -716,6 +744,176 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
     }
 }
 
+/// What to tell the user to do about a blocked cable, on the sender's PC.
+pub const BLOCKED_HOW: &str = "On that PC, set the network to Private, or allow OBS Studio through the firewall on public networks.";
+
+/// "The direct cable to 'Studio' is blocked."
+pub fn cable_blocked_text(sender: &str) -> String {
+    format!("The direct cable to '{sender}' is blocked.")
+}
+
+/// The sender's name as announced, else its id.
+fn sender_name(shared: &Shared) -> String {
+    match &shared.config.target {
+        Target::Discovered { id, .. } => shared
+            .discovery
+            .find(id)
+            .map_or_else(|| id.clone(), |peer| peer.announce.name),
+        Target::Manual(addr) => addr.clone(),
+    }
+}
+
+/// The path a session runs over, for its status.
+struct Route {
+    addr: SocketAddr,
+    link: Link,
+    blocked_cable: Option<SocketAddr>,
+}
+
+/// One connected path to the sender.
+struct Path {
+    stream: TcpStream,
+    addr: SocketAddr,
+    link: Link,
+    took: Duration,
+}
+
+/// What racing the candidates found: the best path that connected (the
+/// others are closed), and the addresses that did not with why.
+struct Raced {
+    best: Option<Path>,
+    failed: Vec<(SocketAddr, io::ErrorKind)>,
+}
+
+/// Connects to every candidate at once (docs/plans/auto-mode.md, A2) and
+/// keeps the best that answers within [`RACE_GRACE`] of the first: wired
+/// before Wi-Fi, faster before slower, then quicker to answer. A sender seen
+/// over Wi-Fi and over a direct cable is received over the cable, at once
+/// and with nothing to set up. Returns early, with nothing, on `stop`.
+fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> Raced {
+    let started = Instant::now();
+    let (tx, rx) = bounded(candidates.len().max(1));
+    for &addr in candidates {
+        let tx = tx.clone();
+        // Each attempt ends within CONNECT_TIMEOUT; one still running when
+        // the race is decided finishes alone and its socket is dropped.
+        let spawned = spawn("teleport-connect", move || {
+            let _ = tx.send((addr, connect(addr, bind), started.elapsed()));
+        });
+        if let Err(e) = spawned {
+            log::warn!("cannot try {addr}: {e}");
+        }
+    }
+    drop(tx);
+
+    let mut paths = Vec::new();
+    let mut failed = Vec::new();
+    let mut decide_at = started + CONNECT_TIMEOUT + RACE_GRACE;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Raced {
+                best: None,
+                failed: Vec::new(),
+            };
+        }
+        let now = Instant::now();
+        if now >= decide_at {
+            break;
+        }
+        match rx.recv_timeout((decide_at - now).min(Duration::from_millis(50))) {
+            Ok((addr, Ok(stream), took)) => {
+                let link = stream
+                    .local_addr()
+                    .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
+                if paths.is_empty() {
+                    decide_at = decide_at.min(Instant::now() + RACE_GRACE);
+                }
+                paths.push(Path {
+                    stream,
+                    addr,
+                    link,
+                    took,
+                });
+            }
+            Ok((addr, Err(e), _)) => failed.push((addr, e.kind())),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Attempts still running when the race is decided count as timed out.
+    for &addr in candidates {
+        if !paths.iter().any(|p| p.addr == addr) && !failed.iter().any(|(a, _)| *a == addr) {
+            failed.push((addr, io::ErrorKind::TimedOut));
+        }
+    }
+    paths.sort_by_key(|p| rank(p.link, p.took));
+    if paths.len() > 1 {
+        let others: Vec<String> = paths[1..]
+            .iter()
+            .map(|p| format!("{} ({})", p.addr, describe_link(p.link)))
+            .collect();
+        log::debug!(
+            "chose {} ({}) over {}",
+            paths[0].addr,
+            describe_link(paths[0].link),
+            others.join(", ")
+        );
+    }
+    for (addr, kind) in &failed {
+        log::debug!("{addr}: {kind}");
+    }
+    Raced {
+        best: (!paths.is_empty()).then(|| paths.swap_remove(0)),
+        failed,
+    }
+}
+
+/// Sort key of a path: lower is better.
+fn rank(link: Link, took: Duration) -> (u8, std::cmp::Reverse<u64>, Duration) {
+    let medium = match link.medium {
+        Medium::Wired => 0,
+        Medium::Unknown => 1,
+        Medium::Wireless => 2,
+        // A VPN tunnel to a sender also reachable directly.
+        Medium::Virtual => 3,
+    };
+    (medium, std::cmp::Reverse(link.mbps.unwrap_or(0)), took)
+}
+
+fn describe_link(link: Link) -> String {
+    match link.to_string() {
+        text if text.is_empty() => "unknown link".into(),
+        text => text,
+    }
+}
+
+/// A candidate that timed out (a firewall dropping it, not a refusal) at a
+/// link-local address on a wired local interface that has only link-local
+/// addresses: a direct cable, which Windows calls an unidentified, public
+/// network and firewalls. `None` if there is no such candidate.
+fn blocked_cable(failed: &[(SocketAddr, io::ErrorKind)]) -> Option<SocketAddr> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    failed
+        .iter()
+        .filter(|(addr, kind)| *kind == io::ErrorKind::TimedOut && is_link_local(addr.ip()))
+        .find(|(addr, _)| {
+            let local = interfaces.iter().find(|i| match addr {
+                SocketAddr::V6(v6) => {
+                    i.index == Some(v6.scope_id()) && is_link_local(i.ip()) && i.ip().is_ipv6()
+                }
+                SocketAddr::V4(_) => i.ip().is_ipv4() && is_link_local(i.ip()),
+            });
+            local.is_some_and(|local| {
+                netinfo::bare_link(local.ip())
+                    && !matches!(
+                        netinfo::link_of(local.ip()).medium,
+                        Medium::Wireless | Medium::Virtual
+                    )
+            })
+        })
+        .map(|(addr, _)| *addr)
+}
+
 /// Connects within [`CONNECT_TIMEOUT`], from `bind` if given.
 fn connect(addr: SocketAddr, bind: Option<IpAddr>) -> io::Result<TcpStream> {
     let Some(ip) = bind else {
@@ -756,11 +954,12 @@ fn resolve(shared: &Shared) -> Vec<SocketAddr> {
 fn session(
     shared: &Arc<Shared>,
     stream: TcpStream,
-    addr: SocketAddr,
+    route: Route,
     generation: u64,
     decoders: &Decoders,
     report: &mut impl FnMut(Status),
 ) -> Result<(), Ended> {
+    let addr = route.addr;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -874,12 +1073,15 @@ fn session(
     }
     socket.set_read_timeout(None)?;
     log::info!(
-        "{}: connected to '{}' at {addr}",
+        "{}: connected to '{}' at {addr} ({})",
         shared.config.name,
-        sender.name
+        sender.name,
+        describe_link(route.link)
     );
     report(Status::Connected {
         addr,
+        link: route.link,
+        blocked_cable: route.blocked_cable,
         sender: sender.name.clone(),
         codec: sender.codecs.first().cloned().unwrap_or(Codec::Jpeg),
         encrypted,
@@ -1702,5 +1904,101 @@ mod keyframe_ask_tests {
         assert!(!ask.failed(start + Duration::from_millis(500)));
         ask.decoded();
         assert!(ask.failed(start + Duration::from_millis(600)));
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn link(medium: Medium, mbps: Option<u64>) -> Link {
+        Link { medium, mbps }
+    }
+
+    #[test]
+    fn paths_rank_wired_then_faster_then_quicker() {
+        let ms = Duration::from_millis;
+        let mut paths = [
+            ("vpn", rank(link(Medium::Virtual, None), ms(1))),
+            ("wifi", rank(link(Medium::Wireless, Some(866)), ms(2))),
+            ("unknown", rank(Link::UNKNOWN, ms(3))),
+            ("1g", rank(link(Medium::Wired, Some(1000)), ms(1))),
+            ("2.5g slow", rank(link(Medium::Wired, Some(2500)), ms(9))),
+            ("2.5g", rank(link(Medium::Wired, Some(2500)), ms(4))),
+        ];
+        paths.sort_by_key(|(_, rank)| *rank);
+        let order: Vec<&str> = paths.iter().map(|(name, _)| *name).collect();
+        assert_eq!(order, ["2.5g", "2.5g slow", "1g", "unknown", "wifi", "vpn"]);
+    }
+
+    #[test]
+    fn the_race_takes_a_path_that_answers_and_reports_the_rest() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = live.local_addr().unwrap();
+        let refused = {
+            let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        let started = Instant::now();
+        let raced = race(&[refused, live], None, &AtomicBool::new(false));
+        let best = raced.best.expect("a path");
+        assert_eq!(best.addr, live);
+        assert_eq!(best.link.medium, Medium::Virtual);
+        assert_eq!(raced.failed, [(refused, io::ErrorKind::ConnectionRefused)]);
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_race_waits_for_a_better_path_only_briefly() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = live.local_addr().unwrap();
+        // TEST-NET-1: nothing answers; the attempt times out or fails.
+        let silent: SocketAddr = "192.0.2.1:7000".parse().unwrap();
+        let started = Instant::now();
+        let raced = race(&[silent, live], None, &AtomicBool::new(false));
+        assert_eq!(raced.best.map(|p| p.addr), Some(live));
+        assert!(
+            started.elapsed() < RACE_GRACE + Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(raced.failed.len(), 1);
+        assert_eq!(raced.failed[0].0, silent);
+    }
+
+    #[test]
+    fn a_race_with_no_path_ends_within_the_timeout_and_on_stop_at_once() {
+        let silent: SocketAddr = "192.0.2.1:7000".parse().unwrap();
+        let started = Instant::now();
+        let raced = race(&[silent], None, &AtomicBool::new(false));
+        assert!(raced.best.is_none());
+        assert!(started.elapsed() < CONNECT_TIMEOUT + RACE_GRACE + Duration::from_millis(200));
+
+        let started = Instant::now();
+        let raced = race(&[silent], None, &AtomicBool::new(true));
+        assert!(raced.best.is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn only_a_timed_out_link_local_address_can_be_a_blocked_cable() {
+        // A refusal is a sender not listening there, not a firewall.
+        let refused: SocketAddr = "169.254.3.9:7000".parse().unwrap();
+        assert_eq!(
+            blocked_cable(&[(refused, io::ErrorKind::ConnectionRefused)]),
+            None
+        );
+        // A routable address is not a cable.
+        let lan: SocketAddr = "192.168.1.20:7000".parse().unwrap();
+        assert_eq!(blocked_cable(&[(lan, io::ErrorKind::TimedOut)]), None);
+        // Scope 0 matches no interface.
+        let unscoped: SocketAddr = "[fe80::1]:7000".parse().unwrap();
+        assert_eq!(blocked_cable(&[(unscoped, io::ErrorKind::TimedOut)]), None);
     }
 }

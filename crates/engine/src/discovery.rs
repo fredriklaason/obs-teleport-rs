@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,21 +22,55 @@ const UNREGISTER_WAIT: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Peer {
     pub announce: Announce,
-    pub addresses: Vec<IpAddr>,
+    /// Where it was announced, at its port. An IPv6 link-local address
+    /// carries the scope id of the local interface it was heard on, which
+    /// it needs to be reached.
+    pub addresses: Vec<SocketAddr>,
     pub port: u16,
 }
 
 impl Peer {
-    /// Addresses to try, IPv4 first.
+    /// Its addresses, the kind people recognise first: routable IPv4, then
+    /// IPv4 link-local, routable IPv6, IPv6 link-local. The receiver tries
+    /// them all at once and ranks the paths that answer; this order is for
+    /// showing one.
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        let mut addrs: Vec<SocketAddr> = self
-            .addresses
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, self.port))
-            .collect();
-        addrs.sort_by_key(|a| !a.is_ipv4());
+        let mut addrs = self.addresses.clone();
+        addrs.sort_by_key(|a| (!a.is_ipv4(), is_link_local(a.ip()), *a));
         addrs
     }
+}
+
+/// Whether `ip` is link-local (169.254.0.0/16 or fe80::/10): the addresses
+/// a bare cable between two PCs gets with no DHCP server.
+pub fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => is_link_local_v6(v6),
+    }
+}
+
+fn is_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// A resolved address as a socket address: an IPv6 link-local one gets the
+/// index of the interface it was heard on as its scope id, or is useless
+/// (`None`) without one.
+fn socket_addr(ip: &mdns_sd::ScopedIp, port: u16) -> Option<SocketAddr> {
+    match ip {
+        mdns_sd::ScopedIp::V4(v4) => Some(SocketAddr::new(IpAddr::V4(*v4.addr()), port)),
+        mdns_sd::ScopedIp::V6(v6) => scoped(*v6.addr(), v6.scope_id().index, port),
+        _ => None,
+    }
+}
+
+/// An IPv6 socket address; a link-local one keeps `scope` (0 is none).
+fn scoped(ip: Ipv6Addr, scope: u32, port: u16) -> Option<SocketAddr> {
+    if !is_link_local_v6(ip) {
+        return Some(SocketAddrV6::new(ip, port, 0, 0).into());
+    }
+    (scope != 0).then(|| SocketAddrV6::new(ip, port, 0, scope).into())
 }
 
 /// The process-wide mDNS browser and announcer.
@@ -206,9 +240,13 @@ fn browse(
                 let Ok(announce) = Announce::from_txt(txt) else {
                     continue;
                 };
-                let mut addresses: Vec<IpAddr> =
-                    service.addresses.iter().map(|a| a.to_ip_addr()).collect();
+                let mut addresses: Vec<SocketAddr> = service
+                    .addresses
+                    .iter()
+                    .filter_map(|a| socket_addr(a, service.port))
+                    .collect();
                 addresses.sort();
+                addresses.dedup();
                 lock(&peers).resolved(
                     service.fullname.clone(),
                     Peer {
@@ -256,7 +294,7 @@ pub fn interfaces() -> Vec<Interface> {
         .filter(|i| match i.ip() {
             IpAddr::V4(_) => true,
             // Link-local IPv6 needs a scope id to connect to; leave it out.
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            IpAddr::V6(v6) => !is_link_local_v6(v6),
         })
         .map(|i| Interface {
             ip: i.ip(),
@@ -271,6 +309,7 @@ pub fn interfaces() -> Vec<Interface> {
 mod tests {
     use super::*;
     use proto::announce::Auth;
+    use std::net::Ipv4Addr;
 
     fn peer(id: &str, port: u16) -> Peer {
         Peer {
@@ -284,7 +323,7 @@ mod tests {
                 has_video: true,
                 version: "1.2.2".into(),
             },
-            addresses: vec![[192, 168, 1, 20].into()],
+            addresses: vec![SocketAddr::new([192, 168, 1, 20].into(), port)],
             port,
         }
     }
@@ -297,6 +336,51 @@ mod tests {
             .collect();
         list.sort();
         list
+    }
+
+    #[test]
+    fn addresses_list_routable_ipv4_first_and_link_local_last() {
+        let v6 =
+            |s: &str, scope| SocketAddr::V6(SocketAddrV6::new(s.parse().unwrap(), 7000, 0, scope));
+        let mut p = peer("a", 7000);
+        p.addresses = vec![
+            v6("fe80::1", 4),
+            SocketAddr::new(Ipv4Addr::new(169, 254, 3, 9).into(), 7000),
+            v6("2001:db8::7", 0),
+            SocketAddr::new(Ipv4Addr::new(192, 168, 1, 20).into(), 7000),
+        ];
+        let order: Vec<String> = p.socket_addrs().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            order,
+            [
+                "192.168.1.20:7000",
+                "169.254.3.9:7000",
+                "[2001:db8::7]:7000",
+                "[fe80::1%4]:7000"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_local_ipv6_address_keeps_the_interface_it_was_heard_on() {
+        let ll: Ipv6Addr = "fe80::aa:1".parse().unwrap();
+        assert_eq!(
+            scoped(ll, 7, 7000).map(|a| a.to_string()).as_deref(),
+            Some("[fe80::aa:1%7]:7000")
+        );
+        // Without an interface it cannot be reached.
+        assert_eq!(scoped(ll, 0, 7000), None);
+        // A routable one needs none.
+        assert_eq!(
+            scoped("2001:db8::7".parse().unwrap(), 7, 7000),
+            Some("[2001:db8::7]:7000".parse().unwrap())
+        );
+        // The way mdns-sd hands addresses over.
+        let v4 = mdns_sd::ScopedIp::from(IpAddr::V4([169, 254, 3, 9].into()));
+        assert_eq!(
+            socket_addr(&v4, 7000),
+            Some("169.254.3.9:7000".parse().unwrap())
+        );
     }
 
     #[test]
