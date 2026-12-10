@@ -10,6 +10,7 @@ pub mod pacer;
 pub mod receiver;
 pub mod sender;
 pub mod stats;
+mod tcpinfo;
 mod util;
 
 pub use discovery::{Announcer, Discovery, Interface, Peer, interfaces};

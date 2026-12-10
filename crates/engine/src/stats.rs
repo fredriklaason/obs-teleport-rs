@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use crate::tcpinfo::{TcpInfo, TcpLog};
+
 const SECOND: u64 = 1_000_000_000;
 const MINUTE: u64 = 60 * SECOND;
 
@@ -130,6 +132,8 @@ pub(crate) struct Recorder {
     period: Period,
     pub(crate) sender: Option<proto::SenderStats>,
     pub(crate) rtt_ns: Option<u64>,
+    /// The OS's TCP counters as of the last minute line.
+    tcp: TcpLog,
 }
 
 impl Recorder {
@@ -278,16 +282,23 @@ impl Recorder {
         *self = Recorder::default();
     }
 
-    /// The minute log's snapshot; its p95 counts toward the session's worst.
-    pub(crate) fn minute(&mut self, now: u64) -> Option<Stats> {
+    /// The minute log's line, or `None` if no frame was shown; its p95
+    /// counts toward the session's worst. `tcp` is a fresh reading of the
+    /// connection's socket: the line gives its round trip and anything this
+    /// side resent since the last line.
+    pub(crate) fn minute(&mut self, now: u64, tcp: Option<TcpInfo>) -> Option<String> {
         let stats = self.snapshot(now)?;
         self.session.worst_p95_ms = self.session.worst_p95_ms.max(stats.latency_p95_ms);
-        Some(stats)
+        let mut line = stats.summary();
+        if let Some(tcp) = self.tcp.minute(tcp).and_then(|t| t.receiver_text()) {
+            line += &format!(" · {tcp}");
+        }
+        Some(line)
     }
 
     /// One line for the log when the connection ends, or `None` if no
-    /// frame arrived.
-    pub(crate) fn session_summary(&self, now: u64) -> Option<String> {
+    /// frame arrived. `tcp` is a last reading of the connection's socket.
+    pub(crate) fn session_summary(&self, now: u64, tcp: Option<TcpInfo>) -> Option<String> {
         let session = &self.session;
         let started = session.started?;
         let worst = self.snapshot(now).map_or(session.worst_p95_ms, |s| {
@@ -305,8 +316,13 @@ impl Recorder {
                 session.longest_audio_gap_ns as f64 / 1e6
             )
         };
+        let tcp = self
+            .tcp
+            .total(tcp)
+            .and_then(|t| t.receiver_text())
+            .map_or(String::new(), |tcp| format!(", {tcp}"));
         Some(format!(
-            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average, {audio}",
+            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average, {audio}{tcp}",
             crate::util::duration(now.saturating_sub(started)),
             session.shown,
             session.received,
@@ -362,7 +378,7 @@ mod tests {
     #[test]
     fn session_summary_totals_the_whole_connection() {
         let mut recorder = Recorder::default();
-        assert_eq!(recorder.session_summary(0), None);
+        assert_eq!(recorder.session_summary(0, None), None);
         // Two minutes at 60 fps of 100 kB frames, 2 ms latency, one lost.
         let frame = SECOND / 60;
         for i in 0..7_200 {
@@ -374,11 +390,63 @@ mod tests {
                 recorder.presented(now + 2_000_000, now, now + 1_000_000, 500_000);
             }
         }
+        // The OS's TCP counters could not be read.
         assert_eq!(
-            recorder.session_summary(2 * MINUTE).as_deref(),
+            recorder.session_summary(2 * MINUTE, None).as_deref(),
             Some(
                 "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio"
             )
+        );
+        let tcp = TcpInfo {
+            resent: Some(0),
+            resent_bytes: None,
+            timeouts: Some(0),
+            srtt_us: Some(420),
+        };
+        assert_eq!(
+            recorder.session_summary(2 * MINUTE, Some(tcp)).as_deref(),
+            Some(
+                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio, TCP srtt 0.42 ms"
+            )
+        );
+    }
+
+    #[test]
+    fn the_minute_line_adds_the_round_trip_and_what_the_receiver_resent() {
+        let mut recorder = Recorder::default();
+        let tcp = |resent, srtt_us| TcpInfo {
+            resent: Some(resent),
+            resent_bytes: None,
+            timeouts: None,
+            srtt_us: Some(srtt_us),
+        };
+        // No frame shown: no line, and the reading is not used up.
+        assert_eq!(recorder.minute(SECOND, Some(tcp(1, 400))), None);
+        let frame = SECOND / 60;
+        for i in 0..60 {
+            let now = i * frame;
+            recorder.arrived(now, 100_000);
+            recorder.presented(now + 2_000_000, now, now + 1_000_000, 500_000);
+        }
+        let first = recorder.minute(SECOND, Some(tcp(2, 400))).unwrap();
+        assert!(
+            first.ends_with(" · no audio · TCP srtt 0.40 ms, receiver resent 2"),
+            "{first}"
+        );
+        // Nothing resent since: only the round trip.
+        let second = recorder.minute(SECOND, Some(tcp(2, 1_500))).unwrap();
+        assert!(
+            second.ends_with(" · no audio · TCP srtt 1.50 ms"),
+            "{second}"
+        );
+        // A failed reading leaves TCP out.
+        let third = recorder.minute(SECOND, None).unwrap();
+        assert!(third.ends_with(" · no audio"), "{third}");
+        // Totals since the connection opened.
+        let summary = recorder.session_summary(SECOND, Some(tcp(3, 600))).unwrap();
+        assert!(
+            summary.ends_with(", no audio, TCP srtt 0.60 ms, receiver resent 3"),
+            "{summary}"
         );
     }
 
@@ -451,7 +519,7 @@ mod tests {
             let late = if n == 20 { 5_000_000 } else { 0 };
             recorder.audio(packet(n), packet(n) + late, 1024, 48_000);
         }
-        let summary = recorder.session_summary(SECOND).unwrap();
+        let summary = recorder.session_summary(SECOND, None).unwrap();
         assert!(
             summary.ends_with("audio 29 packets, 3 gaps (longest 21 ms)"),
             "{summary}"

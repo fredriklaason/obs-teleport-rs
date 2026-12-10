@@ -38,6 +38,7 @@ use proto::{
 use crate::clock;
 use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor};
+use crate::tcpinfo::{self, TcpLog};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, lock};
 
 /// How much media a receiver may have queued before its video is dropped.
@@ -1220,6 +1221,8 @@ struct Conn {
     connected_at: u64,
     sent_frames: AtomicU64,
     sent_bytes: AtomicU64,
+    /// The OS's TCP counters for its socket as of the last minute line.
+    tcp: Mutex<TcpLog>,
 }
 
 #[derive(Default)]
@@ -1265,6 +1268,7 @@ impl Conn {
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
+            tcp: Mutex::new(TcpLog::default()),
         }
     }
 
@@ -1292,13 +1296,22 @@ impl Conn {
 
     /// One line for the log when the receiver disconnects.
     fn summary(&self) -> String {
+        let tcp = lock(&self.tcp)
+            .total(self.tcp_reading())
+            .and_then(|t| t.sender_text())
+            .map_or(String::new(), |tcp| format!(", {tcp}"));
         format!(
-            "after {}: {} frames, {:.1} GB sent, {} dropped",
+            "after {}: {} frames, {:.1} GB sent, {} dropped{tcp}",
             duration(clock::now().saturating_sub(self.connected_at)),
             self.sent_frames.load(Ordering::Relaxed),
             self.sent_bytes.load(Ordering::Relaxed) as f64 / 1e9,
             self.dropped.load(Ordering::Relaxed),
         )
+    }
+
+    /// The OS's TCP counters for this receiver's socket, if it says.
+    fn tcp_reading(&self) -> Option<tcpinfo::TcpInfo> {
+        self.socket.as_ref().and_then(tcpinfo::read)
     }
 
     /// Queues an item. Video is dropped while the queue spans more than
@@ -1488,6 +1501,12 @@ impl Conn {
                         );
                     }
                     quality = (u8::MAX, 0, 0);
+                    if let Some(tcp) = lock(&self.tcp)
+                        .minute(self.tcp_reading())
+                        .and_then(|t| t.sender_text())
+                    {
+                        link += &format!(", {tcp}");
+                    }
                     log::info!(
                         "{context}: to '{}': {:.0} fps, {:.0} Mbit/s, encode {:.1} ms, queue peak {peak_queue_ms} ms, {} dropped ({} total){link}",
                         self.name,
