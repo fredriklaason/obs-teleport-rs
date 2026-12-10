@@ -669,7 +669,7 @@ impl SettingsSource for SettingsDialog {
         props
             .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
             .long_description(
-                "JPEG only. Reads each frame straight from the canvas, about one frame (17 ms at 60 fps) sooner than OBS hands it to outputs. Needs the Output (Scaled) Resolution equal to the Base (Canvas) Resolution and an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
+                "JPEG only. Reads each frame straight from the canvas, about 14 ms sooner at 60 fps than OBS hands it to outputs. Needs the Output (Scaled) Resolution equal to the Base (Canvas) Resolution and an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
             )
             .on_modified(|_, props, settings| {
                 encoding::show_codec_settings(props, settings);

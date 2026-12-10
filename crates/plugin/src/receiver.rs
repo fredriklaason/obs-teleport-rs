@@ -362,17 +362,19 @@ impl Sink {
     }
 
     /// Runs `step` on this connection's timing and returns the delay once
-    /// known. The step that picks it, video or audio, logs it and, for a
-    /// picture source, shares it with the sender's audio-track sources.
+    /// known. The step that picks or changes it, video or audio, logs it
+    /// and, for a picture source, shares it with the sender's audio-track
+    /// sources, which follow it (an audio track's delay changes when its
+    /// picture source picks again).
     fn timed(&self, step: impl FnOnce(&mut Timing, Basis, u64) -> Option<u64>) -> Option<u64> {
         let basis = self.basis();
-        let (picked, delay) = {
+        let (changed, delay) = {
             let mut timing = lock(&self.timing);
             let before = timing.delay();
             let delay = step(&mut timing, basis, render_interval());
-            (before.is_none() && delay.is_some(), delay)
+            (delay.is_some() && delay != before, delay)
         };
-        if picked && let Some(delay) = delay {
+        if changed && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
                 publish_delay(&lock(&self.key), delay);
                 self.sync.delay_picked(delay);

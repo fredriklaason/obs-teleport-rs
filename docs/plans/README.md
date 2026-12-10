@@ -28,6 +28,7 @@ what it can do as pseudo-codecs in its `Hello`, as receivers already list
 | codec 5 | `Subscribe` capability (sender takes `Subscribe`) | S→R Hello | audio buses |
 | codec 6 | `Reports` capability (sender takes `ReceiverReport`) | S→R Hello | rate control |
 | codec 7 | `JpegStripSkip` capability (receiver takes skipped parts) | R→S Hello | rate control |
+| codec 8 | `NoVideo` capability (sender sends no video) | S→R Hello | fixed receiver delay (built) |
 | message 11 | `Subscribe { video, tracks }` | R→S | audio buses |
 | message 12 | `ReceiverReport` | R→S | rate control, auto mode |
 | message 13 | `StripResync` | R→S | rate control |
