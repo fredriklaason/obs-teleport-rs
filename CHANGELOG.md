@@ -16,6 +16,10 @@
   longer probe (their names are random UUIDs), and receivers keep one
   entry per sender, from its newest record, so senders on 1.2.2 or
   earlier list once too.
+- OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
+  "Teleport RS" instead of "obs-teleport-rs". Packages carry a
+  `manifest.json` with the plugin's name, version and links, which OBS
+  reads from the plugin's data folder.
 
 ## 1.2.2 (2026-12-09)
 
