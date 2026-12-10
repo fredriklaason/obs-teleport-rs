@@ -155,6 +155,17 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   frame lands against OBS's tick. A 400 ms settle instead of 1 s was
   tried and is worse: several connections anchored at 150-280 ms push →
   tick, so 1 s stays.
+- **A path that goes silent** (measured 2026-12-10, `cargo xtask smoke
+  --release`, two runs, on a machine busy with other work): the sender is
+  reachable over a relay announced on every address and over a
+  remembered loopback relay; the source streams over the first (the Mac's
+  Wi-Fi address) and that relay stops passing anything both ways,
+  closing nothing. The receiver moved to loopback 540 to 582 ms after
+  the cut, and OBS's raw output showed no new frame for 1583 and 1617 ms:
+  the move, then the new connection's 1 s settle before it picks its
+  delay. The first frame pushed after the cut showed 1606 and 1635 ms
+  after it. Before the cut the longest stretch without a new frame was
+  17 to 33 ms.
 - **Audio-only connections beside a video one** (measured 2026-12-10,
   `cargo harness --sync 60s`, 1440p60 JPEG with audio, 2438 packets
   compared after the first 8 s): over a 940 Mbit/s link both receivers
