@@ -155,6 +155,44 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   frame lands against OBS's tick. A 400 ms settle instead of 1 s was
   tried and is worse: several connections anchored at 150-280 ms push →
   tick, so 1 s stays.
+- **A path that goes silent** (measured 2026-12-10, `cargo xtask smoke
+  --release`, two runs, on a machine busy with other work): the sender is
+  reachable over a relay announced on every address and over a
+  remembered loopback relay; the source streams over the first (the Mac's
+  Wi-Fi address) and that relay stops passing anything both ways,
+  closing nothing. The receiver moved to loopback 540 to 582 ms after
+  the cut, and OBS's raw output showed no new frame for 1583 and 1617 ms:
+  the move, then the new connection's 1 s settle before it picks its
+  delay. The first frame pushed after the cut showed 1606 and 1635 ms
+  after it. Before the cut the longest stretch without a new frame was
+  17 to 33 ms.
+- **A shorter settle after a failover** (measured the same way, same
+  day). A connection that took over from a quiet one keeps the
+  receiver's clock estimate and picks its delay from 10 frames from
+  100 ms in, not after 1 s. Over five runs the picture was frozen 833 to
+  917 ms, and the delay picked after the move was the one picked before
+  it every time (25 ms four times, 20 ms once); in the 2 s after the
+  first new frame, 112 to 121 of 121 ticks showed a new frame, as many
+  as in the 2 s before the cut on the same run. The 100 ms matters: the
+  first one or two frames of a connection arrive 18 to 42 ms after
+  capture where the rest take 5 ms, and with every frame counted (three
+  runs, frozen 700 to 750 ms) two of the three moves picked 20 ms more
+  than before. On the path the receiver left, the 1 s settle measured
+  1567 to 1617 ms in four runs.
+- **Coming back to a better path** (measured the same way, same day).
+  After the failover above the check revives the Wi-Fi relay and waits
+  for the source to move back from the loopback one, which it does about
+  11 s later (the better path is tried 10 s into the connection, then
+  streams beside it for 1 s). In five runs no tick showed a frame older
+  than one shown before it, and the delay picked before the move was
+  kept. The longest stretch without a new frame from 0.5 s after the
+  revival on was 17 to 33 ms (one 60 fps tick at most) in four runs, with
+  119 or 120 of 120 ticks in the 2 s after the status said so showing a
+  new frame; the fifth, a full smoke run on a loaded machine, had 50 ms
+  and 113 of 120, where its 2 s before the cut had had 33 ms and 117.
+  Push to tick after the move was within 1 ms of the 2 s before the cut
+  on the same run (p50 13, 29, 25, 17 and 16 ms). The failover in these
+  runs froze the picture 800 to 850 ms.
 - **Audio-only connections beside a video one** (measured 2026-12-10,
   `cargo harness --sync 60s`, 1440p60 JPEG with audio, 2438 packets
   compared after the first 8 s): over a 940 Mbit/s link both receivers

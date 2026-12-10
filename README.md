@@ -57,7 +57,8 @@ connected by a network cable instead of a capture card.
   camera or overlay, with transparency.
 - **Rides out a bad moment.** A dropped connection freezes the last frame
   instead of flashing black, a receiver whose cable is pulled moves to
-  the sender's Wi-Fi within a second or two, JPEG can lower its quality
+  the sender's Wi-Fi with the picture frozen for under a second (and back
+  to the cable when it returns, with no freeze), JPEG can lower its quality
   instead of dropping frames when the network is busy, and HEVC or H.264
   through OBS's hardware encoders suit Wi-Fi.
 - **Optional encryption** with a pairing code for shared networks.
