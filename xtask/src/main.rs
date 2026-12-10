@@ -194,10 +194,15 @@ fn lay_out(dir: &Path, library: &Path, os_arch: &str) -> Result<PathBuf, String>
         } else {
             "so"
         };
+        // Both layouts in one folder. OBS 33 loads `<plugin>/<plugin>.<ext>`
+        // and skips the copy in `bin/64bit`; OBS 32 knows only `bin/64bit`,
+        // which OBS 33 flags as legacy and OBS 34 will stop loading.
         let folder = dir.join(PLUGIN);
         let bin = folder.join("bin/64bit");
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        copy(library, &bin.join(format!("{PLUGIN}.{extension}")))?;
+        let file = format!("{PLUGIN}.{extension}");
+        copy(library, &folder.join(&file))?;
+        copy(library, &bin.join(&file))?;
         write_manifest(&folder.join("data"), os_arch)?;
         Ok(folder)
     }
@@ -287,9 +292,9 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>) -> Result<(), String> {
     let binary = if cfg!(target_os = "macos") {
         bundle.join("Contents/MacOS").join(PLUGIN)
     } else if cfg!(target_os = "windows") {
-        bundle.join(format!("bin/64bit/{PLUGIN}.dll"))
+        bundle.join(format!("{PLUGIN}.dll"))
     } else {
-        bundle.join(format!("bin/64bit/{PLUGIN}.so"))
+        bundle.join(format!("{PLUGIN}.so"))
     };
 
     let mut child = Command::new(env::current_exe().map_err(|e| e.to_string())?);
@@ -404,6 +409,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type DataSetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
     type SourceUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void);
     type PostLoad = unsafe extern "C" fn();
+    type DataGetBool = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
+    type GetMixers = unsafe extern "C" fn(*mut c_void) -> u32;
+    type SetMixers = unsafe extern "C" fn(*mut c_void, u32);
+    type GetMonitoringEnabled = unsafe extern "C" fn(*mut c_void) -> bool;
+    type GetMonitoringType = unsafe extern "C" fn(*mut c_void) -> c_int;
     type ResetVideo = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
     type SetLogHandler = unsafe extern "C" fn(
         Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void, *mut c_void)>,
@@ -440,14 +450,15 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("path without NUL");
     let (config_c, binary_c) = (cstr(config), cstr(binary));
     // Where OBS looks for the plugin's data, `manifest.json` included:
-    // `Contents/Resources` in the bundle, else `<plugin>/data` beside `bin/64bit`.
+    // `Contents/Resources` in the bundle, else `<plugin>/data` beside
+    // `<plugin>/<plugin>.<ext>` (OBS 33's layout, which the smoke test loads).
     let data = if cfg!(target_os = "macos") {
         binary
             .parent()
             .and_then(Path::parent)
             .map(|c| c.join("Resources"))
     } else {
-        binary.ancestors().nth(3).map(|p| p.join("data"))
+        binary.parent().map(|p| p.join("data"))
     }
     .ok_or("the plugin binary is not inside a plugin folder")?;
     let data_c = cstr(&data);
@@ -527,6 +538,12 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             source_update: func(&lib, b"obs_source_update")?,
             post_load_modules: func(&lib, b"obs_post_load_modules")?,
             encoder_name: func(&lib, b"obs_encoder_get_display_name")?,
+            data_get_bool: func(&lib, b"obs_data_get_bool")?,
+            get_mixers: func(&lib, b"obs_source_get_audio_mixers")?,
+            set_mixers: func(&lib, b"obs_source_set_audio_mixers")?,
+            // OBS 33 and newer; OBS 32 has only the type.
+            monitoring_enabled: func(&lib, b"obs_source_get_monitoring_enabled").ok(),
+            monitoring_type: func(&lib, b"obs_source_get_monitoring_type")?,
         }
     };
 
@@ -550,6 +567,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         source_update: SourceUpdate,
         post_load_modules: PostLoad,
         encoder_name: DisplayName,
+        data_get_bool: DataGetBool,
+        get_mixers: GetMixers,
+        set_mixers: SetMixers,
+        monitoring_enabled: Option<GetMonitoringEnabled>,
+        monitoring_type: GetMonitoringType,
     }
 
     /// Checks one registered type's display name.
@@ -970,6 +992,231 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         Ok(format!(
             "  program audio to an audio-only receiver: {packets} packets of track 2, no video captured, stopped in {stopped_ms} ms"
         ))
+    }
+
+    /// The echo check and the Play Only on This PC box. An audio-track
+    /// source receives from a tone sender on 127.0.0.1 while the program
+    /// sender sends track 1 to a receiver on 127.0.0.1: the source's audio
+    /// goes back to the PC it comes from, so the Tools dialog and the
+    /// source's status warn. Ticking the box turns monitoring on and
+    /// unticks every track, which clears both; changing the tracks moves the
+    /// box; unticking it ticks them again. On OBS 33 the plugin must not call
+    /// the deprecated monitoring-type functions.
+    ///
+    /// # Safety
+    /// As [`program_audio_only`].
+    #[cfg(target_os = "macos")]
+    unsafe fn echo_warning(api: &Api) -> Result<String, String> {
+        use engine::media::FrameRef;
+        use engine::proto::{Codec, ColorInfo, Transfer};
+        use engine::{AudioFrame, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig};
+        use engine::{Status, Target};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Counter(AtomicU64);
+        impl FrameSink for Counter {
+            fn video(&self, _: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {}
+            fn audio(&self, _: &AudioFrame<'_>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn clear(&self) {}
+            fn status(&self, _: &Status) {}
+        }
+
+        /// The description of `name` in `source`'s properties, if shown.
+        unsafe fn info(api: &Api, source: *mut c_void, name: &CStr) -> Option<String> {
+            // SAFETY: `source` is alive; the properties are destroyed here.
+            unsafe {
+                let props = (api.source_properties)(source);
+                let property = (api.properties_get)(props, name.as_ptr());
+                let text = (!property.is_null()).then(|| {
+                    let text = (api.property_description)(property);
+                    if text.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(text).to_string_lossy().into_owned()
+                    }
+                });
+                (api.properties_destroy)(props);
+                text
+            }
+        }
+        /// Polls `check` for up to 5 s.
+        fn wait(mut check: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !check() {
+                if Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            true
+        }
+
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let tone = Sender::start(
+            SenderConfig {
+                id: "smoke-echo-tone".into(),
+                name: "smoke echo tone".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 90,
+                has_video: false,
+                audio_tracks: 0b1,
+            },
+            &discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("tone sender: {e}"))?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let tone_address = CString::new(format!("127.0.0.1:{}", tone.port())).expect("no NUL");
+        let from = obslog::len();
+
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let (source, program, program_settings) = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_string)(settings, c"manual-address".as_ptr(), tone_address.as_ptr());
+            (api.data_set_int)(settings, c"audio-track".as_ptr(), 1);
+            let source = (api.create_private)(
+                c"obs-teleport-rs-audio-source".as_ptr(),
+                c"smoke alerts".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            let program_settings = (api.data_create)();
+            (api.data_set_bool)(program_settings, c"enabled".as_ptr(), true);
+            (api.data_set_int)(program_settings, c"port".as_ptr(), i64::from(port));
+            (api.data_set_bool)(program_settings, c"track-1".as_ptr(), true);
+            let program = (api.create_private)(
+                c"obs-teleport-rs-settings".as_ptr(),
+                c"smoke echo program".as_ptr(),
+                program_settings,
+            );
+            if source.is_null() || program.is_null() {
+                return Err("could not create the source or the program settings".into());
+            }
+            (api.source_update)(program, program_settings);
+            (source, program, program_settings)
+        };
+
+        let counter = Arc::new(Counter::default());
+        let result = Receiver::start(
+            ReceiverConfig {
+                id: "smoke-echo-receiver".into(),
+                name: "smoke echo receiver".into(),
+                target: Target::Manual(format!("127.0.0.1:{port}")),
+                bind: None,
+                pairing: None,
+                video: false,
+                audio: engine::AudioWanted::Only(0),
+                hold: Duration::ZERO,
+            },
+            counter.clone(),
+            discovery,
+        )
+        .map_err(|e| format!("program receiver: {e}"))
+        .and_then(|receiver| {
+            // SAFETY (all blocks below): `source` and `program` are alive
+            // until released after this closure.
+            let connected = wait(|| {
+                counter.0.load(Ordering::Relaxed) > 0 && !tone.receivers().is_empty()
+            });
+            let warning = wait(|| unsafe { info(api, program, c"echo") }.is_some());
+            let dialog = unsafe { info(api, program, c"echo") }.unwrap_or_default();
+            let status = unsafe { info(api, source, c"status") }.unwrap_or_default();
+            if !connected || !warning || !dialog.contains("'smoke alerts' on Track 1")
+                || !status.contains("Echo:")
+            {
+                return Err(format!(
+                    "echo not reported: connected {connected}, dialog {dialog:?}, status {status:?}"
+                ));
+            }
+
+            let set_box = |ticked| unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_bool)(settings, c"monitor-only".as_ptr(), ticked);
+                (api.source_update)(source, settings);
+                (api.data_release)(settings);
+            };
+            let read_box = || unsafe {
+                let settings = (api.source_settings)(source);
+                let ticked = (api.data_get_bool)(settings, c"monitor-only".as_ptr());
+                (api.data_release)(settings);
+                ticked
+            };
+            let monitoring = || unsafe {
+                match api.monitoring_enabled {
+                    Some(enabled) => enabled(source),
+                    None => (api.monitoring_type)(source) != 0,
+                }
+            };
+            let before = unsafe { (api.get_mixers)(source) };
+
+            // Tick the box: monitoring on, no tracks, and the warning goes.
+            set_box(true);
+            let (mixers, monitored) = (unsafe { (api.get_mixers)(source) }, monitoring());
+            let cleared = unsafe { info(api, program, c"echo") };
+            let status = unsafe { info(api, source, c"status") }.unwrap_or_default();
+            if mixers != 0 || !monitored || cleared.is_some() || status.contains("Echo:") {
+                return Err(format!(
+                    "ticking the box: tracks {mixers:#x}, monitoring {monitored}, dialog {cleared:?}, status {status:?}"
+                ));
+            }
+
+            // Ticking a track in Advanced Audio Properties unticks the box,
+            // and unticking it again ticks the box.
+            let follows = |mixers| unsafe {
+                (api.set_mixers)(source, mixers);
+                read_box()
+            };
+            let (on_track, no_track) = (follows(0b1), follows(0));
+            if on_track || !no_track {
+                return Err(format!(
+                    "the box did not follow the tracks: track 1 gave {on_track}, none gave {no_track}"
+                ));
+            }
+
+            // Untick the box: its tracks come back and monitoring goes off.
+            set_box(false);
+            let (mixers, monitored) = (unsafe { (api.get_mixers)(source) }, monitoring());
+            if mixers != before || monitored || read_box() {
+                return Err(format!(
+                    "unticking the box: tracks {mixers:#x} (had {before:#x}), monitoring {monitored}"
+                ));
+            }
+            let deprecated: Vec<String> = obslog::since(from)
+                .into_iter()
+                .map(|(_, l)| l)
+                .filter(|l| l.contains("monitoring_type is deprecated"))
+                .collect();
+            if api.monitoring_enabled.is_some() && !deprecated.is_empty() {
+                return Err(format!("deprecated monitoring calls: {deprecated:?}"));
+            }
+            drop(receiver);
+            Ok(String::from(
+                "  echo: warned for a source playing on a track sent back to its sender; Play Only on This PC turns monitoring on, unticks its tracks (clearing the warning), follows them, and restores them",
+            ))
+        });
+
+        // SAFETY: as above; turning the sender off removes the audio tap.
+        unsafe {
+            (api.data_set_bool)(program_settings, c"enabled".as_ptr(), false);
+            (api.source_update)(program, program_settings);
+            (api.data_release)(program_settings);
+            (api.source_release)(program);
+            (api.source_release)(source);
+        }
+        drop(tone);
+        result
     }
 
     /// Starts OBS's video, loads OBS's VideoToolbox plugin, turns on the
@@ -1715,6 +1962,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                         Ok(String::from(
                             "  program audio to an audio-only receiver: macOS only",
                         ))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        echo_warning(&api)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  echo: macOS only"))
                     }
                 }))
                 .collect::<Result<Vec<_>, _>>()

@@ -177,11 +177,77 @@ impl SourceRef {
         unsafe { sys::obs_source_set_async_unbuffered(self.0, unbuffered) };
     }
 
+    /// Whether OBS also plays the source on its monitoring device.
+    pub fn monitoring(self) -> Monitoring {
+        if let Some(newer) = crate::newer::monitoring() {
+            // SAFETY: the source is valid (type docs).
+            return if unsafe { (newer.get)(self.0) } {
+                Monitoring::On
+            } else {
+                Monitoring::Off
+            };
+        }
+        // SAFETY: as above.
+        Monitoring::from_raw(unsafe { sys::obs_source_get_monitoring_type(self.0) }.into())
+    }
+
+    /// Turns monitoring on or off, as Advanced Audio Properties does; on
+    /// leaves the source in the output (OBS 33 has nothing else). OBS emits
+    /// the source's `audio_monitoring` signal.
+    pub fn set_monitoring(self, on: bool) {
+        if let Some(newer) = crate::newer::monitoring() {
+            // SAFETY: the source is valid (type docs).
+            unsafe { (newer.set)(self.0, on) };
+            return;
+        }
+        let kind = if on {
+            sys::OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT
+        } else {
+            sys::OBS_MONITORING_TYPE_NONE
+        };
+        // SAFETY: as above.
+        unsafe { sys::obs_source_set_monitoring_type(self.0, kind) };
+    }
+
+    /// The audio tracks the source's audio goes to: bit n is track n + 1.
+    pub fn audio_mixers(self) -> u32 {
+        // SAFETY: the source is valid (type docs).
+        unsafe { sys::obs_source_get_audio_mixers(self.0) }
+    }
+
+    /// Sets the tracks the source's audio goes to, as Advanced Audio
+    /// Properties does.
+    pub fn set_audio_mixers(self, mixers: u32) {
+        // SAFETY: the source is valid (type docs).
+        unsafe { sys::obs_source_set_audio_mixers(self.0, mixers) };
+    }
+
     /// Clears the displayed video (outputs a NULL frame). Thread-safe.
     pub fn clear(self) {
         // SAFETY: the source is valid; a NULL frame is OBS's documented way to
         // clear async video.
         unsafe { sys::obs_source_output_video2(self.0, std::ptr::null()) };
+    }
+}
+
+/// Whether OBS plays a source on its monitoring device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Monitoring {
+    Off,
+    /// Monitoring device and the output.
+    On,
+    /// OBS 32's Monitor Only: monitoring device, left out of the output.
+    /// OBS 33 has no such mode: a source with no tracks ticked is left out.
+    MonitorOnly,
+}
+
+impl Monitoring {
+    pub(crate) fn from_raw(kind: i64) -> Self {
+        match kind {
+            k if k == i64::from(sys::OBS_MONITORING_TYPE_MONITOR_ONLY) => Monitoring::MonitorOnly,
+            k if k == i64::from(sys::OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT) => Monitoring::On,
+            _ => Monitoring::Off,
+        }
     }
 }
 

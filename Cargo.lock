@@ -814,6 +814,8 @@ dependencies = [
 name = "obs"
 version = "1.2.3"
 dependencies = [
+ "libc",
+ "libloading 0.8.9",
  "obs-sys",
 ]
 

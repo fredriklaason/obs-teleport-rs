@@ -27,10 +27,24 @@
   one connection's link is busy (it was 25 ms apart over a saturated
   link). Harness: `--sync` measures it.
 - The Tools dialog marks audio-only receivers.
+- Receiving sources gain "Play Only on This PC (Monitoring)", for alerts
+  sent back from the streaming PC to the gaming PC's headset: it turns on
+  the source's Audio Monitoring and unticks all its tracks, so nothing
+  sends them back; unticking restores the tracks. It works on OBS 32 and
+  on OBS 33, which dropped "Monitor Only (mute output)". When a receiving
+  source would send its audio back to the PC it comes from, the stream
+  hears it twice: the Tools dialog and the source's status line now warn.
 - OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
   "Teleport RS" instead of "obs-teleport-rs". Packages carry a
   `manifest.json` with the plugin's name, version and links, which OBS
   reads from the plugin's data folder.
+- OBS 33 no longer flags the plugin as "Legacy" on Windows and Linux. OBS
+  33 moved third-party plugins: on Windows the DLL sits in the plugin
+  folder instead of `bin\64bit`, and on Linux plugins live in
+  `~/.local/share/obs-studio/plugins` instead of `~/.config`. OBS 34 will
+  stop loading the old locations. Packages install both layouts: OBS 33
+  loads the new one and skips the old copy (logging that it did), and OBS
+  32 still finds the old one.
 
 ## 1.2.3 (2026-12-09)
 

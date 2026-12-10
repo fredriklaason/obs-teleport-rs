@@ -267,6 +267,21 @@ impl Slot {
         text
     }
 
+    /// (receiver address, audio tracks sent to it) for every receiver that
+    /// gets audio.
+    pub fn audio_receivers(&self) -> Vec<(std::net::IpAddr, u8)> {
+        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let Some((config, sender)) = guard.as_ref() else {
+            return Vec::new();
+        };
+        sender
+            .receivers()
+            .into_iter()
+            .map(|r| (r.addr.ip(), r.tracks & config.audio_tracks))
+            .filter(|(_, tracks)| *tracks != 0)
+            .collect()
+    }
+
     pub fn with(&self, f: impl FnOnce(&Sender)) {
         let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, sender)) = guard.as_ref() {
