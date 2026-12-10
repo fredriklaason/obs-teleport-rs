@@ -170,40 +170,173 @@ output takes, sees each composited frame. Measured on 2026-12-09:
 
 Measured 2026-12-10 with `cargo xtask smoke --release` (1080p60 JPEG over
 localhost, M5 Pro), the code before and after on the same machine. The
-smoke now also sends 1/60 s of audio with each frame, at a level that
-counts it, and a raw audio callback on track 1 hears when each frame's
-sound plays in OBS's mix.
+smoke also sends 1/60 s of audio with each frame, at a level that counts
+it, and a raw audio callback on track 1 hears when each frame's sound
+plays in OBS's mix.
 
 | Per connection, p50 | Before (OBS's buffering) | After (the source paces) |
 |---|---|---|
 | Delay the source picked | none; OBS took it from the first frame | 25 ms on 26 of 27 connections over three runs, once 30 ms |
 | Push → the tick that shows the frame | 17.6 to 45.6 ms over 18 connections in two runs | 18 to 33 ms where the delay was 25 ms (the delay ± the frame grid) |
-| Push → its sound in OBS's mix | 7.3 to 8.0 ms | delay + 5 to 8 ms (32.0 ms at 25) |
-| Picture after its sound | +9.9 ms in the one run measured; moves with the picture's delay | -15 to +3 ms |
 | Frames shown | 300 / 300 | 300 / 300 (294 before the tick choice was made sticky) |
 
 - The picture can only change at a render tick, so it lands within half
-  an interval (8.3 ms) plus 3 ms of capture + the delay. Between two OBS
+  an interval (8.3 ms at 60 fps) of capture + the delay. Between two OBS
   instances the phase of their ticks drifts with their clocks, so every
   video source, a capture card's too, wanders within that half frame. The
   number a microphone offset needs is the delay itself, and that no
   longer changes per connection.
-- OBS places this source's audio 5 to 8 ms after the timestamp it is
-  given, the code before as much as after, whether the audio reaches it
-  as late as its timestamp or 20 ms early. Not investigated further; it
-  is why the picture leads its sound by a few ms on average.
-- The delay is picked from the second latest of the frames between 0.5
-  and 1 s into a connection, plus half a tick, 3 ms for the sticky tick
-  choice, the 4 ms lead and 2 ms headroom, rounded up to 5 ms. A fourth
-  run, while the machine was busy, picked 30, 40 and 75 ms on three of its
-  connections; a busy start costs that connection extra delay, never
-  dropped or stuttering frames.
+- A busy start costs that connection extra delay, never dropped or
+  stuttering frames: a run while the machine was busy picked 30, 40 and
+  75 ms on three of its connections.
 - A frame due near the halfway point between ticks used to land on
   either tick with jitter, putting two frames on one tick and none on the
   next (6 of 300 never shown). It now takes the tick after its
-  predecessor's when that is within half an interval plus 3 ms.
+  predecessor's when that is no earlier than its nearest tick and at most
+  3 ms later.
 - Cost: each frame is copied once more, into the pacer's queue (3 MB at
   1080p I420), outside any lock the pacer's thread waits on.
+
+### Where the delay goes, and a shorter one
+
+Measured 2026-12-10 as above, but with the smoke's own sender built for
+release too (`cargo run --release -p xtask -- smoke --release`): `cargo
+xtask` builds it for debugging, and its slower JPEG encoding had put
+5 ms on every delay above. The smoke now pushes on one schedule stamped on
+its grid, as OBS stamps frames; it used to restart the schedule after its
+warm-up, so its audio timestamps jumped about 10 ms against the samples.
+OBS plays a source's audio sample after sample and ignores timestamp
+jumps under 70 ms, so the sound seemed to play 5 to 8 ms after its
+timestamp (and once 27 ms): an error in the smoke, not in OBS.
+
+A 1080p60 JPEG frame from capture on the sending PC to the receiving
+PC's stream output:
+
+| Step | ms | |
+|---|---|---|
+| Sending OBS: render tick → raw output | 21 | OBS maps the GPU copy one tick later, then the video thread hands it on |
+| Engine: push → hand-off (localhost) | 2 to 4 | JPEG encode, send, decode |
+| Delay headroom: half a tick, 4 ms lead, 2 ms margin, rounding to 5 ms | 14 to 18 | the delay is 20 ms |
+| Receiving OBS: render tick → its stream | 21 | the same raw output path, for any source |
+
+Changes, three runs each:
+
+| Per connection | Before | After |
+|---|---|---|
+| Delay picked | 25 ms, 3 of 3 runs (release-built sender) | 20 ms on 28 of 30 connections; 15 ms twice, on the smaller 640×360 stream |
+| Push → its sound in OBS's mix | the delay + 6 to 28 ms (mostly the smoke's error, above) | exactly the delay, p50 and p95 |
+| Picture after its sound | -27 to 0 ms | -6 to +6 ms: the tick phase |
+| Frames shown | 300 / 300 | 300, 300 and 299 / 300 |
+
+- **The tick choice no longer costs delay.** Its 3 ms of stickiness let
+  a frame take a tick up to half an interval plus 3 ms *before* it was
+  due, so every delay carried 3 ms for it. It now only ever leans later,
+  which keeps consecutive frames on consecutive ticks just as well.
+- **Audio goes to OBS as it arrives**, stamped with the delay, instead of
+  when due. OBS holds a source's audio until its timestamp anyway, and
+  mixes 1024-sample windows the moment each ends (with no audio
+  buffering, as here): audio not all there for a window by then makes
+  OBS move the whole source a window (21.3 ms) later for good. Handed
+  over when due, the pacer thread waking a little late could do that.
+- **Not changed: "Show frames as soon as they arrive".** Its sound plays
+  21.3 ms (one mixing window) after its timestamp, the picture 2 to
+  11 ms, so the sound trails the picture: its audio reaches OBS 2 to 4 ms
+  after its timestamp, too late for the window it starts in.
+- **The largest remaining step is the sending OBS** (21 ms, 16.7 of it
+  the one-tick wait for the GPU copy): see the prototype below.
+
+### Reading the frame back sooner (prototype)
+
+OBS renders a frame at each tick, copies it off the GPU into a staging
+surface, and maps that copy only at the next tick, so as never to wait
+for the GPU; then its video thread hands it to raw outputs. The program
+sender therefore gets each frame 21 ms after its tick at 60 fps.
+
+`cargo xtask smoke` now tries the alternative in real libobs (macOS,
+OpenGL, 1080p60, M5 Pro, a light scene), measured 2026-12-10 over two
+runs of 300 frames each: a main rendered callback
+(`obs_add_main_rendered_callback`) stages the main texture each tick into
+one of three surfaces, and a thread of its own enters the graphics
+context, maps the surface, copies the frame out and leaves, either at
+once or 5 ms after staging. Each frame read back is checked against OBS's
+raw output of the same tick.
+
+| Per frame, p50 / p95 (max) ms | Mapped at once | Mapped 5 ms later |
+|---|---|---|
+| Tick → in memory, against OBS's raw output | **4.2-4.5 / 6.2-6.6** vs 20.6-21.0 | **8.4-8.5 / 9.6-10.3** vs 20.8-20.9 |
+| Same frame as OBS's raw output of that tick | 318 of 318, 318 of 318 | 318 of 318, 319 of 319 |
+| Tick → staged (OBS's own render, both paths) | 3.0-3.1 / 4.1-4.2 | same |
+| Our thread waiting for the graphics context | 1.1-1.2 / 2.0-2.4 (6.8) | 0.0 / 0.0 (0.2) |
+| Map | 0.0 / 0.1 (1.0) | 0.1 / 0.1-0.8 (4.6) |
+| Graphics context held (map, 8 MB copy, unmap) | 0.3 / 0.3 (1.2) | 0.3 / 0.3-1.0 (4.8) |
+| Staging, inside OBS's render | 0.3 / 0.3 (0.64) | 0.3 / 0.3 (0.45) |
+| OBS's average render time (1.8-2.0 ms without) | 2.0-2.2 ms | 1.9 ms |
+| Lagged frames | 0 | 0 |
+
+- **It saves 12-16 ms** of the sending side's 21: the frame is in memory
+  4-9 ms after its tick, depending on when it is mapped.
+- **The frame comes back as the canvas renders it**: 8-bit BGRA at the
+  base (canvas) resolution, not OBS's output format and scaled size (OBS
+  makes the canvas BGRA for every 8-bit output format, and 16-bit float
+  for 10-bit and HDR ones). JPEG encodes it directly, at 1.0 ms p50 for
+  1080p against 0.55 ms from I420 (turbojpeg, this machine), so that part
+  costs 0.5 ms.
+- **The risk is holding OBS's graphics context.** While our thread holds
+  it, OBS's render cannot start; here that was 0.3 ms per frame, once
+  4.8 ms, and never cost a frame. On a gaming PC the GPU is busy with the
+  game, so the copy may not be done when mapped, and the map then waits
+  with the context held. Mapping later in the tick makes that less likely
+  but gives back some of the saving. Not yet measured: Windows (Direct3D
+  11), where most gaming PCs are, Metal, a GPU under a game's load, and
+  OBS's own preview rendering in the same loop.
+
+### Faster Frame Capture (experimental setting)
+
+The readback above is now a setting of the program sender: Tools →
+Teleport RS, Show Advanced, "Faster Frame Capture (experimental)", JPEG
+only, off by default. While a receiver takes video it reads the canvas
+back instead of starting OBS's raw output (`obs::MainReadback`):
+
+- A main rendered callback stages the canvas once per tick, only while
+  the main canvas is the render target (OBS calls it for every canvas's
+  mix), into one of three stage surfaces; a tick with all three still
+  being read is skipped and counted.
+- A thread of its own maps the surface "Read Back After" (2 ms by
+  default) after staging, copies the frame out under the graphics context,
+  leaves it, and pushes the copy stamped with its tick, as OBS stamps a
+  raw output's frame.
+- JPEG codes these frames as YCbCr 4:2:0 with JFIF's matrix (BT.601, full
+  range), not as RGB 4:4:4 like other packed RGB frames, so they cost the
+  same on the wire as OBS's own NV12 output; the sender states that
+  matrix with them, so receivers convert back to the same RGB.
+- It falls back to the raw output, logging why, when the output is scaled
+  from the canvas or the canvas is not 8-bit. If the canvas size changes
+  while it runs (OBS allows a video reset, as no output is active), it
+  reads back the new size.
+- Once a minute, and when it stops, it logs one line: frames read back,
+  tick → frame in memory, waiting for and holding the graphics context,
+  the time it adds to OBS's render, skipped ticks, failed maps, and OBS's
+  own average render time and lagged frames over the same minute.
+
+`cargo xtask smoke` sends the program through each path to a receiver on
+127.0.0.1 (macOS, OpenGL, 1080p60, M5 Pro, an empty canvas), 2026-12-10,
+seven runs:
+
+| Per frame, p50 / p95 | OBS's raw output | Faster Frame Capture |
+|---|---|---|
+| Tick → decoded at the receiver | 20.9-21.9 / 22.9-24.6 ms | **6.2-7.8 / 8.2-8.9 ms** |
+| Sooner, p50 | | 13.7-15.1 ms |
+| Tick → frame in memory (logged) | | 5.9 / 7.0 ms |
+| Graphics context held | | 0.3 / 0.4 ms (max 1.2) |
+| Lagged frames | 0 | 0 |
+
+So a receiver of an OBS sender sees frames about 14 ms sooner, and picks
+its fixed delay lower by about as much (in 5 ms steps). Still to measure:
+Windows (Direct3D 11) on a gaming PC under a game's load, where mapping
+2 ms after staging may find the GPU still busy. The log line shows it:
+"graphics held" well above 1 ms, or lagged frames that come and go with
+the setting, mean the read waits for the GPU while OBS cannot render;
+raising Read Back After trades some of the gain for that.
 
 ## Log
 

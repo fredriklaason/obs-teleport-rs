@@ -236,7 +236,7 @@ for it with a Hello capability, as `VideoPart` is.
 
 | Mode | How frames are taken | Phase |
 |---|---|---|
-| Program | Raw output for JPEG; encoded output (`OBS_OUTPUT_ENCODED`, video only) for hardware codecs. Audio via `obs_add_raw_audio_callback` per mix, so it is independent of the video path and gives multi-track for free | P1 / P5 |
+| Program | Raw output for JPEG, or with Faster Frame Capture the canvas read back (below); encoded output (`OBS_OUTPUT_ENCODED`, video only) for hardware codecs. Audio via `obs_add_raw_audio_callback` per mix, so it is independent of the video path and gives multi-track for free | P1 / P5 |
 | Async filter | `filter_video` / `filter_audio`, as upstream | P1 |
 | Any source, sync included | Filter creates an `obs_view` showing its parent source → `obs_view_add2` video → raw callback or encoder | P6 |
 | Extra canvas (vertical) | `obs_canvas_get_video` for a chosen canvas | P6 |
@@ -252,6 +252,21 @@ program and canvas sender taps the ticked mixes (tracks 1–6) with
 receiver plays one (its choice, else the lowest sent). The taps run while
 any receiver is connected and the video output only while one takes
 video, so audio-only receivers need no video capture.
+
+Faster Frame Capture (experimental, program sender, JPEG) skips the raw
+output, which gets each frame a tick after OBS rendered it, and reads the
+canvas back itself (`obs::MainReadback`): a main rendered callback stages
+the canvas once per tick into one of three stage surfaces, and a thread
+of its own maps it a set time later, copies it out and leaves the graphics
+context before pushing the copy, stamped with its tick. The callback runs
+inside OBS's render holding the graphics context and
+`draw_callbacks_mutex` and takes the readback's state lock, so nothing
+holds that lock while entering graphics or (un)registering. Frames are 8-bit
+BGRA at the canvas size and travel as `PixelFormat::BgrxJfif`: JPEG
+YCbCr 4:2:0 with JFIF's BT.601 full-range matrix, which the sender states
+as their colour. It is used only when the output is not scaled from the
+canvas and the canvas is 8-bit, else the raw output is, with the reason
+logged; it logs its timings once a minute (docs/PERFORMANCE.md).
 
 "Teleport RS Audio Track" is a receiving source with no video
 (`OBS_SOURCE_AUDIO` only): it subscribes to one track and plays that track
@@ -285,6 +300,8 @@ dialog lists echoing sources; each source's status line says so too.
   so padded `linesize` costs nothing. NV12/YUY2/UYVY/YVYU are converted to planar
   in `media::convert`, row by row using `linesize`. BGRA/BGRX/RGBA/BGR3 each
   have their own correct conversion; there is no shared "4 bytes per pixel" path.
+  Packed RGB becomes an RGB-colourspace 4:4:4 JPEG, except `BgrxJfif` (the
+  canvas read back), which becomes YCbCr 4:2:0 with JFIF's matrix.
 - One encode thread per sender and one decode thread per receiver, so frames
   stay in order with no thread to reorder them. The encode thread sends each
   frame as soon as it is encoded, and the decode thread hands each to OBS as
@@ -401,8 +418,9 @@ out darker on the receiver.
   capture clock, as upstream does, but no longer depends on the first packet.
 - **Fixed delay.** A picture source runs unbuffered, and a pacer
   (`engine::pacer`) hands OBS each frame just before the render tick
-  nearest capture + the connection's delay, and stamps the audio with the
-  same delay. The delay is picked once per connection, 1 s in, from how
+  nearest capture + the connection's delay. Audio is stamped with the
+  same delay and handed to OBS as it arrives, which holds it until then.
+  The delay is picked once per connection, 1 s in, from how
   late frames arrive, in 5 ms steps, and shown in the status line.
   Audio-track sources play at the delay of the picture source of the same
   sender. OBS's own buffering anchored on the first frame and grew by a

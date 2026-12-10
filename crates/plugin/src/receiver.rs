@@ -266,7 +266,7 @@ fn publish_delay(key: &str, delay: u64) {
     }
 }
 
-/// Where the pacer hands media: this OBS source.
+/// Where the pacer hands frames: this OBS source.
 struct SourceOutput {
     source: SourceRef,
     video: bool,
@@ -275,17 +275,6 @@ struct SourceOutput {
 impl pacer::Output for SourceOutput {
     fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer) {
         bridge::output_video(self.source, frame, timestamp, color, transfer);
-    }
-
-    fn audio(&self, packet: &pacer::Audio) {
-        bridge::output_audio(
-            self.source,
-            &packet.data,
-            packet.channels,
-            packet.frames,
-            packet.sample_rate,
-            packet.timestamp,
-        );
     }
 
     fn clear(&self) {
@@ -426,21 +415,15 @@ impl FrameSink for Sink {
         let now = obs::os_gettime_ns();
         match self.timed(|timing, basis, interval| timing.audio(now, basis, interval)) {
             None => {}
-            Some(0) => bridge::output_audio(
+            // Handed over now: OBS holds it until its timestamp.
+            Some(delay) => bridge::output_audio(
                 self.source,
                 audio.data,
                 audio.channels,
                 audio.frames,
                 audio.sample_rate,
-                audio.timestamp_ns,
+                audio.timestamp_ns + delay,
             ),
-            Some(delay) => self.pacer.audio(pacer::Audio {
-                timestamp: audio.timestamp_ns + delay,
-                sample_rate: audio.sample_rate,
-                channels: audio.channels,
-                frames: audio.frames,
-                data: audio.data.to_vec(),
-            }),
         }
     }
 

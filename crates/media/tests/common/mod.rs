@@ -184,7 +184,7 @@ fn fill_row(
                 px[v] = cr(k, y, cw2, h);
             }
         }
-        (Rgba | Bgra | Bgrx | Bgr3, 0) => {
+        (Rgba | Bgra | Bgrx | BgrxJfif | Bgr3, 0) => {
             let (size, [r, g, b]) = match format {
                 Rgba => (4, [0, 1, 2]),
                 Bgr3 => (3, [2, 1, 0]),
@@ -236,6 +236,7 @@ pub fn decoded_format(format: PixelFormat) -> PixelFormat {
         I422 | Yuy2 | Uyvy | Yvyu | I42a => I422,
         I444 | Yuva => I444,
         Rgba | Bgra | Bgrx | Bgr3 => Bgrx,
+        BgrxJfif => I420,
         Y800 => Y800,
         P010 | I010 => unreachable!("{format:?} is not a JPEG format"),
     }
@@ -247,6 +248,9 @@ pub fn expected_samples(source: &Source) -> Vec<u8> {
     let (w, h) = (source.width as usize, source.height as usize);
     let target = decoded_format(source.format);
     let mut out = Vec::new();
+    if source.format == PixelFormat::BgrxJfif {
+        return jfif_samples(w, h);
+    }
     if target == PixelFormat::Bgrx {
         for y in 0..h {
             for x in 0..w {
@@ -270,6 +274,38 @@ pub fn expected_samples(source: &Source) -> Vec<u8> {
         for y in 0..ch {
             for x in 0..cw {
                 out.push(chroma(x, y, cw, ch));
+            }
+        }
+    }
+    out
+}
+
+/// The I420 samples JFIF's BT.601 full-range matrix makes of the source's
+/// RGB: Y per pixel, then Cb and Cr averaged over each 2×2 block.
+fn jfif_samples(w: usize, h: usize) -> Vec<u8> {
+    let ycc = |x: usize, y: usize| {
+        let [r, g, b] = rgb(x, y, w, h).map(f64::from);
+        [
+            0.299 * r + 0.587 * g + 0.114 * b,
+            128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b,
+            128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b,
+        ]
+    };
+    let byte = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    let mut out: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| byte(ycc(x, y)[0]))
+        .collect();
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    for component in [1, 2] {
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let block: Vec<f64> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|&(dx, dy)| ((2 * cx + dx).min(w - 1), (2 * cy + dy).min(h - 1)))
+                    .map(|(x, y)| ycc(x, y)[component])
+                    .collect();
+                out.push(byte(block.iter().sum::<f64>() / 4.0));
             }
         }
     }

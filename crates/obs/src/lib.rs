@@ -19,6 +19,7 @@ mod module;
 mod newer;
 mod output;
 mod properties;
+mod readback;
 mod signal;
 mod source;
 mod sources;
@@ -40,6 +41,7 @@ pub use log::{Level, log};
 pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
 pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
 pub use properties::{InfoKind, Properties, PropertiesView, Property, PropertyView, TextKind};
+pub use readback::{MainReadback, ReadbackFrame, jfif_color, main_texture_size};
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{
     InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,

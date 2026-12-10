@@ -5,15 +5,20 @@
 //! encoded output for H.264/HEVC, and raw taps on the chosen audio mixes. An
 //! output captures only while its route has a receiver; while it captures,
 //! OBS locks its output settings (the dialog's warning says so).
+//!
+//! The program route can instead read JPEG's frames straight from the
+//! canvas, a tick sooner ([`obs::MainReadback`], "Faster Frame Capture"),
+//! falling back to the raw output where that cannot work.
 
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
 
 use engine::SenderConfig;
 use engine::proto::{Codec, VideoInfo};
 use obs::{
-    CanvasHandle, DataRef, EncodedOutput, InfoKind, Level, OutputHandle, OutputRef, Packet,
-    Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat, VideoFrame,
+    CanvasHandle, DataRef, EncodedOutput, InfoKind, Level, MainReadback, OutputHandle, OutputRef,
+    Packet, Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat, VideoFrame,
     VideoRef,
 };
 
@@ -33,6 +38,11 @@ const TRACKS: [&CStr; 6] = [
     c"track-1", c"track-2", c"track-3", c"track-4", c"track-5", c"track-6",
 ];
 const CANVASES: &CStr = c"canvases";
+/// "Faster Frame Capture": read the program's JPEG frames from the canvas.
+pub const FAST_CAPTURE: &CStr = c"fast-capture";
+/// How long after staging a frame to read it back, in ms.
+pub const FAST_CAPTURE_AFTER: &CStr = c"fast-capture-after-ms";
+const DEFAULT_FAST_CAPTURE_AFTER_MS: i64 = 2;
 /// Route key and output name of the main canvas.
 const PROGRAM: &str = "program";
 
@@ -76,11 +86,23 @@ struct Route {
     raw_capturing: Arc<Mutex<bool>>,
     encoded_capturing: Arc<Mutex<bool>>,
     sender: Slot,
+    /// How video is captured, and the readback while one runs.
+    video: Mutex<Video>,
     /// What the encoded output encodes with on its next start.
     encoding: Mutex<Option<Encoding>>,
     /// The encoded stream's description, from its last start.
     stream: Mutex<Option<VideoInfo>>,
     audio: Mutex<Vec<RawAudioTap>>,
+}
+
+/// What a route's video capture should be, and the readback if it runs.
+struct Video {
+    /// A receiver takes video.
+    on: bool,
+    codec: Codec,
+    /// Read JPEG's frames from the canvas this long after staging them.
+    fast: Option<Duration>,
+    readback: Option<MainReadback>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,6 +126,12 @@ impl Route {
             raw_capturing: Arc::new(Mutex::new(false)),
             encoded_capturing: Arc::new(Mutex::new(false)),
             sender: Slot::new(),
+            video: Mutex::new(Video {
+                on: false,
+                codec: Codec::Jpeg,
+                fast: None,
+                readback: None,
+            }),
             encoding: Mutex::new(None),
             stream: Mutex::new(None),
             audio: Mutex::new(Vec::new()),
@@ -112,15 +140,21 @@ impl Route {
 
     /// The canvas's current video, or OBS's main video; `None` once closed.
     /// Read it before each start: a video reset replaces it.
-    fn video(&self) -> Option<VideoRef> {
+    fn video_ref(&self) -> Option<VideoRef> {
         match lock(&self.parts).as_ref()?.canvas.as_ref() {
             Some(canvas) => canvas.video(),
             None => VideoRef::main(),
         }
     }
 
-    /// Starts, restarts or stops the sender; `None` stops.
-    fn apply(self: &Arc<Self>, config: Option<SenderConfig>, encoding: Option<Encoding>) {
+    /// Starts, restarts or stops the sender; `None` stops. `fast` reads
+    /// JPEG's frames from the canvas instead of the raw output.
+    fn apply(
+        self: &Arc<Self>,
+        config: Option<SenderConfig>,
+        encoding: Option<Encoding>,
+        fast: Option<Duration>,
+    ) {
         let codec = config.as_ref().map_or(Codec::Jpeg, |c| c.codec);
         // A new encoder or bitrate needs the output restarted: drop the
         // receivers, which reconnect to the restarted sender.
@@ -133,19 +167,16 @@ impl Route {
         if changed {
             self.stop();
         }
-        let ((output, capturing), (idle, idle_capturing)) = if codec == Codec::Jpeg {
-            (
-                (self.raw, self.raw_capturing.clone()),
-                (self.encoded, &self.encoded_capturing),
-            )
-        } else {
-            (
-                (self.encoded, self.encoded_capturing.clone()),
-                (self.raw, &self.raw_capturing),
-            )
-        };
-        capture(&self.key, idle, idle_capturing, false);
-        let key = self.key.clone();
+        // A Faster Frame Capture change switches capture at once if a
+        // receiver takes video. A new codec restarts the sender, which
+        // reports its receivers again: until then, nothing captures.
+        self.capture_video(|video| {
+            if video.codec != codec {
+                video.on = false;
+            }
+            video.codec = codec;
+            video.fast = fast;
+        });
         let tracks = config.as_ref().map_or(0, |c| c.audio_tracks);
         let route = Arc::downgrade(self);
         // A stopped sender reports no receivers before the next one starts,
@@ -153,8 +184,8 @@ impl Route {
         // receiver connects. Video runs for receivers that take it, the
         // audio taps for any receiver: an audio-only one needs no video.
         self.sender.set(config, move |receivers| {
-            capture(&key, output, &capturing, receivers.video > 0);
             if let Some(route) = route.upgrade() {
+                route.capture_video(|video| video.on = receivers.video > 0);
                 if receivers.all > 0 {
                     route.start_audio(tracks);
                 } else {
@@ -164,17 +195,91 @@ impl Route {
         });
     }
 
-    fn stop(&self) {
+    fn stop(self: &Arc<Self>) {
         self.sender.set(None, |_| {});
-        capture(&self.key, self.raw, &self.raw_capturing, false);
-        capture(&self.key, self.encoded, &self.encoded_capturing, false);
+        self.capture_video(|video| video.on = false);
         self.stop_audio();
+    }
+
+    /// Changes what video capture should be, then makes it so: the codec's
+    /// output while a receiver takes video, or for JPEG with `fast` the
+    /// canvas read back, falling back to the raw output where that cannot
+    /// work. Held across the change, so receiver counts and settings
+    /// changes cannot interleave.
+    fn capture_video(self: &Arc<Self>, change: impl FnOnce(&mut Video)) {
+        let mut video = lock(&self.video);
+        change(&mut video);
+        let jpeg = video.codec == Codec::Jpeg;
+        let readback = video.on && jpeg && video.fast.is_some();
+        if !readback {
+            // Joins its thread, which may be pushing a frame: nothing it
+            // pushes through waits on this lock.
+            video.readback = None;
+        }
+        let mut raw = video.on && jpeg && !readback;
+        if readback && video.readback.is_none() {
+            capture(&self.key, self.raw, &self.raw_capturing, false);
+            let after = video.fast.unwrap_or_default();
+            match self.start_readback(after) {
+                Ok(started) => {
+                    obs::log!(
+                        Level::Info,
+                        "{}: faster frame capture on, reading back {} ms after staging",
+                        self.key,
+                        after.as_millis()
+                    );
+                    video.readback = Some(started);
+                }
+                Err(why) => {
+                    obs::log!(
+                        Level::Warning,
+                        "{}: faster frame capture is unavailable ({why}); using OBS's raw output",
+                        self.key
+                    );
+                    raw = true;
+                }
+            }
+        }
+        capture(&self.key, self.raw, &self.raw_capturing, raw);
+        capture(
+            &self.key,
+            self.encoded,
+            &self.encoded_capturing,
+            video.on && !jpeg,
+        );
+    }
+
+    /// Reads the canvas back for JPEG, if it is the size OBS outputs (an
+    /// output scaled from the canvas would need the scaling too).
+    fn start_readback(self: &Arc<Self>, after: Duration) -> Result<MainReadback, String> {
+        let info = self
+            .video_ref()
+            .and_then(|video| video.info())
+            .ok_or("OBS has no video")?;
+        let (width, height) = obs::main_texture_size()?;
+        if (width, height) != (info.width, info.height) {
+            return Err(format!(
+                "the {width}x{height} canvas is scaled to {}x{} for output; set Settings → Video → Output (Scaled) Resolution to the Base (Canvas) Resolution",
+                info.width, info.height
+            ));
+        }
+        let color = obs::jfif_color().ok_or("no JFIF colour parameters")?;
+        let color = bridge::color_info(&color);
+        let route = Arc::downgrade(self);
+        MainReadback::start(&self.key, after, move |frame| {
+            if let Some(route) = route.upgrade() {
+                route
+                    .sender
+                    .with(|s| sender::push_readback(s, frame, &color));
+            }
+        })
+        .ok_or_else(|| "its thread could not start".to_owned())
     }
 
     /// Stops and releases the outputs, then the canvas, on this thread.
     /// After this the route only drops plain memory, wherever its last
     /// `Arc` goes.
-    fn close(&self) {
+    fn close(self: &Arc<Self>) {
         self.stop();
         let parts = lock(&self.parts).take();
         drop(parts);
@@ -260,6 +365,10 @@ pub fn apply(settings: DataRef<'_>) {
         .then(|| sender::sender_config(settings, codec, true, tracks))
         .flatten();
     let encoding = encoding::encoding(settings);
+    let fast = settings.bool(FAST_CAPTURE).then(|| {
+        let ms = settings.int(FAST_CAPTURE_AFTER).clamp(0, 16);
+        Duration::from_millis(ms as u64)
+    });
 
     let mut wanted: Vec<(String, Option<CanvasHandle>, Option<SenderConfig>)> =
         vec![(PROGRAM.to_owned(), None, base.clone())];
@@ -311,7 +420,9 @@ pub fn apply(settings: DataRef<'_>) {
             }
         };
         let encoding = encoding.clone().filter(|_| config.is_some());
-        route.apply(config, encoding);
+        // The canvas read back is the main one: the program route's.
+        let fast = fast.filter(|_| key == PROGRAM);
+        route.apply(config, encoding, fast);
     }
 }
 
@@ -397,7 +508,7 @@ impl RawOutput for RawCanvasOutput {
         };
         // On every start: a video reset (resolution change, canvas reset)
         // frees the video this output was given before.
-        let Some(video) = route.video() else {
+        let Some(video) = route.video_ref() else {
             return false;
         };
         self.output.set_video(video);
@@ -463,7 +574,7 @@ impl EncodedOutput for EncodedCanvasOutput {
         let Some(encoding) = lock(&route.encoding).clone() else {
             return false;
         };
-        let Some(video) = route.video() else {
+        let Some(video) = route.video_ref() else {
             return false;
         };
         let Some(info) = encoding::start_encoder(self.output, &encoding, video) else {
@@ -522,6 +633,8 @@ impl SettingsSource for SettingsDialog {
         sender::sender_defaults(settings);
         encoding::defaults(settings);
         settings.set_default_bool(TRACKS[0], true);
+        settings.set_default_bool(FAST_CAPTURE, false);
+        settings.set_default_int(FAST_CAPTURE_AFTER, DEFAULT_FAST_CAPTURE_AFTER_MS);
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
@@ -553,6 +666,20 @@ impl SettingsSource for SettingsDialog {
         }
         sender::sender_properties(props);
         encoding::properties(props);
+        props
+            .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
+            .long_description(
+                "JPEG only. Reads each frame straight from the canvas, about one frame (17 ms at 60 fps) sooner than OBS hands it to outputs. Needs the Output (Scaled) Resolution equal to the Base (Canvas) Resolution and an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
+            )
+            .on_modified(|_, props, settings| {
+                encoding::show_codec_settings(props, settings);
+                true
+            });
+        props
+            .add_int(FAST_CAPTURE_AFTER, "Read Back After (ms)", 0, 16, 1)
+            .long_description(
+                "How long after OBS draws a frame to read it back. Reading too soon can make OBS wait for the GPU: if the log shows 'graphics held' above 1 ms or frames lagged, raise this.",
+            );
         for (i, key) in TRACKS.iter().enumerate() {
             let property = props.add_bool(key, &format!("Send Audio Track {}", i + 1));
             if i == 0 {

@@ -995,6 +995,208 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         ))
     }
 
+    /// Sends the program as JPEG through OBS's raw output, then with Faster
+    /// Frame Capture, to a video receiver on 127.0.0.1: both must deliver
+    /// 1920x1080 frames on OBS's tick grid, the readback about a tick sooner
+    /// after its tick, and log that it ran and its timings when stopped.
+    ///
+    /// # Safety
+    /// As [`program_audio_only`], with OBS's video set up at 1920x1080 for
+    /// both base and output.
+    #[cfg(target_os = "macos")]
+    unsafe fn program_fast_capture(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat};
+        use engine::proto::{ColorInfo, Transfer};
+        use engine::{AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  faster frame capture";
+        const FRAMES: usize = 150;
+        const SETTLE: usize = 30;
+        type Gettime = unsafe extern "C" fn() -> u64;
+        type Interval = unsafe extern "C" fn() -> u64;
+        static GETTIME: OnceLock<Gettime> = OnceLock::new();
+        // SAFETY: the symbols' signatures in the OBS 32 headers.
+        let interval: Interval = unsafe {
+            let _ = GETTIME.set(func(lib, b"os_gettime_ns")?);
+            func(lib, b"obs_get_frame_interval_ns")?
+        };
+        fn now() -> u64 {
+            // SAFETY: os_gettime_ns, set above.
+            unsafe { GETTIME.get().expect("set first")() }
+        }
+        // SAFETY: libobs is running.
+        let tick = unsafe { interval() };
+
+        /// Arrival − frame timestamp, timestamp, format, width, height.
+        type Seen = (u64, u64, Option<PixelFormat>, u32, u32);
+        #[derive(Default)]
+        struct Frames(Mutex<Vec<Seen>>);
+        impl FrameSink for Frames {
+            fn video(&self, frame: &FrameRef<'_>, ts: u64, _: &ColorInfo, _: Transfer) {
+                let late = now().saturating_sub(ts);
+                self.0.lock().unwrap().push((
+                    late,
+                    ts,
+                    Some(frame.format()),
+                    frame.width(),
+                    frame.height(),
+                ));
+            }
+            fn audio(&self, _: &AudioFrame<'_>) {}
+            fn clear(&self) {}
+            fn status(&self, _: &Status) {}
+        }
+
+        let mut lines = Vec::new();
+        let mut medians = Vec::new();
+        for fast in [false, true] {
+            let what = if fast {
+                "faster frame capture"
+            } else {
+                "OBS's raw output"
+            };
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .and_then(|l| l.local_addr())
+                .map_err(|e| format!("no free port: {e}"))?
+                .port();
+            let from = obslog::len();
+            // SAFETY: libobs is running; every pointer passed is one libobs
+            // just returned and has not released.
+            let (program, settings) = unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_bool)(settings, c"enabled".as_ptr(), true);
+                (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+                (api.data_set_bool)(settings, c"track-1".as_ptr(), false);
+                (api.data_set_bool)(settings, c"fast-capture".as_ptr(), fast);
+                (api.data_set_int)(settings, c"fast-capture-after-ms".as_ptr(), 2);
+                let program = (api.create_private)(
+                    c"obs-teleport-rs-settings".as_ptr(),
+                    c"smoke fast capture program".as_ptr(),
+                    settings,
+                );
+                if program.is_null() {
+                    (api.data_release)(settings);
+                    return Err("could not create the program settings source".into());
+                }
+                (api.source_update)(program, settings);
+                (program, settings)
+            };
+            let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+            let frames = Arc::new(Frames::default());
+            let received = Receiver::start(
+                ReceiverConfig {
+                    id: "smoke-fast-capture".into(),
+                    name: "smoke fast capture".into(),
+                    target: Target::Manual(format!("127.0.0.1:{port}")),
+                    bind: None,
+                    pairing: None,
+                    video: true,
+                    audio: engine::AudioWanted::None,
+                    hold: Duration::ZERO,
+                },
+                frames.clone(),
+                discovery,
+            )
+            .map(|receiver| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while frames.0.lock().unwrap().len() < FRAMES && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(receiver);
+            })
+            .map_err(|e| format!("{what}: receiver: {e}"));
+            // SAFETY: as above; turning the sender off stops the capture.
+            unsafe {
+                (api.data_set_bool)(settings, c"enabled".as_ptr(), false);
+                (api.source_update)(program, settings);
+                (api.data_release)(settings);
+                (api.source_release)(program);
+            }
+            received?;
+            let log = obslog::since(from);
+            let warnings: Vec<&String> = log
+                .iter()
+                .filter(|(level, l)| *level <= obslog::WARNING && l.contains("obs-teleport-rs"))
+                .map(|(_, l)| l)
+                .collect();
+            let frames = std::mem::take(&mut *frames.0.lock().unwrap());
+            if frames.len() < FRAMES || !warnings.is_empty() {
+                return Err(format!(
+                    "{NAME}, {what}: {} frames, warnings {warnings:?}",
+                    frames.len()
+                ));
+            }
+            let measured = &frames[SETTLE..];
+            if let Some(bad) = measured
+                .iter()
+                .find(|f| (f.3, f.4) != (1920, 1080) || f.2 != Some(PixelFormat::I420))
+            {
+                return Err(format!(
+                    "{NAME}, {what}: a {}x{} {:?} frame, expected 1920x1080 I420",
+                    bad.3, bad.4, bad.2
+                ));
+            }
+            // Stamped with its tick: consecutive frames a whole number of
+            // ticks apart. The receiver maps timestamps to its own clock
+            // through an estimate that corrects itself by microseconds now
+            // and then; a frame stamped when staged or read would be off by
+            // a millisecond or more.
+            const SLACK_NS: u64 = 250_000;
+            if let Some(pair) = measured.windows(2).find(|w| {
+                let r = w[1].1.abs_diff(w[0].1) % tick;
+                r.min(tick - r) > SLACK_NS
+            }) {
+                return Err(format!(
+                    "{NAME}, {what}: frames at {} and {} are not a whole number of {tick} ns ticks apart",
+                    pair[0].1, pair[1].1
+                ));
+            }
+            let mut late: Vec<u64> = measured.iter().map(|f| f.0).collect();
+            late.sort_unstable();
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let (p50, p95) = (late[late.len() / 2], late[late.len() * 95 / 100]);
+            medians.push(p50);
+            lines.push(format!(
+                "{what}: frames arrive {:.1} / {:.1} ms (p50 / p95) after their tick",
+                ms(p50),
+                ms(p95)
+            ));
+            if fast {
+                let on = log
+                    .iter()
+                    .any(|(_, l)| l.contains("faster frame capture on"));
+                let Some((_, timings)) = log
+                    .iter()
+                    .find(|(_, l)| l.contains("faster frame capture (stopped)"))
+                else {
+                    return Err(format!("{NAME}: no timing line logged when it stopped"));
+                };
+                if !on {
+                    return Err(format!("{NAME}: never said it was on"));
+                }
+                let timings = timings
+                    .split_once(": faster")
+                    .map_or(timings.as_str(), |(_, t)| t);
+                lines.push(format!("logged: faster{timings}"));
+            }
+        }
+        let gained = medians[0] as f64 - medians[1] as f64;
+        if gained < tick as f64 / 2.0 {
+            return Err(format!(
+                "{NAME}: only {:.1} ms sooner than OBS's raw output; {}",
+                gained / 1e6,
+                lines.join("; ")
+            ));
+        }
+        Ok(format!(
+            "{NAME}: {:.1} ms sooner than OBS's raw output\n    {}",
+            gained / 1e6,
+            lines.join("\n    ")
+        ))
+    }
+
     /// The echo check and the Play Only on This PC box. An audio-track
     /// source receives from a tone sender on 127.0.0.1 while the program
     /// sender sends track 1 to a receiver on 127.0.0.1: the source's audio
@@ -1609,10 +1811,214 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         };
         let ms = |ns: i64| ns as f64 / 1e6;
 
+        // Readback prototype (docs/PERFORMANCE.md "Reading the frame back
+        // sooner"): OBS hands raw outputs a frame one tick after rendering
+        // it, mapping its GPU copy only then. Here a rendered callback
+        // stages the main texture each tick, and a thread of its own maps
+        // it a set time later, copies it and checks it against OBS's raw
+        // output of the same tick.
+        #[derive(Clone, Copy)]
+        struct Gs {
+            main_texture: unsafe extern "C" fn() -> *mut c_void,
+            width: unsafe extern "C" fn(*const c_void) -> u32,
+            height: unsafe extern "C" fn(*const c_void) -> u32,
+            format: unsafe extern "C" fn(*const c_void) -> u32,
+            create: unsafe extern "C" fn(u32, u32, u32) -> *mut c_void,
+            destroy: unsafe extern "C" fn(*mut c_void),
+            stage: unsafe extern "C" fn(*mut c_void, *mut c_void),
+            map: unsafe extern "C" fn(*mut c_void, *mut *mut u8, *mut u32) -> bool,
+            unmap: unsafe extern "C" fn(*mut c_void),
+            enter: unsafe extern "C" fn(),
+            leave: unsafe extern "C" fn(),
+            frame_time: unsafe extern "C" fn() -> u64,
+        }
+        static GS: OnceLock<Gs> = OnceLock::new();
+        // SAFETY: each is the symbol's signature in the OBS 32 headers
+        // (enums as u32).
+        let gs = unsafe {
+            Gs {
+                main_texture: func(lib, b"obs_get_main_texture")?,
+                width: func(lib, b"gs_texture_get_width")?,
+                height: func(lib, b"gs_texture_get_height")?,
+                format: func(lib, b"gs_texture_get_color_format")?,
+                create: func(lib, b"gs_stagesurface_create")?,
+                destroy: func(lib, b"gs_stagesurface_destroy")?,
+                stage: func(lib, b"gs_stage_texture")?,
+                map: func(lib, b"gs_stagesurface_map")?,
+                unmap: func(lib, b"gs_stagesurface_unmap")?,
+                enter: func(lib, b"obs_enter_graphics")?,
+                leave: func(lib, b"obs_leave_graphics")?,
+                frame_time: func(lib, b"obs_get_video_frame_time")?,
+            }
+        };
+        let _ = GS.set(gs);
+        type Rendered = unsafe extern "C" fn(*mut c_void);
+        type RenderedCallback = unsafe extern "C" fn(Rendered, *mut c_void);
+        type Counter = unsafe extern "C" fn() -> u32;
+        type AverageFrameTime = unsafe extern "C" fn() -> u64;
+        // SAFETY: as above.
+        let (add_rendered, remove_rendered, lagged_frames, average_frame_time): (
+            RenderedCallback,
+            RenderedCallback,
+            Counter,
+            AverageFrameTime,
+        ) = unsafe {
+            (
+                func(lib, b"obs_add_main_rendered_callback")?,
+                func(lib, b"obs_remove_main_rendered_callback")?,
+                func(lib, b"obs_get_lagged_frames")?,
+                func(lib, b"obs_get_average_frame_time_ns")?,
+            )
+        };
+        const SURFACES: usize = 3;
+        /// One frame read back: its tick, when it was staged, how long the
+        /// thread waited for the graphics context and for the map, how long
+        /// it held the context, when the copy was done, and its centre
+        /// pixel's green.
+        #[derive(Clone, Copy)]
+        struct ReadBack {
+            tick: u64,
+            staged: u64,
+            wait: u64,
+            map: u64,
+            held: u64,
+            done: u64,
+            green: u8,
+        }
+        #[derive(Default)]
+        struct RbState {
+            surfaces: Vec<usize>,
+            size: (u32, u32),
+            format: u32,
+            next: usize,
+            busy: [bool; SURFACES],
+            pending: std::collections::VecDeque<(u64, u64, usize)>,
+            done: Vec<ReadBack>,
+            /// Time the rendered callback took in OBS's render.
+            staging: Vec<u64>,
+            skipped: u32,
+            stop: bool,
+        }
+        #[derive(Default)]
+        struct Rb {
+            state: Mutex<RbState>,
+            wake: std::sync::Condvar,
+        }
+        unsafe extern "C" fn on_rendered(param: *mut c_void) {
+            // SAFETY: OBS's graphics thread inside its render, graphics
+            // context entered; `param` is the `Rb` registered below, alive
+            // until removed.
+            unsafe {
+                let rb = &*(param as *const Rb);
+                let gs = GS.get().expect("set first");
+                let begin = obs_now();
+                let texture = (gs.main_texture)();
+                if texture.is_null() {
+                    return;
+                }
+                let mut state = rb.state.lock().unwrap();
+                if state.surfaces.is_empty() {
+                    let (w, h, f) = (
+                        (gs.width)(texture),
+                        (gs.height)(texture),
+                        (gs.format)(texture),
+                    );
+                    state.size = (w, h);
+                    state.format = f;
+                    state.surfaces = (0..SURFACES)
+                        .map(|_| (gs.create)(w, h, f) as usize)
+                        .collect();
+                }
+                let i = state.next;
+                if state.busy[i] {
+                    state.skipped += 1;
+                    return;
+                }
+                (gs.stage)(state.surfaces[i] as *mut c_void, texture);
+                state.busy[i] = true;
+                state.next = (i + 1) % SURFACES;
+                let tick = (gs.frame_time)();
+                let now = obs_now();
+                state.pending.push_back((tick, now, i));
+                state.staging.push(now - begin);
+                rb.wake.notify_one();
+            }
+        }
+        let mapper = |rb: Arc<Rb>, map_after: u64| {
+            std::thread::spawn(move || {
+                let gs = *GS.get().expect("set first");
+                let mut copy = Vec::new();
+                loop {
+                    let mut state = rb.state.lock().unwrap();
+                    while state.pending.is_empty() && !state.stop {
+                        state = rb.wake.wait(state).unwrap();
+                    }
+                    if state.stop {
+                        return;
+                    }
+                    let (tick, staged, i) = state.pending.pop_front().expect("pending");
+                    let (surface, (w, h), format) =
+                        (state.surfaces[i] as *mut c_void, state.size, state.format);
+                    drop(state);
+                    while obs_now() < staged + map_after {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    let asked = obs_now();
+                    // SAFETY: the surface lives until the run's end, and is
+                    // only staged again once `busy` is cleared below.
+                    let (entered, mapped, green) = unsafe {
+                        (gs.enter)();
+                        let entered = obs_now();
+                        let (mut data, mut linesize) = (std::ptr::null_mut(), 0u32);
+                        let ok = (gs.map)(surface, &mut data, &mut linesize);
+                        let mapped = obs_now();
+                        let mut green = 0;
+                        if ok {
+                            let row = w as usize * 4;
+                            copy.resize(row * h as usize, 0);
+                            for y in 0..h as usize {
+                                std::ptr::copy_nonoverlapping(
+                                    data.add(y * linesize as usize),
+                                    copy.as_mut_ptr().add(y * row),
+                                    row,
+                                );
+                            }
+                            // RGBA or BGRA: green is byte 1 either way.
+                            let _ = format;
+                            green = copy[(h as usize / 2) * row + (w as usize / 2) * 4 + 1];
+                            (gs.unmap)(surface);
+                        }
+                        (gs.leave)();
+                        (entered, mapped, green)
+                    };
+                    let done = obs_now();
+                    let mut state = rb.state.lock().unwrap();
+                    state.busy[i] = false;
+                    state.done.push(ReadBack {
+                        tick,
+                        staged,
+                        wait: entered - asked,
+                        map: mapped - entered,
+                        held: done - entered,
+                        done,
+                        green,
+                    });
+                }
+            })
+        };
+
         let mut lines = Vec::new();
         // Unbuffered first: OBS's audio mix keeps state from one source to
-        // the next, and a delayed source before it shifts its sound.
-        for unbuffered in [true, false] {
+        // the next, and a delayed source before it shifts its sound. The
+        // last two runs add the readback prototype, mapping at once and
+        // 5 ms after staging.
+        let runs: [(bool, Option<u64>); 4] = [
+            (true, None),
+            (false, None),
+            (false, Some(0)),
+            (false, Some(5_000_000)),
+        ];
+        for (unbuffered, map_after) in runs {
             let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
             let sender = Sender::start(
                 SenderConfig {
@@ -1665,8 +2071,12 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 source
             };
 
-            // Connect, settle the clocks, then measure.
-            let push = |i: usize| {
+            // Connect, settle the clocks, then measure, on one schedule
+            // stamped on its grid as OBS stamps frames, so the audio stays
+            // sample-continuous with its timestamps, as a real sender's
+            // does: OBS plays audio continuously and ignores timestamp
+            // jumps under 70 ms.
+            let push = |i: usize, at: u64| {
                 let planes = [
                     Plane {
                         data: &lumas[i % LEVELS],
@@ -1683,34 +2093,78 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 ];
                 let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
                     .expect("valid frame");
-                let at = engine::clock::now();
                 sender.push_video(&frame, at, &color);
                 let sound = &audio_planes[i % LEVELS];
                 sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, at);
                 at
             };
-            let start = Instant::now();
+            let mut lagged_at_start = 0;
+            let rb = Arc::new(Rb::default());
+            let rb_param = Arc::as_ptr(&rb).cast_mut().cast::<c_void>();
+            let rb_thread = map_after.map(|after| {
+                // SAFETY: `rb` outlives the callback, removed below.
+                unsafe { add_rendered(on_rendered, rb_param) };
+                mapper(rb.clone(), after)
+            });
+            const WARM_UP: usize = 120;
+            const _: () = assert!(
+                WARM_UP.is_multiple_of(LEVELS),
+                "levels count from the first measured push"
+            );
             let interval = Duration::from_nanos(16_666_667);
-            for i in 0..120 {
-                std::thread::sleep(
-                    (start + interval * i as u32).saturating_duration_since(Instant::now()),
-                );
-                push(i);
-            }
-            shown.lock().unwrap().clear();
-            heard.lock().unwrap().1.clear();
-            handoffs.0.lock().unwrap().clear();
             // An odd phase against OBS's ticks, as a real sender has.
             std::thread::sleep(Duration::from_micros(4_321));
-            let start = Instant::now();
+            let (start, base) = (Instant::now(), engine::clock::now());
             let mut pushed = Vec::with_capacity(FRAMES);
-            for i in 0..FRAMES {
+            for i in 0..WARM_UP + FRAMES {
+                if i == WARM_UP {
+                    shown.lock().unwrap().clear();
+                    heard.lock().unwrap().1.clear();
+                    handoffs.0.lock().unwrap().clear();
+                    let mut state = rb.state.lock().unwrap();
+                    state.done.clear();
+                    state.staging.clear();
+                    state.skipped = 0;
+                    drop(state);
+                    // SAFETY: libobs is running.
+                    lagged_at_start = unsafe { lagged_frames() };
+                }
+                // Sleeps, then spins the last 2 ms: macOS oversleeps by a
+                // millisecond or two, which a real sender's frames do not.
+                let when = start + interval * i as u32;
                 std::thread::sleep(
-                    (start + interval * i as u32).saturating_duration_since(Instant::now()),
+                    when.saturating_duration_since(Instant::now() + Duration::from_millis(2)),
                 );
-                pushed.push(push(i));
+                while Instant::now() < when {
+                    std::hint::spin_loop();
+                }
+                let at = base + interval.as_nanos() as u64 * i as u64;
+                push(i, at);
+                if i >= WARM_UP {
+                    pushed.push(at);
+                }
             }
             std::thread::sleep(Duration::from_millis(300));
+            // SAFETY: libobs is running.
+            let (lagged, frame_time) =
+                unsafe { (lagged_frames() - lagged_at_start, average_frame_time()) };
+            if let Some(thread) = rb_thread {
+                // SAFETY: registered above with the same pair.
+                unsafe { remove_rendered(on_rendered, rb_param) };
+                rb.state.lock().unwrap().stop = true;
+                rb.wake.notify_one();
+                let _ = thread.join();
+                let state = rb.state.lock().unwrap();
+                // SAFETY: the surfaces were created by libobs and nothing
+                // uses them any more.
+                unsafe {
+                    (gs.enter)();
+                    for &surface in &state.surfaces {
+                        (gs.destroy)(surface as *mut c_void);
+                    }
+                    (gs.leave)();
+                }
+            }
             // SAFETY: as above; the output channel lets go of the source.
             unsafe {
                 set_output_source(0, std::ptr::null_mut());
@@ -1788,6 +2242,58 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     _ => None,
                 })
                 .collect();
+            let max = |v: &[f64]| v.iter().copied().fold(0.0f64, f64::max);
+            let state = rb.state.lock().unwrap();
+            if let Some(after) = map_after {
+                let done = &state.done;
+                let raw: std::collections::HashMap<u64, u8> =
+                    records.iter().map(|&(_, tick, y)| (tick, y)).collect();
+                let compared: Vec<bool> = done
+                    .iter()
+                    .filter_map(|r| {
+                        raw.get(&r.tick).map(|&y| {
+                            // OBS's RGB of a grey Y, and the raw output's Y of it.
+                            let estimate = 16.0 + f64::from(r.green) * 219.0 / 255.0;
+                            (estimate - f64::from(y)).abs() <= 2.5
+                        })
+                    })
+                    .collect();
+                let of = |f: &dyn Fn(&ReadBack) -> u64| -> Vec<f64> {
+                    done.iter().map(|r| ms(f(r) as i64)).collect()
+                };
+                let in_memory = of(&|r| r.done - r.tick);
+                let waits = of(&|r| r.wait);
+                let maps = of(&|r| r.map);
+                let held = of(&|r| r.held);
+                let staged = of(&|r| r.staged - r.tick);
+                let staging: Vec<f64> = state.staging.iter().map(|&n| ms(n as i64)).collect();
+                lines.push(format!(
+                    "  readback prototype, mapped {} ms after staging: {} frames read, {} skipped, {}/{} the same as OBS's raw output of that tick; p50 / p95 (max) ms: tick → staged {}, tick → frame in memory {} vs tick → raw output {}, waiting for the graphics context {} ({:.1}), map {} ({:.1}), context held {} ({:.1}), staging in OBS's render {} ({:.2}); OBS average render {:.2} ms, {lagged} lagged frames",
+                    ms(after as i64),
+                    done.len(),
+                    state.skipped,
+                    compared.iter().filter(|&&same| same).count(),
+                    compared.len(),
+                    pct(staged),
+                    pct(in_memory),
+                    pct(readback.clone()),
+                    pct(waits.clone()),
+                    max(&waits),
+                    pct(maps.clone()),
+                    max(&maps),
+                    pct(held.clone()),
+                    max(&held),
+                    pct(staging.clone()),
+                    max(&staging),
+                    frame_time as f64 / 1e6,
+                ));
+            } else {
+                lines.push(format!(
+                    "  OBS alone: average render {:.2} ms, {lagged} lagged frames",
+                    frame_time as f64 / 1e6
+                ));
+            }
+            drop(state);
             lines.push(format!(
                 "{NAME}, {}: {shown_count}/{FRAMES} frames shown, {} heard; p50 / p95 ms: engine push → hand-off {}, hand-off → OBS render tick {}, push → tick {}, push → sound in OBS's mix {}, picture after its sound {}, tick → raw output {}, push → raw output {}",
                 if unbuffered { "unbuffered" } else { "buffered (default)" },
@@ -2280,10 +2786,6 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                             "  microphone and camera delayed to match: macOS only",
                         ))
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from("  OBS around Teleport RS: macOS only"))
-                    }
                 }))
                 // Needs OBS's video set up, as the steps above do on macOS:
                 // the program route reads it.
@@ -2297,6 +2799,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                         Ok(String::from(
                             "  program audio to an audio-only receiver: macOS only",
                         ))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        program_fast_capture(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  faster frame capture: macOS only"))
                     }
                 }))
                 .chain(std::iter::once_with(|| {
