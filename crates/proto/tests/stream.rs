@@ -268,3 +268,45 @@ fn the_strip_capability_travels_as_codec_id_four_after_the_real_codecs() {
     let codecs = 8 + 2 + strings;
     assert_eq!(&bytes[codecs..codecs + 5], [4, 3, 2, 1, 4]);
 }
+
+/// The subscribe capability is codec id 5 after the sender's stream codec;
+/// receivers that predate it read `Unknown(5)` and still find the codec.
+#[test]
+fn the_subscribe_capability_travels_as_codec_id_five_after_the_stream_codec() {
+    let bytes = support::encoded(&support::hello());
+    let Message::Hello(hello) = support::hello() else {
+        unreachable!()
+    };
+    let strings = [&hello.plugin_version, &hello.id, &hello.name]
+        .iter()
+        .map(|s| 2 + s.len())
+        .sum::<usize>();
+    let codecs = 8 + 2 + strings;
+    assert_eq!(&bytes[codecs..codecs + 3], [2, 1, 5]);
+}
+
+/// A sender that predates `Subscribe` skips it as an unknown type; this
+/// build's reader must do the same for a type newer than it, which the
+/// general unknown-type test covers. Here: a Subscribe with track bits 6 or
+/// 7 set is malformed, like `StreamInfo.audio_tracks`.
+#[test]
+fn a_subscribe_with_tracks_over_six_is_malformed_and_not_encoded() {
+    let mut bytes = support::encoded(&Message::Subscribe(proto::Subscribe {
+        video: true,
+        tracks: 1,
+    }));
+    bytes[9] = 0b0100_0000;
+    let result = read_message(&mut bytes.as_slice());
+    assert!(
+        matches!(result, Err(ReadError::Malformed { .. })),
+        "{result:?}"
+    );
+    let over = Message::Subscribe(proto::Subscribe {
+        video: true,
+        tracks: 0b1000_0000,
+    });
+    assert!(matches!(
+        encode(&over, &mut Vec::new()),
+        Err(EncodeError::Invalid(_))
+    ));
+}

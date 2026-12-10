@@ -6,9 +6,9 @@
 //! updates the golden fixtures in `fixtures/proto/` and [`PROTOCOL_VERSION`] in
 //! the same commit. The one exception is a new message type that a sender
 //! sends only to receivers that ask for it with a capability in their
-//! `Hello` (such as [`Codec::JpegStrips`] for [`VideoPart`]): peers that do
-//! not know it never receive it, so the version stays and 1.x peers keep
-//! connecting.
+//! `Hello` (such as [`Codec::JpegStrips`] for [`VideoPart`], or the sender's
+//! [`Codec::Subscribe`] for [`Subscribe`]): peers that do not know it never
+//! receive it, so the version stays and 1.x peers keep connecting.
 
 pub mod announce;
 pub mod clock;
@@ -21,7 +21,7 @@ pub mod secure;
 pub use frame::{EncodeError, ReadError, encode, read_hello, read_message, write_message};
 pub use message::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, SenderStats, StreamInfo,
-    Transfer, Video, VideoInfo, VideoPart,
+    Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 /// Version of the wire format described by this crate.

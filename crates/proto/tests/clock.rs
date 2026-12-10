@@ -168,3 +168,23 @@ fn a_bad_first_exchange_is_corrected_within_a_second() {
     let offset = clock.offset_at(1_500 * MS + 650_000).unwrap();
     assert!(offset.abs() < MS as i64, "offset {offset} ns after 1.5 s");
 }
+
+#[test]
+fn an_exchange_from_another_clock_disagrees_and_a_slow_one_does_not() {
+    let mut clock = ClockEstimator::new();
+    let exchange = |t1: u64, offset: u64, one_way: u64| Exchange {
+        t1,
+        t2: t1 + one_way + offset,
+        t3: t1 + one_way + offset,
+        t4: t1 + 2 * one_way,
+    };
+    assert!(!clock.disagrees(exchange(10 * MS, 5 * MS, MS), MS));
+    clock.add(exchange(10 * MS, 5 * MS, MS));
+    // A pong held 200 ms on its way back reads 100 ms off: the same clock.
+    let held = Exchange {
+        t4: 10 * MS + 202 * MS,
+        ..exchange(10 * MS, 5 * MS, MS)
+    };
+    assert!(!clock.disagrees(held, 1_000 * MS));
+    assert!(clock.disagrees(exchange(20 * MS, 3_000 * MS, MS), 1_000 * MS));
+}

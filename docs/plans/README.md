@@ -3,7 +3,7 @@
 Implementation plans for four features proposed on 2026-12-10. Each plan
 starts with what the code does today, corrects the proposal where the code
 disagrees with it, and then lays out phases that can ship one at a time.
-The hold-frame plan is built; the others are not.
+The hold-frame plan is built, and phases 0 and 1 of the audio plan; the others are not.
 
 | Plan | Ships first | Depends on |
 |---|---|---|

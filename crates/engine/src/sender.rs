@@ -8,6 +8,10 @@
 //! A receiver that lists [`Codec::JpegStrips`] gets each JPEG frame in parts,
 //! a strip at a time as the strips are coded ([`proto::VideoPart`]); every
 //! other receiver gets the whole frame ([`Video`]) once it is done.
+//!
+//! A receiver may [`Subscribe`] to part of the stream before its first
+//! Ping: no video, or some audio tracks. It then gets only those; one that
+//! does not subscribe gets everything.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -24,7 +28,7 @@ use proto::pairing::PairingCode;
 use proto::secure::Session;
 use proto::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, SenderStats,
-    StreamInfo, Transfer, Video, VideoInfo, VideoPart,
+    StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 use crate::clock;
@@ -95,8 +99,8 @@ struct Shared {
     /// the deadline passes.
     sockets: Mutex<HashMap<u64, (TcpStream, Option<Instant>)>>,
     next_socket: AtomicU64,
-    /// Told the receiver count after every connect and disconnect.
-    on_receivers: Box<dyn Fn(usize) + Send + Sync>,
+    /// Told the receiver counts after every connect and disconnect.
+    on_receivers: Box<dyn Fn(Receivers) + Send + Sync>,
     notify: Mutex<()>,
     /// Last stream description; sent to each new receiver first.
     stream: Mutex<Option<StreamInfo>>,
@@ -128,14 +132,22 @@ struct Job {
 /// only during a burst, so steady-state latency is the same.
 const FRAMES_IN_FLIGHT: usize = 4;
 
+/// How many receivers are connected, and how many of them take video.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Receivers {
+    pub all: usize,
+    pub video: usize,
+}
+
 impl Sender {
     /// Starts listening and announcing. `on_receivers` is called with the
-    /// receiver count after each connect and disconnect, from engine threads,
-    /// so the program output can capture only while someone watches.
+    /// receiver counts after each connect and disconnect, from engine
+    /// threads, so the program output can capture video only while someone
+    /// watches it, and audio while anyone listens.
     pub fn start(
         config: SenderConfig,
         discovery: &Discovery,
-        on_receivers: impl Fn(usize) + Send + Sync + 'static,
+        on_receivers: impl Fn(Receivers) + Send + Sync + 'static,
     ) -> io::Result<Sender> {
         let config = SenderConfig {
             name: crate::util::fit_name(config.name),
@@ -234,7 +246,7 @@ impl Sender {
         let shared = &self.shared;
         if !shared.config.has_video
             || shared.config.codec != Codec::Jpeg
-            || lock(&shared.conns).is_empty()
+            || !lock(&shared.conns).iter().any(|c| c.video)
         {
             return;
         }
@@ -324,14 +336,18 @@ impl Sender {
         });
         let mut bytes = Vec::new();
         match proto::encode(&message, &mut bytes) {
-            Ok(()) => shared.broadcast(Item::video(timestamp_ns, keyframe, Arc::new(bytes))),
+            Ok(()) => shared
+                .broadcast_to(Item::video(timestamp_ns, keyframe, Arc::new(bytes)), |c| {
+                    c.video
+                }),
             Err(e) => log::warn!("{}: packet not sent: {e}", shared.context()),
         }
     }
 
     /// Queues one audio packet of `track` (OBS mix index, 0..6): `planes`
     /// holds one f32 slice per channel, each `frames` long. Ignored unless the
-    /// config sends that track. Copies and returns; never blocks.
+    /// config sends that track and a receiver wants it. Copies and returns;
+    /// never blocks.
     pub fn push_audio(
         &self,
         track: u8,
@@ -343,7 +359,7 @@ impl Sender {
         let shared = &self.shared;
         if track >= proto::MAX_AUDIO_TRACKS
             || shared.config.audio_tracks & (1 << track) == 0
-            || lock(&shared.conns).is_empty()
+            || !lock(&shared.conns).iter().any(|c| c.wants(track))
         {
             return;
         }
@@ -363,7 +379,9 @@ impl Sender {
         });
         let mut bytes = Vec::new();
         if proto::encode(&message, &mut bytes).is_ok() {
-            shared.broadcast(Item::audio(timestamp_ns, Arc::new(bytes)));
+            shared.broadcast_to(Item::audio(timestamp_ns, Arc::new(bytes)), |c| {
+                c.wants(track)
+            });
         }
     }
 }
@@ -393,14 +411,20 @@ impl Drop for Sender {
 }
 
 impl Shared {
-    /// Reports the current count. Serialized and read inside the lock, so
-    /// the last report always carries the final count even when connects
+    /// Reports the current counts. Serialized and read inside the lock, so
+    /// the last report always carries the final counts even when connects
     /// and disconnects race.
     fn receivers_changed(&self) {
         let _serial = lock(&self.notify);
-        let count = lock(&self.conns).len();
+        let receivers = {
+            let conns = lock(&self.conns);
+            Receivers {
+                all: conns.len(),
+                video: conns.iter().filter(|c| c.video).count(),
+            }
+        };
         if !self.stop.load(Ordering::Acquire) {
-            (self.on_receivers)(count);
+            (self.on_receivers)(receivers);
         }
     }
 
@@ -440,6 +464,9 @@ impl Shared {
     /// Queues the cached group of pictures for `conn`, marked catch-up, at
     /// most once per [`GOP_RESEND_INTERVAL`]. Caller holds the `stream` lock.
     fn send_gop(&self, conn: &Conn) {
+        if !conn.video {
+            return;
+        }
         {
             let mut last = lock(&conn.last_gop);
             if last.is_some_and(|t| t.elapsed() < GOP_RESEND_INTERVAL) {
@@ -464,23 +491,18 @@ impl Shared {
         }
     }
 
-    fn broadcast(&self, item: Item) {
-        self.broadcast_to(item, |_| true);
-    }
-
     fn broadcast_to(&self, item: Item, to: impl Fn(&Conn) -> bool) {
         for conn in lock(&self.conns).iter().filter(|c| to(c)) {
             conn.push(item.clone(), self.context());
         }
     }
 
-    /// Whether any receiver takes frames in parts, and any takes them whole.
+    /// Whether any video receiver takes frames in parts, and any takes
+    /// them whole.
     fn audience(&self) -> (bool, bool) {
         let conns = lock(&self.conns);
-        (
-            conns.iter().any(|c| c.parts),
-            conns.iter().any(|c| !c.parts),
-        )
+        let mut video = conns.iter().filter(|c| c.video);
+        (video.clone().any(|c| c.parts), video.any(|c| !c.parts))
     }
 
     /// Sends one part of a frame to the receivers that take parts.
@@ -495,7 +517,7 @@ impl Shared {
         match proto::encode(&message, &mut bytes) {
             Ok(()) => {
                 let item = Item::part(timestamp_ns, part.index, part.last, Arc::new(bytes));
-                self.broadcast_to(item, |c| c.parts);
+                self.broadcast_to(item, |c| c.video && c.parts);
             }
             Err(e) => log::warn!("{}: frame part not sent: {e}", self.context()),
         }
@@ -604,7 +626,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
         if let Some((bytes, in_parts)) = whole {
             // Receivers that took this frame in parts have it already.
             let item = Item::video(job.timestamp_ns, true, bytes);
-            shared.broadcast_to(item, |c| !(in_parts && c.parts));
+            shared.broadcast_to(item, |c| c.video && !(in_parts && c.parts));
         }
     }
 }
@@ -703,7 +725,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
         id: shared.config.id.clone(),
         name: shared.config.name.clone(),
-        codecs: vec![shared.config.codec],
+        codecs: vec![shared.config.codec, Codec::Subscribe],
         auth: auth(&shared.config),
     };
     if let Err(e) = proto::write_message(&mut socket, &Message::Hello(ours.clone())) {
@@ -717,19 +739,30 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             return;
         }
     };
-    // The receiver's first message after the handshake is a Ping. In Paired
-    // mode only the peer that ran this handshake can encrypt it, so a
-    // replayed handshake never gets this far (Noise does not stop replays of
-    // the first handshake message).
-    let first_ping = match proto::read_message(&mut reader) {
-        Ok(Some(Message::Ping(ping))) => (ping.t1, clock::now()),
-        Ok(_) => {
-            log::warn!("{context}: {addr} did not send a Ping after the handshake");
-            return;
-        }
-        Err(e) => {
-            log::warn!("{context}: {addr}: handshake failed: {e}");
-            return;
+    // The receiver's first message after the handshake is a Ping, or a
+    // Subscribe and then a Ping. In Paired mode only the peer that ran this
+    // handshake can encrypt them, so a replayed handshake never gets this
+    // far (Noise does not stop replays of the first handshake message).
+    let mut subscribe = Subscribe {
+        video: true,
+        tracks: shared.config.audio_tracks,
+    };
+    let mut subscribed = false;
+    let first_ping = loop {
+        match proto::read_message(&mut reader) {
+            Ok(Some(Message::Ping(ping))) => break (ping.t1, clock::now()),
+            Ok(Some(Message::Subscribe(wanted))) if !subscribed => {
+                subscribe = wanted;
+                subscribed = true;
+            }
+            Ok(_) => {
+                log::warn!("{context}: {addr} did not send a Ping after the handshake");
+                return;
+            }
+            Err(e) => {
+                log::warn!("{context}: {addr}: handshake failed: {e}");
+                return;
+            }
         }
     };
     let _ = socket.set_read_timeout(None);
@@ -742,6 +775,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         hello.name.clone(),
         socket.try_clone().ok(),
         takes_parts(&hello),
+        subscribe,
     ));
     conn.answer_ping(first_ping.0, first_ping.1);
     let writer_thread = {
@@ -776,7 +810,15 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         conns.push(conn.clone());
     }
     shared.receivers_changed();
-    log::info!("{context}: receiver '{}' connected from {addr}", hello.name);
+    log::info!(
+        "{context}: receiver '{}' connected from {addr}{}",
+        hello.name,
+        if subscribed {
+            conn.wanted()
+        } else {
+            String::new()
+        }
+    );
 
     // Read until Bye, EOF or error, answering clock pings.
     loop {
@@ -889,6 +931,10 @@ pub struct ReceiverInfo {
     pub queued_ms: u32,
     /// Video frames dropped because it fell behind.
     pub dropped_frames: u64,
+    /// Whether it takes video.
+    pub video: bool,
+    /// Audio tracks it takes: bit n is OBS mix n + 1.
+    pub tracks: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -947,6 +993,9 @@ struct Conn {
     name: String,
     /// Takes JPEG frames in parts.
     parts: bool,
+    /// Takes video, and these audio tracks (bit n is mix n + 1).
+    video: bool,
+    tracks: u8,
     queue: Mutex<Queue>,
     /// Pings to answer, oldest first: (t1, t2). Answered ahead of media, with
     /// t3 stamped at write time.
@@ -979,11 +1028,19 @@ struct Queue {
 }
 
 impl Conn {
-    fn new(addr: SocketAddr, name: String, socket: Option<TcpStream>, parts: bool) -> Conn {
+    fn new(
+        addr: SocketAddr,
+        name: String,
+        socket: Option<TcpStream>,
+        parts: bool,
+        subscribe: Subscribe,
+    ) -> Conn {
         Conn {
             addr,
             name,
             parts,
+            video: subscribe.video,
+            tracks: subscribe.tracks,
             queue: Mutex::new(Queue::default()),
             pongs: Mutex::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
@@ -998,6 +1055,28 @@ impl Conn {
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn wants(&self, track: u8) -> bool {
+        self.tracks & (1 << track) != 0
+    }
+
+    /// What it subscribed to, for the connect log line.
+    fn wanted(&self) -> String {
+        let tracks: Vec<String> = (0..proto::MAX_AUDIO_TRACKS)
+            .filter(|&t| self.wants(t))
+            .map(|t| (t + 1).to_string())
+            .collect();
+        let audio = match tracks.len() {
+            0 => "no audio".to_owned(),
+            1 => format!("track {}", tracks[0]),
+            _ => format!("tracks {}", tracks.join(", ")),
+        };
+        if self.video {
+            format!(" (video, {audio})")
+        } else {
+            format!(" (audio only, {audio})")
         }
     }
 
@@ -1095,6 +1174,8 @@ impl Conn {
             name: self.name.clone(),
             queued_ms: self.queued_ms(),
             dropped_frames: self.dropped.load(Ordering::Relaxed),
+            video: self.video,
+            tracks: self.tracks,
         }
     }
 

@@ -16,6 +16,7 @@ cargo harness --clip 120                        # also keep 120 received frames 
 cargo harness --soak 8h --link 940              # one scenario for hours (see "Long runs")
 cargo harness --soak 2h --fast --cpu 50         # hours of frames in less time, half the CPU
 cargo harness --chaos 20m --seed 7              # faults every few seconds (see "Long runs")
+cargo harness --sync 60s --link 250             # audio-only receiver in sync with video (below)
 ```
 
 The report goes to `harness-report/` (gitignored):
@@ -298,6 +299,19 @@ lost around a fault are reported, not failed. The report lists, per fault,
 how often it fired and its recovery p50 and max, and every failure with
 its seed and time; `chaos-<scenario>.jsonl` has every fault as it
 happened.
+
+### `--sync <duration>`
+
+`cargo harness --sync 60s` streams the game scene at 1440p60 with audio
+to two receivers through the `--link` relay (default 940 Mbit/s): one takes
+video and plays track 1, the other is audio-only and plays track 1 too.
+It fails (with `--check`) if any packet after the first 8 s is stamped
+more than 1 ms apart by the two, or more than 1 ms from its capture time
+(sender and receivers share the process clock, so that is the truth).
+`--link 250` is too slow for the video, so its pongs queue behind it: the
+case one clock estimate per connection got 24 ms wrong, and one estimate
+per sender gets right (docs/DESIGN.md §7). Writes `summary.md` and
+`report.json`.
 
 Counter wraparound: the engine has no sequence number on the wire.
 Timestamps are u64 nanoseconds (584 years); connection generations, frame

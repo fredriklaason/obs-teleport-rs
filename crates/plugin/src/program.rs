@@ -145,11 +145,21 @@ impl Route {
         };
         capture(&self.key, idle, idle_capturing, false);
         let key = self.key.clone();
-        // A stopped sender reports 0 receivers before the next one starts,
+        let tracks = config.as_ref().map_or(0, |c| c.audio_tracks);
+        let route = Arc::downgrade(self);
+        // A stopped sender reports no receivers before the next one starts,
         // which stops capture; the new sender starts it again when a
-        // receiver connects.
+        // receiver connects. Video runs for receivers that take it, the
+        // audio taps for any receiver: an audio-only one needs no video.
         self.sender.set(config, move |receivers| {
-            capture(&key, output, &capturing, receivers > 0);
+            capture(&key, output, &capturing, receivers.video > 0);
+            if let Some(route) = route.upgrade() {
+                if receivers.all > 0 {
+                    route.start_audio(tracks);
+                } else {
+                    route.stop_audio();
+                }
+            }
         });
     }
 
@@ -157,6 +167,7 @@ impl Route {
         self.sender.set(None, |_| {});
         capture(&self.key, self.raw, &self.raw_capturing, false);
         capture(&self.key, self.encoded, &self.encoded_capturing, false);
+        self.stop_audio();
     }
 
     /// Stops and releases the outputs, then the canvas, on this thread.
@@ -170,9 +181,14 @@ impl Route {
         self.stop_audio();
     }
 
-    /// Taps every mix the sender sends.
-    fn start_audio(self: &Arc<Self>) {
-        let tracks = self.sender.config().map_or(0, |c| c.audio_tracks);
+    /// Taps every mix in `tracks` (the sender's), unless already tapping.
+    /// Called with the receiver counts, which the engine reports one at a
+    /// time; a new sender reports none first, so its tracks replace the
+    /// old ones.
+    fn start_audio(self: &Arc<Self>, tracks: u8) {
+        if !lock(&self.audio).is_empty() {
+            return;
+        }
         let mut taps = Vec::new();
         for mix in 0..TRACKS.len() {
             if tracks & (1 << mix) == 0 {
@@ -370,19 +386,11 @@ impl RawOutput for RawCanvasOutput {
             .filter(|format| bridge::pixel_format(*format).is_some())
             .unwrap_or(VideoFormat::I420);
         self.output.set_video_conversion(format);
-        route.start_audio();
-        if self.output.begin_data_capture() {
-            return true;
-        }
-        route.stop_audio();
-        false
+        self.output.begin_data_capture()
     }
 
     fn stop(&self, _ts: u64) {
         self.output.end_data_capture();
-        if let Some(route) = self.route() {
-            route.stop_audio();
-        }
     }
 
     fn raw_video(&self, frame: &VideoFrame<'_>) {
@@ -435,19 +443,11 @@ impl EncodedOutput for EncodedCanvasOutput {
             return false;
         };
         *lock(&route.stream) = Some(info);
-        route.start_audio();
-        if self.output.begin_data_capture() {
-            return true;
-        }
-        route.stop_audio();
-        false
+        self.output.begin_data_capture()
     }
 
     fn stop(&self, _ts: u64) {
         self.output.end_data_capture();
-        if let Some(route) = self.route() {
-            route.stop_audio();
-        }
     }
 
     fn encoded_packet(&self, packet: &Packet<'_>) {

@@ -56,7 +56,9 @@ impl AnySourceFilter {
         let config = sender::sender_config(settings, Codec::Jpeg, true, 1);
         let (sender, receivers) = (self.sender.clone(), self.receivers.clone());
         self.lifecycle.run(move || {
-            sender.set(config, move |n| receivers.store(n, Ordering::Release));
+            // Rendered only for receivers that take video; audio comes
+            // through the filter whether or not it renders.
+            sender.set(config, move |n| receivers.store(n.video, Ordering::Release));
         });
     }
 

@@ -123,6 +123,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `Audio` | S→R | capture timestamp, track index, sample format, rate, channels, frames, planar PCM |
 | `Ping` / `Pong` | both | NTP-style t1..t4 for clock sync |
 | `KeyframeRequest` | R→S | used after decode errors; see §6 |
+| `Subscribe` | R→S | video wanted, audio tracks wanted; once, before the first `Ping`, only to senders that ask (below) |
 | `SenderStats` | S→R | queue depth, dropped frames, encoder time |
 | `Bye` | both | reason code |
 
@@ -143,6 +144,20 @@ receiver, so neither side bumps the protocol version: a 1.1.x sender reads
 id 4 as `Unknown(4)` and ignores it, and a 1.1.x receiver never lists it
 and never gets a `VideoPart` (which it would skip as an unknown type
 anyway). Frames in a format that can carry alpha always travel whole.
+
+**Subscriptions.** A sender lists the pseudo-codec `Subscribe` (id 5) after
+its stream codec. A receiver that wants less than everything sends
+`Subscribe { video, tracks }` to such a sender right before its first
+`Ping`, so the sender knows it before registering the connection and never
+queues anything else for it: no video (not even the cached group of
+pictures) without `video`, and only the audio tracks in `tracks`. A
+receiver that never subscribes gets video and every track, as before. The
+sender counts only video receivers toward starting its encoder (`on_receivers`
+reports both counts), so an audio-only receiver alone costs no encode. An
+audio-only receiver lists every codec id it knows in its Hello whether or
+not it can decode them, so any sender admits it; against a 1.2.x sender,
+which never lists id 5 and sends everything, it drops video before
+decoding. A 1.2.x receiver reads id 5 as `Unknown(5)`.
 
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
 by `proto` tests. Any format change updates the fixtures and the protocol version
@@ -182,7 +197,16 @@ stream ("<name> (<canvas>)", automatic port) with the program's codec and
 security settings, re-applied on `canvas_create`/`canvas_remove`. Every
 program and canvas sender taps the ticked mixes (tracks 1–6) with
 `obs_add_raw_audio_callback`; `StreamInfo` lists them up front and each
-receiver plays one (its choice, else the lowest sent).
+receiver plays one (its choice, else the lowest sent). The taps run while
+any receiver is connected and the video output only while one takes
+video, so audio-only receivers need no video capture.
+
+"Teleport RS Audio Track" is a receiving source with no video
+(`OBS_SOURCE_AUDIO` only): it subscribes to one track and plays that track
+or nothing, so four of them give tracks 1–4 four mixer faders with one
+video stream on the wire. The video source's Audio Track can be "None
+(video only)". Each is its own connection rather than a tap on the video
+source's, so no source's lifetime depends on another's (§9).
 
 ### JPEG path
 
@@ -293,6 +317,15 @@ out darker on the receiver.
   20 ms/s: the first exchange sets the start, and one stalled under load can
   be 10 ms off, which at 1 ms/s would skew timestamps and the latency
   readout (down to 0) for 10 s.
+- **One estimate per sender.** Every receiver in a process connected to the
+  same sender id feeds and reads one shared estimate. Each connection's
+  exchanges are skewed by half the queueing on its own path, and a video
+  connection's pongs wait behind video on a slow link (24 ms off at
+  250 Mbit/s) while an audio-only connection's do not; the shared window's
+  fastest exchange maps a packet to the same local time on both, within
+  5 µs (`cargo harness --sync`). A session whose first exchange is over 1 s
+  from the shared estimate means the sender's clock changed (a reboot), and
+  the estimate starts over.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.

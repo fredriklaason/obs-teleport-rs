@@ -236,12 +236,6 @@ impl Slot {
         Slot(RwLock::new(None))
     }
 
-    /// The config of the running sender.
-    pub fn config(&self) -> Option<SenderConfig> {
-        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        guard.as_ref().map(|(config, _)| config.clone())
-    }
-
     /// Who is connected, as one line per receiver.
     pub fn receivers_text(&self) -> String {
         let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
@@ -258,10 +252,17 @@ impl Slot {
         }
         let mut text = format!("Sending '{}' on port {} to:", config.name, sender.port());
         for r in receivers {
-            text += &format!(
-                "\n{} ({}): {} ms queued, {} dropped",
-                r.name, r.addr, r.queued_ms, r.dropped_frames
-            );
+            text += &if r.video {
+                format!(
+                    "\n{} ({}): {} ms queued, {} dropped",
+                    r.name, r.addr, r.queued_ms, r.dropped_frames
+                )
+            } else {
+                format!(
+                    "\n{} ({}): audio only, {} ms queued",
+                    r.name, r.addr, r.queued_ms
+                )
+            };
         }
         text
     }
@@ -275,12 +276,12 @@ impl Slot {
 
     /// Runs `desired` if it differs from what runs now; `None` stops.
     /// When a running sender stops, its receivers are gone: `on_receivers`
-    /// hears 0 before the next sender starts, and nothing when the config is
-    /// unchanged.
+    /// hears none before the next sender starts, and nothing when the config
+    /// is unchanged.
     pub fn set(
         &self,
         desired: Option<SenderConfig>,
-        on_receivers: impl Fn(usize) + Send + Sync + 'static,
+        on_receivers: impl Fn(engine::Receivers) + Send + Sync + 'static,
     ) {
         let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if guard.as_ref().map(|(config, _)| config) == desired.as_ref() {
@@ -291,7 +292,7 @@ impl Slot {
         if old.is_some() {
             // Dropping the sender silences its callback first.
             drop(old);
-            on_receivers(0);
+            on_receivers(engine::Receivers::default());
         }
 
         let Some(config) = desired else {
