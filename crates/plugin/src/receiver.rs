@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use engine::media::FrameRef;
@@ -528,8 +528,16 @@ impl<K: Kind> Receiver<K> {
     /// Status plus latency and rates, for the properties' status line.
     fn status_text(&self) -> String {
         let status = lock(&self.sink.status).clone();
-        let running = lock(&self.running);
-        let track = running.as_ref().and_then(|r| match r.choice.audio {
+        // The lifecycle thread holds this while it stops a receiver, which
+        // can take a second: the dialog shows the status without the track
+        // and rates then, rather than freezing OBS's UI.
+        let guard = match self.running.try_lock() {
+            Ok(running) => Some(running),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let running = guard.as_ref().and_then(|running| running.as_ref());
+        let track = running.and_then(|r| match r.choice.audio {
             AudioWanted::Only(track) if !K::VIDEO => Some((track, r.receiver.sender_tracks())),
             _ => None,
         });
@@ -553,10 +561,8 @@ impl<K: Kind> Receiver<K> {
         if away && self.sink.showing.load(Ordering::Relaxed) {
             text += " Showing its last frame meanwhile.";
         }
-        let stats = running
-            .as_ref()
-            .and_then(|running| running.receiver.stats());
-        drop(running);
+        let stats = running.and_then(|running| running.receiver.stats());
+        drop(guard);
         let echo = echo_tracks(&self.sink, &crate::program::sent_audio());
         if echo != 0 {
             text += &format!(

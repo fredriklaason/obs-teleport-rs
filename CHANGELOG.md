@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- A receiving source's properties no longer freeze OBS's UI for up to a
+  second while the source restarts its connection: the status line then
+  leaves out the track and rates.
+- Discovery keeps at most 256 announcements and 32 addresses per sender,
+  so a flood of announcements cannot make a receiver start a thread per
+  address at every connection attempt. A panic while reading one
+  announcement skips it instead of freezing the Stream list.
+
 ## 1.4.2 (2026-12-10)
 
 - A malformed JPEG can no longer write past a receiver's frame buffer.
