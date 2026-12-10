@@ -4,7 +4,7 @@
 use std::ffi::CStr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-use engine::media::{FrameRef, PixelFormat, Plane};
+use engine::media::{OwnedFrame, PixelFormat};
 use engine::proto::{Codec, ColorInfo};
 use engine::{PairingCode, Sender, SenderConfig};
 use obs::{
@@ -369,16 +369,44 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
     }
 }
 
-/// Sends one frame read back from the canvas (packed BGRX), whose JPEG is
-/// made with `color`'s matrix (JFIF's).
-pub fn push_readback(sender: &Sender, frame: &obs::ReadbackFrame<'_>, color: &ColorInfo) {
-    let planes = [Plane {
-        data: frame.data,
-        linesize: frame.linesize,
-    }];
-    if let Ok(frame_ref) = FrameRef::new(PixelFormat::BgrxJfif, frame.width, frame.height, &planes)
-    {
-        sender.push_video(&frame_ref, frame.timestamp, color);
+/// Faster Frame Capture's sink: each frame is read back from the canvas
+/// (packed BGRX) straight into `frame`, which the sender then takes without
+/// copying it again; its JPEG is made with `color`'s matrix (JFIF's).
+pub struct ReadbackPush<F> {
+    frame: OwnedFrame,
+    color: ColorInfo,
+    /// Runs its argument with the sender, if one runs.
+    with_sender: F,
+}
+
+impl<F> ReadbackPush<F>
+where
+    F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
+{
+    pub fn new(color: ColorInfo, with_sender: F) -> Self {
+        ReadbackPush {
+            frame: OwnedFrame::new(),
+            color,
+            with_sender,
+        }
+    }
+}
+
+impl<F> obs::ReadbackSink for ReadbackPush<F>
+where
+    F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
+{
+    fn buffer(&mut self, width: u32, height: u32) -> Option<(&mut [u8], usize)> {
+        self.frame.packed_mut(PixelFormat::BgrxJfif, width, height)
+    }
+
+    fn filled(&mut self, timestamp: u64) {
+        let ReadbackPush {
+            frame,
+            color,
+            with_sender,
+        } = self;
+        with_sender(&mut |sender| sender.push_owned_video(frame, timestamp, color));
     }
 }
 

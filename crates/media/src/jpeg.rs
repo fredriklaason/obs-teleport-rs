@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
-use crate::convert::{self, Scratch, Yuv};
+use crate::convert::{self, Chroma, Nv12, Scratch, Yuv};
 use crate::crew::Crew;
 use crate::format::{MAX_DIMENSION, PixelFormat};
 use crate::frame::{FrameRef, MAX_PLANES, OwnedFrame, PlaneLayout};
@@ -205,6 +205,8 @@ pub struct Encoder {
 struct Lane {
     compressor: Compressor,
     output: OutputBuf<'static>,
+    /// This strip's chroma, split from NV12.
+    chroma: Chroma,
 }
 
 // SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
@@ -217,6 +219,7 @@ impl Lane {
         Ok(Lane {
             compressor: Compressor::new()?,
             output: OutputBuf::new_owned(),
+            chroma: Chroma::default(),
         })
     }
 }
@@ -239,6 +242,8 @@ enum Source<'a> {
     },
     /// Planar YUV.
     Planes(Yuv<'a>),
+    /// NV12, whose chroma each strip splits itself.
+    Nv12(Nv12<'a>),
 }
 
 impl Source<'_> {
@@ -246,6 +251,7 @@ impl Source<'_> {
         match self {
             Source::Packed { subsamp, .. } => *subsamp,
             Source::Planes(yuv) => yuv.subsamp,
+            Source::Nv12(_) => Subsamp::Sub2x2,
         }
     }
 
@@ -266,7 +272,11 @@ impl Source<'_> {
         strip: Strip,
         quality: u8,
     ) -> Result<(), Error> {
-        let Lane { compressor, output } = lane;
+        let Lane {
+            compressor,
+            output,
+            chroma,
+        } = lane;
         compressor.set_quality(i32::from(quality))?;
         match self {
             Source::Packed {
@@ -288,27 +298,47 @@ impl Source<'_> {
                 compressor.compress(image, output)?;
             }
             Source::Planes(yuv) => {
-                compressor.set_colorspace(Colorspace::YCbCr)?;
-                // Strips start on MCU rows, so chroma rows divide evenly.
-                let chroma_y = strip.y / yuv.subsamp.height();
-                let [y_plane, u_plane, v_plane] = yuv.planes;
-                let [y_stride, u_stride, v_stride] = yuv.strides;
-                let image = YuvPlanesImage {
-                    y_plane: &y_plane[strip.y * y_stride..],
-                    u_plane: &u_plane[chroma_y * u_stride..],
-                    v_plane: &v_plane[chroma_y * v_stride..],
+                compress_planes(
+                    compressor,
+                    output,
+                    &yuv.rows_from(strip.y),
                     width,
-                    height: strip.rows,
-                    y_stride,
-                    u_stride,
-                    v_stride,
-                    subsamp: yuv.subsamp,
-                };
-                compressor.compress_yuv_planes(&image, output)?;
+                    strip.rows,
+                )?;
+            }
+            Source::Nv12(nv12) => {
+                let yuv = nv12.strip(strip.y, strip.rows, chroma);
+                compress_planes(compressor, output, &yuv, width, strip.rows)?;
             }
         }
         Ok(())
     }
+}
+
+/// Compresses `rows` rows of `yuv`, from its first, into `output`.
+fn compress_planes(
+    compressor: &mut Compressor,
+    output: &mut OutputBuf<'static>,
+    yuv: &Yuv<'_>,
+    width: usize,
+    rows: usize,
+) -> Result<(), Error> {
+    compressor.set_colorspace(Colorspace::YCbCr)?;
+    let [y_plane, u_plane, v_plane] = yuv.planes;
+    let [y_stride, u_stride, v_stride] = yuv.strides;
+    let image = YuvPlanesImage {
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height: rows,
+        y_stride,
+        u_stride,
+        v_stride,
+        subsamp: yuv.subsamp,
+    };
+    compressor.compress_yuv_planes(&image, output)?;
+    Ok(())
 }
 
 /// Compresses `source` into `out`, in strips when the frame has several MCU
@@ -553,7 +583,7 @@ fn source<'a>(
         PixelFormat::I444 | PixelFormat::Yuva => {
             Source::Planes(convert::planar(frame, Subsamp::None, scratch))
         }
-        PixelFormat::Nv12 => Source::Planes(convert::nv12(frame, scratch)),
+        PixelFormat::Nv12 => Source::Nv12(convert::nv12(frame, scratch)),
         PixelFormat::Yuy2 => Source::Planes(convert::packed_422(frame, convert::YUY2, scratch)),
         PixelFormat::Uyvy => Source::Planes(convert::packed_422(frame, convert::UYVY, scratch)),
         PixelFormat::Yvyu => Source::Planes(convert::packed_422(frame, convert::YVYU, scratch)),

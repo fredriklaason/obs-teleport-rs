@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Faster Frame Capture copies each frame once instead of twice: the frame
+  read back from the GPU goes straight into the sender's own frame. That
+  saves about 0.2 ms per frame at 1080p and 0.9 ms at 4K, in both latency
+  and CPU.
+- NV12 frames, OBS's default output format, start encoding sooner: each
+  strip's thread now splits its own rows of the colour planes instead of
+  one thread splitting the whole frame first. That saves about 0.05 ms
+  per frame at 1440p and 0.1 ms at 4K.
 - A receiver that read the sender's first clock answer late no longer
   reports a transit floor that is too low, down to 0, for the whole
   connection. A sender with "Lower Quality When the Network Is Busy" on
