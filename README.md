@@ -64,8 +64,17 @@ OBS first.
 | System | Package | Steps |
 |---|---|---|
 | macOS | `…-macos-universal.zip` | Unzip, then right-click `install.command` → Open. It copies the plugin to `~/Library/Application Support/obs-studio/plugins` and clears the download quarantine. `uninstall.command` removes it. |
-| Windows | `…-windows-x64-installer.exe` (or `arm64`) | Run it. It installs for all users to `C:\ProgramData\obs-studio\plugins\obs-teleport-rs` and adds an uninstaller to Apps & features. The `.zip` holds the same folder for copying by hand. |
+| Windows | `…-windows-x64-installer.exe` (or `arm64`) | Run it. It installs for all users to `C:\ProgramData\obs-studio\plugins\obs-teleport-rs` and adds an uninstaller to Apps & features, or into a portable OBS (below). The `.zip` holds the same folder for copying by hand. |
 | Linux | `…-linux-x86_64.tar.gz` (or `aarch64`) | Unpack, then run `./install.sh`. It copies the plugin to `~/.local/share/obs-studio/plugins` (OBS 33 and newer) and `~/.config/obs-studio/plugins` (OBS 32); `./install.sh --uninstall` removes both. Needs glibc 2.39 (Ubuntu 24.04 or newer). The Flatpak OBS is not supported. |
+
+**Portable OBS on Windows** (started with `--portable` or with a
+`portable_mode.txt` in its folder) does not load plugins from
+`C:\ProgramData`. In the installer, pick "A portable OBS Studio in this
+folder" and choose the OBS folder, the one with `bin`, `data` and
+`obs-plugins` in it. Or copy everything inside the zip's `portable-obs`
+folder into that folder. To remove it, run
+`plugins\obs-teleport-rs\uninstall.exe` in the OBS folder. Silent installs take
+`/S /PORTABLE="D:\OBS"`.
 
 The packages are not notarized or code-signed by a publisher; see
 [docs/SIGNING.md](docs/SIGNING.md) for what that means on each system.

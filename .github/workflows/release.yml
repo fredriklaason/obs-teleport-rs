@@ -146,6 +146,42 @@ jobs:
           Start-Process -FilePath "$env:PLUGIN_BUNDLE\uninstall.exe" -ArgumentList "/S" -Wait
           for ($i = 0; $i -lt 30 -and (Test-Path "$env:PLUGIN_BUNDLE"); $i++) { Start-Sleep 1 }
           if (Test-Path "$env:PLUGIN_BUNDLE") { throw "uninstaller left the plugin folder" }
+      - name: Portable OBS (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = "plugins\obs-teleport-rs\obs-teleport-rs.dll",
+                   "plugins\obs-teleport-rs\data\manifest.json",
+                   "obs-plugins\64bit\obs-teleport-rs.dll",
+                   "data\obs-plugins\obs-teleport-rs\manifest.json"
+          # The zip's portable-obs folder, copied into an OBS folder by hand.
+          $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName "$env:RUNNER_TEMP\unzip"
+          $portable = Get-ChildItem "$env:RUNNER_TEMP\unzip\*\portable-obs" | Select-Object -First 1
+          foreach ($file in $files) {
+            if (-not (Test-Path "$($portable.FullName)\$file")) { throw "zip has no portable-obs\$file" }
+          }
+          # A fake portable OBS, with a space in its path. Passing bin\64bit
+          # checks that the installer climbs to the OBS folder.
+          $root = "$env:RUNNER_TEMP\obs portable"
+          New-Item -ItemType Directory -Force "$root\bin\64bit" | Out-Null
+          New-Item -ItemType File "$root\bin\64bit\obs64.exe", "$root\portable_mode.txt" | Out-Null
+          $installer = Get-ChildItem dist\*-installer.exe | Select-Object -First 1
+          $run = Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/PORTABLE=`"$root\bin\64bit`"" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "portable install exited $($run.ExitCode)" }
+          foreach ($file in $files + "plugins\obs-teleport-rs\uninstall.exe") {
+            if (-not (Test-Path "$root\$file")) { throw "portable install did not place $file" }
+          }
+          if (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obs-teleport-rs") {
+            throw "portable install registered itself in Apps & features"
+          }
+          Start-Process -FilePath "$root\plugins\obs-teleport-rs\uninstall.exe" -ArgumentList "/S" -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path "$root\plugins"); $i++) { Start-Sleep 1 }
+          foreach ($file in $files) {
+            if (Test-Path "$root\$file") { throw "portable uninstall left $file" }
+          }
+          if (Test-Path "$root\plugins") { throw "portable uninstall left the plugins folder" }
+          if (-not (Test-Path "$root\bin\64bit\obs64.exe")) { throw "portable uninstall touched OBS" }
 
       - uses: actions/upload-artifact@v4
         with:
