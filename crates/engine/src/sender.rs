@@ -1046,7 +1046,12 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
     // Read until Bye, EOF or error, answering clock pings.
     loop {
         let message = proto::read_message(&mut reader);
-        conn.heard_ns.store(clock::now(), Ordering::Relaxed);
+        // Only a message is word from the receiver. The read returns when
+        // the connection ends too, and over a path that carries nothing
+        // it is this sender's own write timeout that ends it.
+        if matches!(message, Ok(Some(_))) {
+            conn.heard_ns.store(clock::now(), Ordering::Relaxed);
+        }
         match message {
             Ok(Some(Message::Bye(_)) | None) => break,
             Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
