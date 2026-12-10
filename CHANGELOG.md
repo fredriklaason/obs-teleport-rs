@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A sender on macOS with an automatic port (0, the default) no longer
+  takes a port another program already listens on over IPv4. macOS could
+  hand it one; receivers reaching the sender over IPv4 then connected to
+  that program and never to the sender, until it restarted on another
+  port.
 - A receiving source's properties no longer freeze OBS's UI for up to a
   second while the source restarts its connection: the status line then
   leaves out the track and rates.
