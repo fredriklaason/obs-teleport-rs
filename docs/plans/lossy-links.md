@@ -174,7 +174,7 @@ here:
   from 5 s and more. In OBS (`cargo xtask smoke --release`, which
   silences the Wi-Fi address of a relay and lets the source move to a
   loopback one) the picture was frozen 1567 to 1617 ms in four runs with
-  the 1 s settle, and 800 to 917 ms in nine with the shorter one below.
+  the 1 s settle, and 800 to 917 ms in ten with the shorter one below.
 - Shorter settle: a connection that took over picks its delay from 10
   frames from 100 ms in (`Timing::took_over`), not after 1 s. Counting
   from the first frame (frozen 700 to 750 ms, three runs) picked a delay
@@ -209,8 +209,10 @@ here:
   already shown, 3 of 4 runs skipped one or two frames. In OBS
   (`cargo xtask smoke --release`, moving back from the loopback relay to
   the Wi-Fi one after the failover): no tick showed an older frame in
-  four runs, and the longest stretch without a new frame from the
-  revival on was 17 to 33 ms, one 60 fps tick at most. H.264/HEVC
+  five runs, and the longest stretch without a new frame from the
+  revival on was 17 to 33 ms, one 60 fps tick at most, in four; 50 ms
+  in a full smoke run on a loaded machine whose 2 s before the cut had
+  33 ms too. H.264/HEVC
   coming back is covered by the code path only, not measured.
 - The connection left behind lowered the JPEG quality. With adaptive
   quality on, its queue backed up behind the silent path and the

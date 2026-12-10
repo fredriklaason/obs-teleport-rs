@@ -243,7 +243,11 @@ for it with a Hello capability, as `VideoPart` is.
   down and the next session starts on the new connection, with no race.
   A connection that delivers again first cancels the attempt. To the rest
   of the receiver it is a connection that ended and one that started; the
-  last frame is held meanwhile (§7). With no other address, the 5 s
+  last frame is held meanwhile (§7). The other addresses include the
+  sender's other addresses on the same interface (its IPv4 and IPv6
+  addresses on one network), so with a single link an outage that the
+  link recovers from can also end in a switch: whichever answers first
+  while the old connection is still quiet. With no other address, the 5 s
   silence timeout below applies as before. The sender serves the new
   connection at once; the old one ends on its write timeout once the
   socket buffers fill, or when the path carries the receiver's close. It

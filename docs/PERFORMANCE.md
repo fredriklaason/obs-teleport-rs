@@ -183,14 +183,16 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   After the failover above the check revives the Wi-Fi relay and waits
   for the source to move back from the loopback one, which it does about
   11 s later (the better path is tried 10 s into the connection, then
-  streams beside it for 1 s). In four runs no tick showed a frame older
-  than one shown before it, the longest stretch without a new frame from
-  0.5 s after the revival on was 17 to 33 ms (one 60 fps tick at most),
-  the delay picked before the move was kept, and 119 or 120 of 120 ticks
-  in the 2 s after the status said so showed a new frame, and push to
-  tick there was within 1 ms of the 2 s before the cut on the same run
-  (p50 13, 29, 25 and 17 ms). The failover in these runs froze the
-  picture 800 to 850 ms.
+  streams beside it for 1 s). In five runs no tick showed a frame older
+  than one shown before it, and the delay picked before the move was
+  kept. The longest stretch without a new frame from 0.5 s after the
+  revival on was 17 to 33 ms (one 60 fps tick at most) in four runs, with
+  119 or 120 of 120 ticks in the 2 s after the status said so showing a
+  new frame; the fifth, a full smoke run on a loaded machine, had 50 ms
+  and 113 of 120, where its 2 s before the cut had had 33 ms and 117.
+  Push to tick after the move was within 1 ms of the 2 s before the cut
+  on the same run (p50 13, 29, 25, 17 and 16 ms). The failover in these
+  runs froze the picture 800 to 850 ms.
 - **Audio-only connections beside a video one** (measured 2026-12-10,
   `cargo harness --sync 60s`, 1440p60 JPEG with audio, 2438 packets
   compared after the first 8 s): over a 940 Mbit/s link both receivers
