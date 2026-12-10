@@ -1424,9 +1424,12 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     /// Teleport RS source shows them on OBS's output; a raw video callback,
     /// the path the program sender's output takes, sees each composited
     /// frame; an engine receiver on the same stream gives the engine's own
-    /// hand-off time. Reports, per "Show frames as soon as they arrive"
-    /// setting: push → hand-off (engine), push → the render tick that shows
-    /// the frame (receiving OBS), and tick → raw output (sending OBS).
+    /// hand-off time. Each frame also carries 1/60 s of audio at a level that
+    /// counts it, and a raw audio callback on track 1 hears it. Reports, per
+    /// "Show frames as soon as they arrive" setting: push → hand-off
+    /// (engine), push → the render tick that shows the frame and push → its
+    /// sound in OBS's mix (receiving OBS), how far the picture trails its
+    /// sound, and tick → raw output (sending OBS).
     /// Informational: fails only if OBS shows nothing.
     ///
     /// # Safety
@@ -1461,6 +1464,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         type RawCallback = unsafe extern "C" fn(*mut c_void, *mut VideoData);
         type AddRaw = unsafe extern "C" fn(*const c_void, RawCallback, *mut c_void);
         type RemoveRaw = unsafe extern "C" fn(RawCallback, *mut c_void);
+        /// `struct audio_data`.
+        #[repr(C)]
+        struct AudioData {
+            data: [*mut u8; 8],
+            frames: u32,
+            timestamp: u64,
+        }
+        type AudioCallback = unsafe extern "C" fn(*mut c_void, usize, *mut AudioData);
+        type AddRawAudio = unsafe extern "C" fn(usize, *const c_void, AudioCallback, *mut c_void);
+        type RemoveRawAudio = unsafe extern "C" fn(usize, AudioCallback, *mut c_void);
 
         static GETTIME: OnceLock<Gettime> = OnceLock::new();
         fn obs_now() -> u64 {
@@ -1481,6 +1494,13 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 func(lib, b"obs_set_output_source")?,
                 func(lib, b"obs_add_raw_video_callback")?,
                 func(lib, b"obs_remove_raw_video_callback")?,
+            )
+        };
+        // SAFETY: as above.
+        let (add_raw_audio, remove_raw_audio): (AddRawAudio, RemoveRawAudio) = unsafe {
+            (
+                func(lib, b"obs_add_raw_audio_callback")?,
+                func(lib, b"obs_remove_raw_audio_callback")?,
             )
         };
         // SAFETY: libobs is running.
@@ -1510,6 +1530,45 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             .cast::<c_void>();
         // SAFETY: `shown` outlives the callback, removed before it drops.
         unsafe { add_raw(std::ptr::null(), on_frame, param) };
+
+        // Each pushed frame also carries 1/60 s of audio at a level that
+        // counts it, so OBS's mix shows when each frame's sound plays.
+        /// (time, level) at each change of level in track 1 of OBS's mix.
+        type Heard = Mutex<(f32, Vec<(u64, f32)>)>;
+        unsafe extern "C" fn on_audio(param: *mut c_void, _mix: usize, data: *mut AudioData) {
+            // SAFETY: libobs passes float planar audio of `frames` samples
+            // per channel at tone::RATE; `param` is the `Heard` registered
+            // below, alive until removed.
+            unsafe {
+                let data = &*data;
+                if data.data[0].is_null() {
+                    return;
+                }
+                let samples =
+                    std::slice::from_raw_parts(data.data[0].cast::<f32>(), data.frames as usize);
+                let heard = &*(param as *const Heard);
+                let mut heard = heard.lock().unwrap();
+                for (j, &v) in samples.iter().enumerate() {
+                    if (v - heard.0).abs() > 0.002 {
+                        heard.0 = v;
+                        let at = data.timestamp + j as u64 * 1_000_000_000 / u64::from(tone::RATE);
+                        heard.1.push((at, v));
+                    }
+                }
+            }
+        }
+        let heard: Box<Heard> = Box::default();
+        let audio_param = std::ptr::from_ref::<Heard>(&heard)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `heard` outlives the callback, removed before it drops.
+        unsafe { add_raw_audio(0, std::ptr::null(), on_audio, audio_param) };
+        let audio_level = |i: usize| 0.01 * ((i % LEVELS) + 1) as f32;
+        let audio_decode = |v: f32| ((v * 100.0).round() as usize).checked_sub(1);
+        const AUDIO_FRAMES: usize = (tone::RATE / 60) as usize;
+        let audio_planes: Vec<Vec<f32>> = (0..LEVELS)
+            .map(|k| vec![audio_level(k); AUDIO_FRAMES])
+            .collect();
 
         #[derive(Default)]
         struct Handoffs(Mutex<Vec<(u64, u8)>>);
@@ -1551,7 +1610,9 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         let ms = |ns: i64| ns as f64 / 1e6;
 
         let mut lines = Vec::new();
-        for unbuffered in [false, true] {
+        // Unbuffered first: OBS's audio mix keeps state from one source to
+        // the next, and a delayed source before it shifts its sound.
+        for unbuffered in [true, false] {
             let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
             let sender = Sender::start(
                 SenderConfig {
@@ -1564,7 +1625,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     quality: 90,
                     adaptive_quality: false,
                     has_video: true,
-                    audio_tracks: 0,
+                    audio_tracks: 1,
                 },
                 &discovery,
                 |_| {},
@@ -1624,6 +1685,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     .expect("valid frame");
                 let at = engine::clock::now();
                 sender.push_video(&frame, at, &color);
+                let sound = &audio_planes[i % LEVELS];
+                sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, at);
                 at
             };
             let start = Instant::now();
@@ -1635,6 +1698,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 push(i);
             }
             shown.lock().unwrap().clear();
+            heard.lock().unwrap().1.clear();
             handoffs.0.lock().unwrap().clear();
             // An odd phase against OBS's ticks, as a real sender has.
             std::thread::sleep(Duration::from_micros(4_321));
@@ -1703,12 +1767,36 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let total: Vec<f64> = (0..FRAMES)
                 .filter_map(|i| first[i].map(|(_, now)| ms(now as i64 - pushed[i] as i64)))
                 .collect();
+            // When each frame's sound starts in OBS's mix.
+            let mut sound = vec![None; FRAMES];
+            for &(at, v) in &heard.lock().unwrap().1 {
+                if let Some(k) = audio_decode(v)
+                    && let Some(i) = (0..FRAMES)
+                        .rev()
+                        .find(|&i| i % LEVELS == k && pushed[i] <= at)
+                        .filter(|&i| at - pushed[i] < 600_000_000)
+                {
+                    sound[i].get_or_insert(at);
+                }
+            }
+            let to_sound: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| sound[i].map(|at| ms(at as i64 - pushed[i] as i64)))
+                .collect();
+            let picture_after_sound: Vec<f64> = (0..FRAMES)
+                .filter_map(|i| match (first[i], sound[i]) {
+                    (Some((tick, _)), Some(at)) => Some(ms(tick as i64 - at as i64)),
+                    _ => None,
+                })
+                .collect();
             lines.push(format!(
-                "{NAME}, {}: {shown_count}/{FRAMES} frames shown; p50 / p95 ms: engine push → hand-off {}, hand-off → OBS render tick {}, push → tick {}, tick → raw output {}, push → raw output {}",
+                "{NAME}, {}: {shown_count}/{FRAMES} frames shown, {} heard; p50 / p95 ms: engine push → hand-off {}, hand-off → OBS render tick {}, push → tick {}, push → sound in OBS's mix {}, picture after its sound {}, tick → raw output {}, push → raw output {}",
                 if unbuffered { "unbuffered" } else { "buffered (default)" },
+                to_sound.len(),
                 pct(engine_ms),
                 pct(wait),
                 pct(to_tick),
+                pct(to_sound),
+                pct(picture_after_sound),
                 pct(readback),
                 pct(total),
             ));
@@ -1873,9 +1961,14 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             ));
         }
 
-        // SAFETY: registered above with the same pair; `shown` drops after.
-        unsafe { remove_raw(on_frame, param) };
+        // SAFETY: registered above with the same pairs; `shown` and `heard`
+        // drop after.
+        unsafe {
+            remove_raw(on_frame, param);
+            remove_raw_audio(0, on_audio, audio_param);
+        }
         drop(shown);
+        drop(heard);
         Ok(lines.join("\n"))
     }
 

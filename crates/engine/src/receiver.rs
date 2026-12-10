@@ -170,6 +170,8 @@ pub enum Status {
         /// The sender predates audio-only connections and sends video this
         /// receiver drops: update it to save the bandwidth.
         unwanted_video: bool,
+        /// The sender may send video: it does not list [`Codec::NoVideo`].
+        sends_video: bool,
     },
     /// The sender is in Paired mode and this receiver has no code for it, or
     /// (`rejected`) the sender refused the code.
@@ -1091,6 +1093,9 @@ fn session(
         codec: sender.codecs.first().cloned().unwrap_or(Codec::Jpeg),
         encrypted,
         unwanted_video: !shared.config.video && !subscribed,
+        // Senders before the capability may lack video too; they are
+        // waited for.
+        sends_video: !sender.codecs.contains(&Codec::NoVideo),
     });
 
     let session_done = Arc::new(AtomicBool::new(false));
@@ -1257,7 +1262,11 @@ fn read_messages(
                 let decoder = match codec {
                     Codec::Jpeg => &decoders.jpeg,
                     Codec::H264 | Codec::Hevc => &decoders.stream,
-                    Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::Unknown(_) => {
+                    Codec::JpegStrips
+                    | Codec::Subscribe
+                    | Codec::Reports
+                    | Codec::NoVideo
+                    | Codec::Unknown(_) => {
                         continue;
                     }
                 };

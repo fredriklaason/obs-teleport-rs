@@ -166,6 +166,45 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   packets on track 2 came back sample-exact through a Teleport RS Audio
   Track source (`cargo xtask smoke`).
 
+### A fixed delay after capture
+
+Measured 2026-12-10 with `cargo xtask smoke --release` (1080p60 JPEG over
+localhost, M5 Pro), the code before and after on the same machine. The
+smoke now also sends 1/60 s of audio with each frame, at a level that
+counts it, and a raw audio callback on track 1 hears when each frame's
+sound plays in OBS's mix.
+
+| Per connection, p50 | Before (OBS's buffering) | After (the source paces) |
+|---|---|---|
+| Delay the source picked | none; OBS took it from the first frame | 25 ms on 26 of 27 connections over three runs, once 30 ms |
+| Push → the tick that shows the frame | 17.6 to 45.6 ms over 18 connections in two runs | 18 to 33 ms where the delay was 25 ms (the delay ± the frame grid) |
+| Push → its sound in OBS's mix | 7.3 to 8.0 ms | delay + 5 to 8 ms (32.0 ms at 25) |
+| Picture after its sound | +9.9 ms in the one run measured; moves with the picture's delay | -15 to +3 ms |
+| Frames shown | 300 / 300 | 300 / 300 (294 before the tick choice was made sticky) |
+
+- The picture can only change at a render tick, so it lands within half
+  an interval (8.3 ms) plus 3 ms of capture + the delay. Between two OBS
+  instances the phase of their ticks drifts with their clocks, so every
+  video source, a capture card's too, wanders within that half frame. The
+  number a microphone offset needs is the delay itself, and that no
+  longer changes per connection.
+- OBS places this source's audio 5 to 8 ms after the timestamp it is
+  given, the code before as much as after, whether the audio reaches it
+  as late as its timestamp or 20 ms early. Not investigated further; it
+  is why the picture leads its sound by a few ms on average.
+- The delay is picked from the second latest of the frames between 0.5
+  and 1 s into a connection, plus half a tick, 3 ms for the sticky tick
+  choice, the 4 ms lead and 2 ms headroom, rounded up to 5 ms. A fourth
+  run, while the machine was busy, picked 30, 40 and 75 ms on three of its
+  connections; a busy start costs that connection extra delay, never
+  dropped or stuttering frames.
+- A frame due near the halfway point between ticks used to land on
+  either tick with jitter, putting two frames on one tick and none on the
+  next (6 of 300 never shown). It now takes the tick after its
+  predecessor's when that is within half an interval plus 3 ms.
+- Cost: each frame is copied once more, into the pacer's queue (3 MB at
+  1080p I420), outside any lock the pacer's thread waits on.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
