@@ -53,14 +53,16 @@ impl Episode {
         }
     }
 
-    pub(crate) fn hit(&self, context: &str) {
+    /// `context` is formatted only when a line is logged, so a hot path can
+    /// pass `format_args!` for free.
+    pub(crate) fn hit(&self, context: impl std::fmt::Display) {
         self.count.fetch_add(1, Ordering::Relaxed);
         if !self.active.swap(true, Ordering::AcqRel) {
             log::warn!("{context}: {} started", self.what);
         }
     }
 
-    pub(crate) fn clear(&self, context: &str) {
+    pub(crate) fn clear(&self, context: impl std::fmt::Display) {
         if self.active.swap(false, Ordering::AcqRel) {
             let n = self.count.swap(0, Ordering::Relaxed);
             log::info!("{context}: {} ended after {n}", self.what);
