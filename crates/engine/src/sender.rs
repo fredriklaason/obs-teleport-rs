@@ -57,6 +57,13 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 /// Connections allowed to be handshaking at once; more are closed at accept.
 const MAX_HANDSHAKING: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A receiver's queue that backed up, or video dropped for it, counts as a
+/// busy network once the receiver is heard from after it, within this
+/// long. A receiver pings every 500 ms, so one that is still there is
+/// heard well within it; one behind a path that carries nothing, such as a
+/// path it failed over from (docs/DESIGN.md §5), is not, and lowering the
+/// quality for it would ease nothing.
+const HEARD_AFTER_NS: u64 = 2_000_000_000;
 /// Unsent pongs kept per receiver.
 const MAX_PONGS: usize = 8;
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
@@ -999,7 +1006,9 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
 
     // Read until Bye, EOF or error, answering clock pings.
     loop {
-        match proto::read_message(&mut reader) {
+        let message = proto::read_message(&mut reader);
+        conn.heard_ns.store(clock::now(), Ordering::Relaxed);
+        match message {
             Ok(Some(Message::Bye(_)) | None) => break,
             Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
             Ok(Some(Message::ReceiverReport(report))) => {
@@ -1217,6 +1226,11 @@ struct Conn {
     reported_drops: AtomicBool,
     /// `dropped` when the governor last asked.
     dropped_seen: AtomicU64,
+    /// When the last message from it arrived.
+    heard_ns: AtomicU64,
+    /// Since when its queue backed up or video was dropped for it, until
+    /// it was heard from; 0 for not.
+    backed_up_since: AtomicU64,
     /// When it connected, and what was written to it since, for the log.
     connected_at: u64,
     sent_frames: AtomicU64,
@@ -1265,6 +1279,8 @@ impl Conn {
             congested_reports: AtomicU32::new(0),
             reported_drops: AtomicBool::new(false),
             dropped_seen: AtomicU64::new(0),
+            heard_ns: AtomicU64::new(clock::now()),
+            backed_up_since: AtomicU64::new(0),
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
@@ -1386,13 +1402,28 @@ impl Conn {
     /// was asked: two reports in a row showed frames queueing, a report
     /// said frames were dropped, this sender dropped video for it, or more
     /// than one frame interval of video waits in its queue. The last two
-    /// count receivers too old to send reports.
+    /// count receivers too old to send reports, and only once the
+    /// receiver is heard from after them ([`HEARD_AFTER_NS`]).
     fn busy(&self, frame_interval_ns: u64) -> bool {
         let queueing = self.congested_reports.load(Ordering::Relaxed) >= 2;
         let reported_drops = self.reported_drops.swap(false, Ordering::Relaxed);
         let dropped = self.dropped.load(Ordering::Relaxed);
         let dropped_here = self.dropped_seen.swap(dropped, Ordering::Relaxed) < dropped;
-        queueing || reported_drops || dropped_here || self.queued_video_ns() > frame_interval_ns
+        let backed_up = dropped_here || self.queued_video_ns() > frame_interval_ns;
+        let now = clock::now();
+        let mut since = self.backed_up_since.load(Ordering::Relaxed);
+        if backed_up && since == 0 {
+            since = now;
+        } else if !backed_up && now.saturating_sub(since) > HEARD_AFTER_NS {
+            since = 0;
+        }
+        let heard_after = since != 0 && self.heard_ns.load(Ordering::Relaxed) > since;
+        if heard_after && !backed_up {
+            // Counted once now that it is heard; it has cleared since.
+            since = 0;
+        }
+        self.backed_up_since.store(since, Ordering::Relaxed);
+        queueing || reported_drops || heard_after
     }
 
     /// Capture time between the oldest and newest queued video frame. Only

@@ -146,7 +146,8 @@ numbers:
 
 **Status (2026-12-10): built.** Failover, the status line, the loopback
 tests, the chaos fault `path-dies`, a smoke check of the freeze in OBS,
-the shorter settle and coming back are in. It differs from the plan
+the shorter settle, coming back, and a fix for the quality governor
+following the connection left behind are in. It differs from the plan
 here:
 
 - Quiet is not "nothing for 500 ms": an encoder restart, a codec change
@@ -211,6 +212,18 @@ here:
   four runs, and the longest stretch without a new frame from the
   revival on was 17 to 33 ms, one 60 fps tick at most. H.264/HEVC
   coming back is covered by the code path only, not measured.
+- The connection left behind lowered the JPEG quality. With adaptive
+  quality on, its queue backed up behind the silent path and the
+  governor took two steps, 90 to 82 (loopback, 640×480 noise at 30 fps,
+  2 of 2 runs), before the write timeout ended it. The sender now
+  counts a queue that backed up, or video dropped for a receiver, only
+  once that receiver is heard from after it (pings come every 500 ms);
+  over a dead path nothing comes. Quality stayed at 90 in 5 of 5 runs.
+  No wire change, and no connection is ended by receiver id. Real
+  congestion still counts, a ping later at most: `cargo harness --rate
+  --check` afterwards dropped nothing in the halved step, held 82 to 90
+  (mean 84.6) with p95 latency 39 ms, and was back at 90 3 s after the
+  link recovered, as before.
 
 - While a connection is streaming video and nothing at all has arrived
   for 500 ms (frames come every 17 ms, pongs every 500 ms), race the

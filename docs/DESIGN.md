@@ -247,7 +247,11 @@ for it with a Hello capability, as `VideoPart` is.
   silence timeout below applies as before. The sender serves the new
   connection at once; the old one ends on its write timeout once the
   socket buffers fill, or when the path carries the receiver's close. It
-  is not ended by receiver id: duplicated sources share one.
+  is not ended by receiver id: duplicated sources share one. Its backed-up
+  queue does not lower the JPEG quality (§8): the sender counts a queue
+  that backed up, or video dropped for a receiver, only once that
+  receiver is heard from after it (it pings every 500 ms), and nothing
+  arrives over the path it left.
 - **Coming back.** While a connection streams over a path whose kind of
   link ranks below wired (by the ranking above), its watcher tries the
   sender's other addresses every 10 s, closing before any Hello those
@@ -567,9 +571,14 @@ out darker on the receiver.
   max(2 ms, 15 % of the frame interval) twice in a row, when a report says
   it dropped frames as behind, when the sender dropped video for it, or
   when more than one frame interval of video waits in its queue (the last
-  two also cover receivers too old to report). While busy, quality drops
-  by 4, at most once a second, to 70 at the lowest (or the user's
-  quality, if lower); after 5 s clear it climbs one point a second back to
+  two also cover receivers too old to report). Those last two count once
+  the receiver is heard from after them, within 2 s: a receiver pings
+  every 500 ms, and one left behind a dead path by a failover (§5) is
+  heard from no more, so its queue backing up does not lower the quality
+  for the path it moved to (it took two steps, 90 to 82, before). While
+  busy, quality drops by 4, at most once a second, to 70 at the lowest
+  (or the user's quality, if lower); after 5 s clear it climbs one point
+  a second back to
   "JPEG Quality". It logs when it starts lowering and when quality is back,
   the minute log gives the mean and lowest quality, and the Tools dialog
   shows the quality while it is lowered. `cargo harness --rate` halves a
