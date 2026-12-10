@@ -438,7 +438,9 @@ out darker on the receiver.
   "Show frames as soon as they arrive" plays at once instead, with no
   delay.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A
-  picture source can be told one microphone and one camera of its OBS:
+  picture source can be told one microphone and one camera of its OBS,
+  picked from lists of capture-device source types only (a source picked
+  before stays listed):
   each picked delay is added to the microphone's Sync Offset and set on a
   Video Delay (Async) filter named "Teleport RS Delay" on the camera. Only
   the amount it added is ever changed (the source saves it with its

@@ -208,7 +208,12 @@ the streaming PC, each on its own fader:
 gameplay they react to arrives the delay later, so voice and face come
 slightly early. Pick them in the Teleport RS source under "Delay
 Microphone to Match" and "Delay Camera to Match", and each new connection
-delays them by the delay it picked:
+delays them by the delay it picked. The lists show only devices: the
+microphone list has Mic/Aux, Audio Input Capture sources and cameras with
+sound, the camera list Video Capture Device, capture card and NDI
+sources. A microphone that OBS does not capture yet needs one of those
+first (Settings → Audio → Mic/Auxiliary Audio, or an Audio Input Capture
+source).
 
 - the microphone's Sync Offset (Edit → Advanced Audio Properties) gets the
   delay added to the offset you set yourself, which is kept;
