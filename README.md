@@ -36,19 +36,33 @@
 Built for two-PC streaming: play on one computer, stream from the other,
 connected by a network cable instead of a capture card.
 
-- **Fast.** 1080p60 is coded and decoded in under 2 ms, 4K60 in about
-  4 ms. An hour-long stress test pushed 11 hours of 1080p60 frames
-  through without losing one unaccounted for. See
-  [Performance](#performance).
+- **As quick as a capture card, without one.** Picture and sound play on
+  the streaming PC about 45 ms after the gaming PC's OBS renders the
+  frame, about 30 ms with the experimental Faster Frame Capture. Coding
+  and decoding take under 2 ms of that at 1080p60; the rest is the
+  network, the sending OBS handing the frame over, and room to spare so
+  every frame plays evenly. See [Performance](#performance).
+- **Lip sync built in.** Picture and every audio track play at one fixed
+  delay, the same for the whole connection, and the source can delay the
+  streaming PC's microphone and camera by that same amount, so voice,
+  face and gameplay line up.
+- **Every audio track on its own fader.** Game, voice chat, music and
+  microphone each arrive as their own source on the streaming PC, in sync
+  with the picture, and alerts can go back to the gaming PC's headset.
 - **No setup.** Senders show up by name on the receiving computer; no IP
-  addresses or ports to type.
+  addresses or ports to type. A cable straight between the two PCs is
+  found and used on its own, the faster link first.
 - **Whole output or one source.** Send OBS's program output with its audio
-  tracks and extra canvases, or a single scene, camera or overlay, with
-  transparency.
-- **Hardware codecs for Wi-Fi.** HEVC and H.264 through OBS's own hardware
-  encoders when bandwidth is short.
+  tracks and extra canvases, a vertical one too, or a single scene,
+  camera or overlay, with transparency.
+- **Rides out a bad moment.** A dropped connection freezes the last frame
+  instead of flashing black, JPEG can lower its quality instead of
+  dropping frames when the network is busy, and HEVC or H.264 through
+  OBS's hardware encoders suit Wi-Fi.
 - **Optional encryption** with a pairing code for shared networks.
-- **Measured latency** shown in the source's properties.
+- **Tested hard.** No frame lost in 10 minutes of 1080p60, and an
+  hour-long stress test pushed 11 hours of 1080p60 frames through with
+  flat memory and sample-exact audio.
 
 Works with OBS Studio 32.0 or newer on Windows (x64, arm64), macOS (Apple
 silicon and Intel) and Linux (x86_64, aarch64). Both computers need Teleport
@@ -107,12 +121,16 @@ encode and the recording.
 
 Compared with a capture card:
 
-- **No HDMI chain.** Nothing to mirror or duplicate, no HDCP problems, and
-  any canvas size or frame rate.
-- **Less delay.** About 6.5 ms at 1080p60 over gigabit Ethernet and
-  5 ms at 1440p60 over 2.5 GbE, against a frame or more for most cards.
-- **No card to buy.** A network cable, straight between the two PCs if you
-  like (see [Which network?](#which-network)).
+| | Teleport RS | Capture card |
+|---|---|---|
+| Delay on the streaming PC | About 45 ms after the gaming PC's OBS renders the frame (about 30 ms with the experimental Faster Frame Capture), fixed for the whole connection | Varies by card and mode; [measured in OBS](https://obsproject.com/forum/resources/capture-card-documentation-latency-decode-modes-formats-more.777/) at several frames for many cards |
+| Audio | Every audio track as its own source with its own fader, in step with the picture | The gaming PC's sound as one mix |
+| Microphone and camera on the streaming PC | Delayed to match the gameplay by the source itself | Lined up by hand with a Sync Offset |
+| Picture | Any canvas size and frame rate, extra canvases (a vertical one too), single sources with transparency | What the card accepts over HDMI, one display |
+| Display setup | None | Mirror or duplicate a display; HDCP can blank the picture |
+| Alerts in the gaming PC's headset | Sent back over the same network | Needs a separate audio path |
+| Hardware | A network cable; a €20–30 2.5 GbE adapter for 4K60 with JPEG | The card |
+| On the gaming PC | OBS with your scenes, sending its output | Nothing |
 
 What stays on the gaming PC is OBS's own rendering of your scenes; what
 moves is the stream encode. Teleport RS itself is light: sender and
