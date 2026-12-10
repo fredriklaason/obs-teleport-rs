@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -34,7 +34,7 @@ use crate::clock;
 use crate::discovery::{Discovery, is_link_local};
 use crate::netinfo::{self, Link, Medium};
 use crate::stats::{Recorder, Stats};
-use crate::util::{Episode, STATS_LOG_INTERVAL_NS, lock, sleep_unless};
+use crate::util::{Episode, STATS_LOG_INTERVAL_NS, hang_up, lock, sleep_unless};
 
 /// A JPEG frame this much older than the newest shown is a restarted source
 /// clock (a device reopened), not a late frame, and is shown.
@@ -683,7 +683,7 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(socket) = lock(&self.shared.socket).take() {
-            let _ = socket.shutdown(Shutdown::Both);
+            hang_up(&socket);
         }
         // The connection thread exits first and drops the job senders, which
         // ends the decoders.
@@ -829,7 +829,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             // D7). Shutting the socket down ends the session's pinger.
             Err(_) => {
                 if let Some(socket) = lock(&shared.socket).as_ref() {
-                    let _ = socket.shutdown(Shutdown::Both);
+                    hang_up(socket);
                 }
                 log::error!(
                     "{}: the connection stopped after a panic",
@@ -1455,7 +1455,7 @@ fn stream(
     };
     let result = read_media(shared, &mut reader, generation, decoders, &liveness);
     session_done.store(true, Ordering::Release);
-    let _ = socket.shutdown(Shutdown::Both);
+    hang_up(&socket);
     let _ = pinger.join();
     if let Some(watcher) = watcher {
         let _ = watcher.join();
@@ -1639,7 +1639,7 @@ fn watch_path(w: &Watch) {
                     return;
                 }
                 *lock(&w.moved) = Some(next);
-                let _ = w.socket.shutdown(Shutdown::Both);
+                hang_up(&w.socket);
                 return;
             }
             continue;
@@ -1672,7 +1672,7 @@ fn watch_path(w: &Watch) {
                         moved_from: None,
                     },
                 });
-                let _ = w.socket.shutdown(Shutdown::Both);
+                hang_up(&w.socket);
                 return;
             }
         }
@@ -1990,7 +1990,7 @@ impl Standby {
         let pinger = match pinging {
             Ok(pinger) => pinger,
             Err(e) => {
-                let _ = socket.shutdown(Shutdown::Both);
+                hang_up(&socket);
                 let _ = reading.join();
                 return Err(e);
             }
@@ -2059,7 +2059,7 @@ impl Drop for Standby {
         self.state.quiet.store(true, Ordering::Release);
         if self.reader.is_some() {
             // Not handed over: close it, which ends the reader.
-            let _ = self.socket.shutdown(Shutdown::Both);
+            hang_up(&self.socket);
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -2290,7 +2290,7 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         for socket in lock(&self.sockets).iter().flatten() {
-            let _ = socket.shutdown(Shutdown::Both);
+            hang_up(socket);
         }
     }
 }

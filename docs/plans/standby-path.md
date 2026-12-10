@@ -1,8 +1,10 @@
 # Plan: a standby path
 
-**Status (2026-12-10):** phase 1, the failover, is built; its status below
-says how it differs from the plan. Phase 2, coming back to the better
-path and a shorter settle, is not.
+**Status (2026-12-10):** both phases are built; each phase's status below
+says how it differs from the plan. Everything was measured on one Mac,
+over loopback and in headless libobs. Not done yet: a run on two machines
+with a real cable and Wi-Fi, and any run of the failover on Windows,
+where its first run in CI hung (see phase 1).
 
 Goal: a stream that keeps playing when the path it is on goes away (a
 cable is pulled, an adapter resets) while another path to the same sender
@@ -78,6 +80,16 @@ are in. It differs from the plan here:
   at most: `cargo harness --rate --check` afterwards dropped nothing in
   the halved step, held 82 to 90 (mean 84.6) with p95 latency 39 ms, and
   was back at 90 3 s after the link recovered, as before.
+- On Windows the failover as first built could not take effect before
+  the old connection's 5 s of silence ran out. The watcher ends the old
+  connection by shutting its socket down, which wakes the reader on Unix
+  and not on Windows (Rust's own tests skip that case there), and the
+  path being dead, nothing else woke it. CI's Windows job hung in the
+  failover test on 2026-12-10, every other test passing. Every place
+  that ends a connection from another thread now also cancels the
+  waiting read on Windows (`util::hang_up`, docs/DESIGN.md §5), which
+  fixes the same wait when a source or sender is removed over a dead
+  path. Type-checked for Windows only: it has not run there yet.
 - Measured on loopback: frames show again 560 to 610 ms after the path
   goes silent (5 runs), 585 to 742 ms in two chaos runs (seed 11), down
   from 5 s and more. In OBS (`cargo xtask smoke --release`, which

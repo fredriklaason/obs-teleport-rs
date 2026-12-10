@@ -290,6 +290,15 @@ for it with a Hello capability, as `VideoPart` is.
   writes 2 s, 5 s for the whole handshake; sender writes 2 s; a receiver
   gives up after 5 s with nothing from its sender, which pongs every 500 ms. Shutdown
   closes sockets to unblock readers, so destroy never waits on the network.
+- Ending a connection from a thread other than its reader (a stop, a
+  failover or a move to another path, a sender's write timeout) shuts
+  its socket down (`util::hang_up`). That wakes the read waiting on it on
+  Unix. On Windows it does not: the read stays until something arrives or
+  its timeout passes, and over a path that carries nothing (a pulled
+  cable) nothing arrives, so a receiver waited out its 5 s there and a
+  sender, which reads with no timeout, until keepalive gave the
+  connection up. There the waiting read is cancelled too (`CancelIoEx`);
+  the socket, shut down first, refuses the read after it.
 
 ## 6. Media (`crates/media`)
 
