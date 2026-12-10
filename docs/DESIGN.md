@@ -213,7 +213,12 @@ for it with a Hello capability, as `VideoPart` is.
 - **Listening.** With no interface pinned, the sender listens on one
   dual-stack socket (`[::]`, `IPV6_V6ONLY` off), or on `0.0.0.0` plus an
   IPv6-only socket where dual-stack is refused. IPv4 peers on the
-  dual-stack socket are mapped back to plain IPv4 addresses.
+  dual-stack socket are mapped back to plain IPv4 addresses. An automatic
+  port (0) is one the OS first gave an IPv4 socket, released and bound
+  again dual-stack without `SO_REUSEADDR`: macOS gives a `[::]:0` socket
+  the next port in order after looking at IPv6 sockets only, so the port
+  could be one another program listens on over IPv4, and that program,
+  not the sender, then got the IPv4 receivers.
 - **Link-local.** Discovery keeps the scope id mdns-sd reports for
   `fe80::` addresses (the interface they were heard on), so a sender on a
   bare cable is reachable at once over IPv6 link-local; Windows takes up to

@@ -60,6 +60,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Unsent pongs kept per receiver.
 const MAX_PONGS: usize = 8;
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// Ports to try for an automatic one. A try fails when an IPv6 socket has
+/// the port, or something took it in the moment after it was found unused.
+const AUTO_PORT_TRIES: usize = 16;
 /// How often each receiver gets a `SenderStats`.
 const STATS_INTERVAL_NS: u64 = 1_000_000_000;
 
@@ -759,22 +762,58 @@ fn listen(bind: Option<IpAddr>, port: u16) -> io::Result<Vec<TcpListener>> {
     Ok(listeners)
 }
 
+/// One socket for IPv4 and IPv6 on `port`, or on a port no other socket
+/// has if `port` is 0.
+///
+/// Binding `[::]:0` does not find such a port on macOS, which gives a
+/// dual-stack socket a port after looking at IPv6 sockets only, and gives
+/// ports out in order: the next one may be where another program listens
+/// over IPv4. That program, bound to the more specific address, then gets
+/// the receivers that come over IPv4 and the sender only those over IPv6.
+/// So the port is first one the OS gives an IPv4 socket, which no socket
+/// that takes IPv4 has, and the bind here fails if an IPv6 socket has it.
 fn dual_stack(port: u16) -> io::Result<TcpListener> {
-    v6_listener(port, false)
+    if port != 0 {
+        return v6_listener(port, false, true);
+    }
+    let mut in_use = None;
+    for _ in 0..AUTO_PORT_TRIES {
+        match v6_listener(unused_ipv4_port()?, false, false) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => in_use = Some(e),
+            listener => return listener,
+        }
+    }
+    Err(in_use.unwrap_or_else(|| io::ErrorKind::AddrInUse.into()))
+}
+
+/// A port no socket that takes IPv4 is bound to, at any address: the one
+/// the OS gives an IPv4 socket that may not share its port. It is free
+/// again on return, for the caller to bind.
+fn unused_ipv4_port() -> io::Result<u16> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0).into())?;
+    let addr = socket.local_addr()?;
+    addr.as_socket()
+        .map(|addr| addr.port())
+        .ok_or_else(|| io::Error::other("an IPv4 socket has no port"))
 }
 
 fn v6_only(port: u16) -> io::Result<TcpListener> {
-    v6_listener(port, true)
+    v6_listener(port, true, true)
 }
 
-fn v6_listener(port: u16, only_v6: bool) -> io::Result<TcpListener> {
+/// `reuse` as std's `TcpListener::bind` does on Unix, so a restarted sender
+/// gets its fixed port back while old connections linger in TIME_WAIT.
+/// Without it the bind fails if any IPv6 socket has the port, even one at
+/// another address such as `[::1]`: what a port picked for the sender needs.
+fn v6_listener(port: u16, only_v6: bool, reuse: bool) -> io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(only_v6)?;
-    // As std's `TcpListener::bind` does on Unix, so a restarted sender
-    // gets its fixed port back while old connections linger in TIME_WAIT.
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
+    if cfg!(unix) {
+        socket.set_reuse_address(reuse)?;
+    }
     socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
     socket.listen(128)?;
     Ok(socket.into())
