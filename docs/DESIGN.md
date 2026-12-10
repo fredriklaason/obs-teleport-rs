@@ -189,6 +189,12 @@ for it with a Hello capability, as `VideoPart` is.
 
 - Sender announces via mDNS with TXT keys `id`, `name`, `proto`, `auth=psk|open`,
   `streams=hevc,jpeg`, `av=1`, `ver`.
+- **Names.** Each start of a sender announces as instance `<id>-<port>` on
+  host `obs-teleport-rs-<id prefix>-<port>.local.`, without probing.
+  Restarted under the old names, its records matched the old ones but for
+  the port, so the old one's goodbye and mdns-sd's once-a-second multicast
+  limit hid the new port from receivers. Receivers keep one entry per `id`,
+  from its most recently resolved record.
 - **NIC binding.** A sender "Interface" dropdown (from `if-addrs`; default: all)
   binds the listener and restricts mDNS announcements to that interface. The
   receiver has an optional "Connect from interface" setting, applied with

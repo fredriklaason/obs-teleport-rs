@@ -99,9 +99,10 @@ impl Peers {
     }
 
     /// One peer per sender id, from its most recently resolved record. A
-    /// sender from 1.2.2 or earlier that restarts renames its announcement
-    /// ("<id> (2)") while the old name may still resolve, to the old port or
-    /// the new one, until it expires.
+    /// restarted sender announces under a new name (from its port) while
+    /// the old one is answered until its goodbye expires. One from 1.2.2 or
+    /// earlier renames its announcement ("<id> (2)"), and the old name may
+    /// still resolve, to the old port or the new one, until it expires.
     fn current(&self) -> Vec<Peer> {
         let mut newest: HashMap<&str, &(u64, Peer)> = HashMap::new();
         for record in self.by_name.values() {
@@ -162,21 +163,27 @@ impl Discovery {
         port: u16,
         only: Option<IpAddr>,
     ) -> io::Result<Announcer> {
-        let host = format!("obs-teleport-rs-{}.local.", short(&announce.id));
+        // Each start of a sender gets its own instance and host name, from
+        // its port. OBS restarts a sender under the same id on a new port
+        // whenever its codec changes. Under the same names, the new records
+        // would match the old ones but for the SRV port: the old one's
+        // goodbyes (sent twice, the second 120 ms after the first) would
+        // mark them expiring, and mdns-sd's one-multicast-per-second limit
+        // would strip them from the new one's first announcement. A
+        // receiver then got no event for the new port and could keep
+        // listing the old one. Receivers keep one entry per sender id.
+        let instance = format!("{}-{port}", announce.id);
+        let host = format!("obs-teleport-rs-{}-{port}.local.", short(&announce.id));
         let properties: Vec<(&str, String)> = announce.to_txt();
         let info = match only {
-            Some(ip) => {
-                ServiceInfo::new(SERVICE_TYPE, &announce.id, &host, ip, port, &properties[..])
-                    .map_err(io::Error::other)?
-            }
-            None => ServiceInfo::new(SERVICE_TYPE, &announce.id, &host, (), port, &properties[..])
+            Some(ip) => ServiceInfo::new(SERVICE_TYPE, &instance, &host, ip, port, &properties[..])
+                .map_err(io::Error::other)?,
+            None => ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, &properties[..])
                 .map_err(io::Error::other)?
                 .enable_addr_auto(),
         };
-        // No probing: the instance name is a UUID, so another host never
-        // claims it. A sender restarted under the same id probes while its
-        // old record is still answered, and mdns-sd would rename the new one
-        // "<id> (2)", which receivers list as a second sender.
+        // No probing: the instance name is a UUID and a port this sender
+        // holds, so no other sender claims it.
         let mut info = info;
         info.set_requires_probe(false);
         let fullname = info.get_fullname().to_owned();
@@ -381,6 +388,18 @@ mod tests {
             socket_addr(&v4, 7000),
             Some("169.254.3.9:7000".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn a_restarted_sender_is_listed_once_at_its_new_port_until_its_old_name_expires() {
+        let mut peers = Peers::default();
+        peers.resolved("a-7000._obsteleport-rs._tcp.local.".into(), peer("a", 7000));
+        // Restarted: announced under a name from its new port while the old
+        // one is still answered.
+        peers.resolved("a-7001._obsteleport-rs._tcp.local.".into(), peer("a", 7001));
+        assert_eq!(ports(&peers), [("a".into(), 7001)]);
+        peers.removed("a-7000._obsteleport-rs._tcp.local.");
+        assert_eq!(ports(&peers), [("a".into(), 7001)]);
     }
 
     #[test]
