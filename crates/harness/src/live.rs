@@ -435,6 +435,8 @@ pub struct Live {
     pub jitter_ns: u64,
     jitter_state: u64,
     pub pushed_frames: u64,
+    /// The sender adapts its JPEG quality to the network.
+    adaptive_quality: bool,
 }
 
 impl Live {
@@ -445,6 +447,7 @@ impl Live {
         discovery: &Arc<Discovery>,
         link_mbps: Option<f64>,
         chaos: bool,
+        adaptive_quality: bool,
     ) -> Result<Live, String> {
         let t0 = engine::clock::now();
         let mut live = Live {
@@ -473,6 +476,7 @@ impl Live {
             jitter_ns: 0,
             jitter_state: 0x9E37_79B9_7F4A_7C15,
             pushed_frames: 0,
+            adaptive_quality,
         };
         live.start_sender()?;
         let upstream = ([127, 0, 0, 1], live.sender_port()).into();
@@ -511,6 +515,7 @@ impl Live {
                 pairing: None,
                 codec: s.encoder.map_or(Codec::Jpeg, |e| e.codec().0),
                 quality: s.quality,
+                adaptive_quality: self.adaptive_quality,
                 has_video: true,
                 audio_tracks: 1,
             },
@@ -753,6 +758,22 @@ impl Live {
                 }
             }
         }
+    }
+
+    /// The sender's JPEG quality of the latest frame.
+    pub fn quality(&self) -> Option<u8> {
+        self.sender.as_ref().map(Sender::quality)
+    }
+
+    /// The link capacity the receiver's latest report estimated.
+    pub fn link_estimate_mbps(&self) -> Option<f64> {
+        self.sender
+            .as_ref()?
+            .receivers()
+            .first()?
+            .report
+            .map(|r| f64::from(r.capacity_kbps) / 1e3)
+            .filter(|&mbps| mbps > 0.0)
     }
 
     /// The engine's statistics and queues right now.

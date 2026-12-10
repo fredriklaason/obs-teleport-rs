@@ -9,6 +9,7 @@
 //!               [--link <Mbit/s>] [--check]
 //! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
 //! cargo harness --sync <duration> [--link <Mbit/s>] [--check]
+//! cargo harness --rate [--only <scenario>] [--link <Mbit/s>] [--check]
 //! ```
 //!
 //! - `--soak` streams one scenario (default `game-1440p60`) for hours and
@@ -20,6 +21,9 @@
 //!   seeded faults fire (see `chaos.rs`).
 //! - `--sync` checks that an audio-only receiver stamps audio within 1 ms
 //!   of a video receiver of the same sender (see `sync.rs`).
+//! - `--rate` halves the link's rate for 30 s, once at fixed JPEG quality
+//!   and once with the sender adapting it, and compares drops (see
+//!   `rate.rs`).
 //!
 //! - `--load` keeps that many cores busy in child processes while scenarios
 //!   run (default 1), the way OBS's own rendering does on a streaming
@@ -42,6 +46,7 @@ mod chaos;
 mod link;
 mod live;
 mod pattern;
+mod rate;
 mod report;
 mod scenario;
 mod soak;
@@ -73,6 +78,7 @@ struct Args {
     chaos: Option<Duration>,
     seed: Option<u64>,
     sync: Option<Duration>,
+    rate: bool,
 }
 
 /// Child processes that each keep a core busy, stopped on drop. A child
@@ -140,6 +146,7 @@ fn parse() -> Result<Args, String> {
         chaos: None,
         seed: None,
         sync: None,
+        rate: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -187,6 +194,7 @@ fn parse() -> Result<Args, String> {
             }
             "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
             "--sync" => args.sync = Some(live::parse_duration(&value()?)?),
+            "--rate" => args.rate = true,
             "--seed" => {
                 args.seed = Some(
                     value()?
@@ -282,15 +290,16 @@ fn main() -> ExitCode {
         .iter()
         .filter(|m| m.is_some())
         .count()
+        + usize::from(args.rate)
         > 1
     {
-        eprintln!("harness: --soak, --chaos and --sync are separate runs");
+        eprintln!("harness: --soak, --chaos, --sync and --rate are separate runs");
         return ExitCode::from(2);
     }
     // The long-run modes pick their own defaults.
     let default_only: Vec<String> = if !args.only.is_empty() {
         Vec::new()
-    } else if args.soak.is_some() {
+    } else if args.soak.is_some() || args.rate {
         vec!["game-1440p60".into()]
     } else if args.chaos.is_some() {
         vec!["game-1080p60".into(), "h264-game-1080p60".into()]
@@ -354,6 +363,17 @@ fn main() -> ExitCode {
         eprintln!("harness: sync for {duration:?}…");
         let report = sync::run(duration, &discovery, args.link_mbps, commit());
         let summary = sync::summary_markdown(&report);
+        let failed = report.checks.iter().filter(|c| !c.ok).count();
+        return finish_long_run(&args, &summary, &report, failed, report.error.is_some());
+    }
+    if args.rate {
+        let [s] = &scenarios[..] else {
+            eprintln!("harness: --rate runs one JPEG scenario; give one --only");
+            return ExitCode::from(2);
+        };
+        let _load = Load::start(args.load);
+        let report = rate::run(s, &discovery, args.link_mbps, commit());
+        let summary = rate::summary_markdown(&report);
         let failed = report.checks.iter().filter(|c| !c.ok).count();
         return finish_long_run(&args, &summary, &report, failed, report.error.is_some());
     }

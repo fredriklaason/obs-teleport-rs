@@ -146,6 +146,7 @@ Each sender has these settings:
 | Stream Name | The name receivers see. Blank uses the name people know the computer by: the Mac's name as AirDrop shows it, or on Windows the device name, with a generated DESKTOP-… name shown as "Fredrik's PC" |
 | Codec (whole output only) | JPEG: lowest delay, needs wired gigabit. HEVC or H.264: OBS's hardware encoder, far less bandwidth, for Wi-Fi |
 | JPEG Quality or Bitrate | JPEG quality (90: about 300 Mbit/s at 1080p60, 500 at 1440p60), or the HEVC/H.264 bitrate in Mbps |
+| Lower Quality When the Network Is Busy (JPEG) | Off by default. When on, JPEG Quality is the most the sender uses: when the network can't keep up, it lowers quality in steps (to 70 at the lowest) instead of dropping frames, and raises it again once the network is clear. Tools → Teleport RS shows the quality while it is lowered |
 | Keyframe Interval (HEVC/H.264, under Show Advanced) | 2 s by default. Fewer keyframes lower latency and sharpen the picture; 1 s lets receivers catch up fastest, 4 s waits up to 4 s to catch up above 65 Mbps |
 | Security | Open (default; no encryption, for trusted networks) or Paired (encrypted, needs the sender's code) |
 | Pairing Code | Paired mode: copy this to the receiver. Clearing the field makes a new code and disconnects every receiver. |
@@ -258,8 +259,10 @@ private networks, and make sure the network is set to Private.
 1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet, and
 4K60 needs 2.5 GbE (see [Which network?](#which-network)). If the
 sender's OBS log says "receiver lagging", the link or the receiving PC
-can't keep up. On Wi-Fi or a 100 Mbit link, lower JPEG Quality or switch
-the codec to HEVC or H.264. Leave "Show frames as soon as they arrive"
+can't keep up. If that happens only now and then (another download, a
+busy switch), turn on "Lower Quality When the Network Is Busy". On Wi-Fi
+or a 100 Mbit link, lower JPEG Quality or switch the codec to HEVC or
+H.264. Leave "Show frames as soon as they arrive"
 off.
 
 **"Needs a pairing code" or "rejected the pairing code".** The sender uses

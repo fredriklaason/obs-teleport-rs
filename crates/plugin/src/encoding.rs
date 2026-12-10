@@ -100,13 +100,14 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
     );
 }
 
-/// Shows the settings that apply: JPEG quality for JPEG; encoder, bitrate
+/// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
 /// and, under Show Advanced, keyframe interval for HEVC and H.264.
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
     let advanced = settings.bool(crate::sender::ADVANCED);
     for (name, visible) in [
         (crate::sender::QUALITY, !encoded),
+        (crate::sender::ADAPTIVE_QUALITY, !encoded),
         (ENCODER, encoded),
         (BITRATE, encoded),
         (KEYFRAME_INTERVAL, encoded && advanced),

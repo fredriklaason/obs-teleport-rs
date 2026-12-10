@@ -104,7 +104,8 @@ const MIN_TRAIN_BYTES: usize = 32 * 1024;
 /// What the next [`proto::ReceiverReport`] says, gathered between reports.
 #[derive(Default)]
 struct Period {
-    /// Capture to arrival of each frame since the last report.
+    /// Capture to arrival of each frame since the last report: of its first
+    /// part when it comes in parts, else of the whole frame.
     transits: Vec<u64>,
     /// Frames dropped for being behind since the last report.
     behind: u32,
@@ -172,7 +173,7 @@ impl Recorder {
     }
 
     /// A frame captured at `capture` (the sender's capture time mapped onto
-    /// the local clock) arrived whole at `arrived`.
+    /// the local clock) arrived at `arrived`: whole, or its first part.
     pub(crate) fn transit(&mut self, arrived: u64, capture: u64) {
         self.period.transits.push(arrived.saturating_sub(capture));
     }

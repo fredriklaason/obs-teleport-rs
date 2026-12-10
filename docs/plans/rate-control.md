@@ -74,6 +74,20 @@ lands within 10 % of 940 and 2350 Mbit/s.
 
 ## Phase 2: adaptive JPEG quality
 
+**Status (2026-12-10): built, opt-in.** The setting is off for new and
+existing senders alike: nobody's picture changes until they tick it.
+Differences from the plan below: report transit is to a frame's first
+part when it comes in parts (whole-frame transit grows with frame size,
+so a busier scene read as a busy network); the sender's queue signal
+counts video only (audio timestamps may lead or lag video's); steps down
+come at most once a second, not every 500 ms (500 ms overshot to the
+floor on a burst); the Tools dialog shows the quality per sender, since
+one encode serves all receivers. `cargo harness --rate` (halving a
+940 Mbit/s link for 30 s, game-1440p60): fixed quality 90 dropped 170-241
+frames with p50 latency over 300 ms; adapting dropped none, held 82-88
+with p95 26-41 ms, and was back at 90 within 3 s of recovery. HEVC/H.264
+bitrate is not done.
+
 ### Controller
 
 In the engine sender, one controller per sender (the encode is shared, so

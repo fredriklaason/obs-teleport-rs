@@ -159,6 +159,7 @@ fn measure(
             pairing: None,
             codec: Codec::Jpeg,
             quality: 90,
+            adaptive_quality: false,
             has_video: true,
             audio_tracks: 1,
         },

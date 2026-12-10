@@ -12,11 +12,15 @@
 //! A receiver may [`Subscribe`] to part of the stream before its first
 //! Ping: no video, or some audio tracks. It then gets only those; one that
 //! does not subscribe gets everything.
+//!
+//! With [`SenderConfig::adaptive_quality`], the JPEG quality follows the
+//! network ([`crate::governor`]): lower while any video receiver's reports,
+//! queue or drops say the link is busy, back up once it is clear.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +37,7 @@ use proto::{
 
 use crate::clock;
 use crate::discovery::{Announcer, Discovery};
+use crate::governor::{self, Governor};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, lock};
 
 /// How much media a receiver may have queued before its video is dropped.
@@ -72,8 +77,11 @@ pub struct SenderConfig {
     /// What receivers get: `Jpeg` encodes frames from [`Sender::push_video`];
     /// `H264`/`Hevc` forward packets from [`Sender::push_packet`] (docs/DESIGN.md §6).
     pub codec: Codec,
-    /// JPEG quality 1..=100.
+    /// JPEG quality 1..=100; with `adaptive_quality`, the most it uses.
     pub quality: u8,
+    /// Lower the JPEG quality while the network is busy, down to 70 (or
+    /// `quality`, if lower), and raise it again once the network is clear.
+    pub adaptive_quality: bool,
     pub has_video: bool,
     /// OBS mixes to send: bit n is track n + 1. Zero sends no audio.
     pub audio_tracks: u8,
@@ -114,6 +122,10 @@ struct Shared {
     frames_allocated: AtomicUsize,
     /// Encode time, exponentially averaged over about 16 frames, in µs.
     encode_us: AtomicU64,
+    /// The JPEG quality of the latest frame.
+    quality: AtomicU8,
+    /// Time between frames, averaged over about 8, in ns; 0 before two.
+    frame_interval_ns: AtomicU64,
     dropped: AtomicU64,
     busy: Episode,
 }
@@ -158,6 +170,7 @@ impl Sender {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
 
+        let config_quality = config.quality;
         let stream_info = StreamInfo {
             codec: config.codec,
             video: None,
@@ -179,6 +192,8 @@ impl Sender {
             free: bounded(FRAMES_IN_FLIGHT),
             frames_allocated: AtomicUsize::new(0),
             encode_us: AtomicU64::new(0),
+            quality: AtomicU8::new(config_quality),
+            frame_interval_ns: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             busy: Episode::new("dropping frames: encoders busy"),
         });
@@ -239,6 +254,12 @@ impl Sender {
     /// Frames dropped because encoders or receivers could not keep up.
     pub fn dropped_frames(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The JPEG quality of the latest frame: `config.quality`, or lower
+    /// while [`SenderConfig::adaptive_quality`] finds the network busy.
+    pub fn quality(&self) -> u8 {
+        self.shared.quality.load(Ordering::Relaxed)
     }
 
     /// Queues one video frame. Copies it and returns; never blocks.
@@ -432,6 +453,44 @@ impl Shared {
         &self.config.name
     }
 
+    /// The time between frames, or 60 fps's before it is known.
+    fn frame_interval_ns(&self) -> u64 {
+        match self.frame_interval_ns.load(Ordering::Relaxed) {
+            0 => 16_666_667,
+            ns => ns,
+        }
+    }
+
+    /// Notes the gap since the previous frame's timestamp. Gaps outside 1 ms
+    /// to 200 ms are a restart or a pause, not the frame rate.
+    fn frame_gap(&self, gap_ns: u64) {
+        if !(1_000_000..=200_000_000).contains(&gap_ns) {
+            return;
+        }
+        let average = self.frame_interval_ns.load(Ordering::Relaxed);
+        self.frame_interval_ns.store(
+            if average == 0 {
+                gap_ns
+            } else {
+                (average * 7 + gap_ns) / 8
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether any video receiver's link is busy (see [`Conn::busy`]).
+    fn network_busy(&self) -> bool {
+        let interval = self.frame_interval_ns();
+        let conns = lock(&self.conns);
+        // Ask every receiver, not just until one is busy: asking resets
+        // each one's "since last asked".
+        let mut busy = false;
+        for conn in conns.iter().filter(|c| c.video) {
+            busy |= conn.busy(interval);
+        }
+        busy
+    }
+
     fn set_video_info(&self, video: VideoInfo) {
         let mut stream = lock(&self.stream);
         self.update_video_info(&mut stream, video);
@@ -541,12 +600,50 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     };
     let mut jpeg = Vec::new();
     let mut alpha = Vec::new();
+    let ceiling = shared.config.quality;
+    let mut governor = shared
+        .config
+        .adaptive_quality
+        .then(|| Governor::new(ceiling));
+    // Since when quality is below the ceiling, and the lowest it went.
+    let mut lowered: Option<(u64, u8)> = None;
+    let mut previous_timestamp: Option<u64> = None;
     for job in jobs.iter() {
+        if let Some(previous) = previous_timestamp.replace(job.timestamp_ns) {
+            shared.frame_gap(job.timestamp_ns.wrapping_sub(previous));
+        }
+        let quality = match governor.as_mut() {
+            Some(governor) => {
+                let now = clock::now();
+                let quality = governor.update(now, shared.network_busy());
+                match (&mut lowered, quality < ceiling) {
+                    (None, true) => {
+                        log::info!(
+                            "{}: network busy, lowering JPEG quality to {quality} (from {ceiling})",
+                            shared.context()
+                        );
+                        lowered = Some((now, quality));
+                    }
+                    (Some((_, lowest)), true) => *lowest = (*lowest).min(quality),
+                    (Some((since, lowest)), false) => {
+                        log::info!(
+                            "{}: network clear, JPEG quality back to {ceiling} after {} (lowest {lowest})",
+                            shared.context(),
+                            duration(now.saturating_sub(*since))
+                        );
+                        lowered = None;
+                    }
+                    (None, false) => {}
+                }
+                quality
+            }
+            None => ceiling,
+        };
+        shared.quality.store(quality, Ordering::Relaxed);
         let started = std::time::Instant::now();
         // A panic costs the frame, not the sender (docs/DESIGN.md D7).
         let encode = std::panic::AssertUnwindSafe(|| {
             job.frame.as_frame_ref().and_then(|frame| {
-                let quality = shared.config.quality;
                 let (parts, whole) = shared.audience();
                 // A format that can carry alpha travels whole, colour and
                 // alpha together, even while opaque: switching paths frame
@@ -825,7 +922,9 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         match proto::read_message(&mut reader) {
             Ok(Some(Message::Bye(_)) | None) => break,
             Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
-            Ok(Some(Message::ReceiverReport(report))) => *lock(&conn.report) = Some(report),
+            Ok(Some(Message::ReceiverReport(report))) => {
+                conn.reported(report, shared.frame_interval_ns());
+            }
             Ok(Some(Message::KeyframeRequest)) => {
                 let _stream = lock(&shared.stream);
                 shared.send_gop(&conn);
@@ -1032,6 +1131,12 @@ struct Conn {
     last_gop: Mutex<Option<Instant>>,
     /// Its latest [`ReceiverReport`], if it sends them.
     report: Mutex<Option<ReceiverReport>>,
+    /// Reports in a row that showed frames queueing on the way.
+    congested_reports: AtomicU32,
+    /// A report since the governor last asked said frames were dropped.
+    reported_drops: AtomicBool,
+    /// `dropped` when the governor last asked.
+    dropped_seen: AtomicU64,
     /// When it connected, and what was written to it since, for the log.
     connected_at: u64,
     sent_frames: AtomicU64,
@@ -1075,6 +1180,9 @@ impl Conn {
             awaiting_keyframe: AtomicBool::new(false),
             last_gop: Mutex::new(None),
             report: Mutex::new(None),
+            congested_reports: AtomicU32::new(0),
+            reported_drops: AtomicBool::new(false),
+            dropped_seen: AtomicU64::new(0),
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
@@ -1169,6 +1277,48 @@ impl Conn {
         self.ready.notify_one();
     }
 
+    /// Keeps a report and notes what it says for the quality governor.
+    fn reported(&self, report: ReceiverReport, frame_interval_ns: u64) {
+        if governor::congested(&report, frame_interval_ns) {
+            self.congested_reports.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.congested_reports.store(0, Ordering::Relaxed);
+        }
+        if report.dropped > 0 {
+            self.reported_drops.store(true, Ordering::Relaxed);
+        }
+        *lock(&self.report) = Some(report);
+    }
+
+    /// Whether the link to this receiver is busy, since the last time this
+    /// was asked: two reports in a row showed frames queueing, a report
+    /// said frames were dropped, this sender dropped video for it, or more
+    /// than one frame interval of video waits in its queue. The last two
+    /// count receivers too old to send reports.
+    fn busy(&self, frame_interval_ns: u64) -> bool {
+        let queueing = self.congested_reports.load(Ordering::Relaxed) >= 2;
+        let reported_drops = self.reported_drops.swap(false, Ordering::Relaxed);
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let dropped_here = self.dropped_seen.swap(dropped, Ordering::Relaxed) < dropped;
+        queueing || reported_drops || dropped_here || self.queued_video_ns() > frame_interval_ns
+    }
+
+    /// Capture time between the oldest and newest queued video frame. Only
+    /// video: audio timestamps may run ahead of or behind video's.
+    fn queued_video_ns(&self) -> u64 {
+        let queue = lock(&self.queue);
+        let mut video = queue
+            .items
+            .iter()
+            .filter(|i| i.kind == Kind::Video && !i.catch_up);
+        let first = video.next().map(|i| i.timestamp_ns);
+        let last = video.next_back().map(|i| i.timestamp_ns);
+        match (first, last) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        }
+    }
+
     /// Milliseconds of media between the oldest and newest queued item.
     fn queued_ms(&self) -> u32 {
         let queue = lock(&self.queue);
@@ -1211,6 +1361,8 @@ impl Conn {
         let mut last_log = last_stats;
         let mut logged = (0, 0, 0);
         let mut peak_queue_ms = 0;
+        // JPEG quality sampled each stats interval: lowest, sum, samples.
+        let mut quality = (u8::MAX, 0u64, 0u64);
         loop {
             // Pongs first: t3 is stamped now, so queued media cannot skew it.
             while let Some((t1, t2)) = lock(&self.pongs).pop_front() {
@@ -1229,6 +1381,8 @@ impl Conn {
                 last_stats = clock::now();
                 let queued_ms = self.queued_ms();
                 peak_queue_ms = peak_queue_ms.max(queued_ms);
+                let q = shared.quality.load(Ordering::Relaxed);
+                quality = (quality.0.min(q), quality.1 + u64::from(q), quality.2 + 1);
                 if last_stats.saturating_sub(last_log) >= STATS_LOG_INTERVAL_NS {
                     let totals = (
                         self.sent_frames.load(Ordering::Relaxed),
@@ -1236,9 +1390,17 @@ impl Conn {
                         self.dropped.load(Ordering::Relaxed),
                     );
                     let seconds = last_stats.saturating_sub(last_log) as f64 / 1e9;
-                    let link = lock(&self.report)
+                    let mut link = lock(&self.report)
                         .and_then(|r| link_text(r.capacity_kbps))
                         .map_or(String::new(), |link| format!(", {link}"));
+                    if shared.config.adaptive_quality && self.video && quality.2 > 0 {
+                        link += &format!(
+                            ", JPEG quality {:.0} (lowest {})",
+                            quality.1 as f64 / quality.2 as f64,
+                            quality.0
+                        );
+                    }
+                    quality = (u8::MAX, 0, 0);
                     log::info!(
                         "{context}: to '{}': {:.0} fps, {:.0} Mbit/s, encode {:.1} ms, queue peak {peak_queue_ms} ms, {} dropped ({} total){link}",
                         self.name,

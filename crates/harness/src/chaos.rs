@@ -318,7 +318,7 @@ fn stream(
     let mut log =
         std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mut rng = Rng::new(seed);
-    let mut live = Live::start(scenario, discovery, link_mbps, true)?;
+    let mut live = Live::start(scenario, discovery, link_mbps, true, false)?;
     let link = live.faults.clone().expect("chaos runs over a link");
     result.drift_ppm = if rng.next_u64() & 1 == 0 {
         DRIFT_PPM

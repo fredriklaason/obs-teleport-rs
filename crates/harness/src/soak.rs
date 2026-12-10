@@ -318,7 +318,7 @@ fn stream(
         std::fs::File::create(&csv_path).map_err(|e| format!("{}: {e}", csv_path.display()))?;
     writeln!(csv, "{CSV_HEADER}").map_err(|e| e.to_string())?;
 
-    let mut live = Live::start(scenario, discovery, link_mbps, false)?;
+    let mut live = Live::start(scenario, discovery, link_mbps, false, false)?;
     live.wait_connected(Duration::from_secs(10))?;
     // What the handshake wait saw is not part of the first minute.
     live.sink.take_window();

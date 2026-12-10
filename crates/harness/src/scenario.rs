@@ -659,6 +659,7 @@ fn run_inner(
             pairing,
             codec: scenario.encoder.map_or(Codec::Jpeg, |e| e.codec().0),
             quality: scenario.quality,
+            adaptive_quality: false,
             has_video: true,
             audio_tracks: 1,
         },
