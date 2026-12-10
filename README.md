@@ -140,6 +140,14 @@ Track" picks which of the sender's tracks to play. "Show frames as soon as
 they arrive" skips OBS's buffering: a little sooner, but motion can stutter
 and audio can drift, so leave it off for streaming.
 
+"When the Sender Is Gone" decides what the source shows while the
+connection is down, for example while the sending OBS restarts its output
+after a codec change or the network drops for a moment. By default it
+keeps the sender's last frame for 5 s and then shows nothing, so a short
+interruption freezes the picture on stream instead of flashing black.
+"Keep its last frame until it returns" never blanks; "Show nothing" blanks
+at once, as earlier versions did.
+
 ## Which network?
 
 JPEG gives the lowest delay, and above 1080p the network link sets most of

@@ -289,7 +289,9 @@ receiver sees a drifting sender with no hook in the engine.
 After each fault (or its end, for one that lasts), a frame pushed after it
 must be shown within 3 s, plus the 2 s keyframe interval for H.264/HEVC.
 Throughout, frames are shown in order within a connection and once, none
-between a disconnect and the next connect, audio that arrives is
+between a disconnect and the next connect, the picture is never blanked
+(the receiver holds its last frame for 5 s, the plugin's default, and
+every fault ends well within that), audio that arrives is
 sample-exact and in order, and after a quiet spell at the end resident
 memory is within 48 MiB of where it was after warming up. Frames and audio
 lost around a fault are reported, not failed. The report lists, per fault,

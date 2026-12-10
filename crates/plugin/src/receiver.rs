@@ -2,8 +2,9 @@
 
 use std::ffi::CStr;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use engine::media::FrameRef;
 use engine::proto::{Codec, ColorInfo, Transfer};
@@ -23,6 +24,15 @@ const INTERFACE: &CStr = c"interface";
 const PAIRING_CODE: &CStr = c"pairing-code";
 /// OBS audio track to play, 1–6.
 const AUDIO_TRACK: &CStr = c"audio-track";
+/// What to show while the sender is gone: "0", "5" (seconds) or "forever".
+const HOLD: &CStr = c"hold";
+const HOLD_FOREVER: &str = "forever";
+const HOLDS: &[(&str, &str)] = &[
+    ("Keep its last frame for 5 s, then nothing", "5"),
+    ("Keep its last frame until it returns", HOLD_FOREVER),
+    ("Show nothing", "0"),
+];
+const DEFAULT_HOLD: &str = "5";
 /// Stable receiver id, generated once and kept in the settings.
 const RECEIVER_ID: &CStr = c"receiver-id";
 /// The sender id and address last connected to, tried when discovery has not
@@ -52,6 +62,23 @@ struct Choice {
     interface: String,
     pairing: String,
     audio_track: u8,
+    hold: Duration,
+}
+
+impl Choice {
+    /// Whether both show the same sender, so a switch between them keeps
+    /// the picture until the new receiver replaces or clears it.
+    fn same_target(&self, other: &Choice) -> bool {
+        (&self.stream, &self.manual) == (&other.stream, &other.manual)
+    }
+}
+
+/// The hold setting as a duration.
+fn hold(settings: DataRef<'_>) -> Duration {
+    match settings.string(HOLD).as_str() {
+        HOLD_FOREVER => Duration::MAX,
+        seconds => Duration::from_secs(seconds.parse().unwrap_or(5)),
+    }
 }
 
 /// How long a connection streams before its video reaches OBS. OBS paces a
@@ -68,6 +95,9 @@ struct Sink {
     /// When this connection's first video frame arrived (OBS clock); 0
     /// before it.
     first_video_ns: AtomicU64,
+    /// Whether OBS shows a frame of ours: the last one is held while the
+    /// sender is gone.
+    showing: AtomicBool,
     status: Mutex<Option<Status>>,
     /// Address of the current connection, for `save`.
     connected: Mutex<Option<SocketAddr>>,
@@ -98,6 +128,7 @@ impl FrameSink for Sink {
             return;
         }
         bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
+        self.showing.store(true, Ordering::Relaxed);
     }
 
     fn audio(&self, audio: &AudioFrame<'_>) {
@@ -113,6 +144,7 @@ impl FrameSink for Sink {
 
     fn clear(&self) {
         self.first_video_ns.store(0, Ordering::Relaxed);
+        self.showing.store(false, Ordering::Relaxed);
         self.source.clear();
     }
 
@@ -168,7 +200,12 @@ fn describe(status: Option<&Status>) -> String {
 impl Receiver {
     /// Status plus latency and rates, for the properties' status line.
     fn status_text(&self) -> String {
-        let mut text = describe(lock(&self.sink.status).as_ref());
+        let status = lock(&self.sink.status).clone();
+        let mut text = describe(status.as_ref());
+        let away = !matches!(status, None | Some(Status::Connected { .. }));
+        if away && self.sink.showing.load(Ordering::Relaxed) {
+            text += " Showing its last frame meanwhile.";
+        }
         let stats = lock(&self.running)
             .as_ref()
             .and_then(|running| running.receiver.stats());
@@ -191,6 +228,7 @@ impl Receiver {
             interface: settings.string(INTERFACE),
             pairing: settings.string(PAIRING_CODE).trim().to_owned(),
             audio_track: settings.int(AUDIO_TRACK).clamp(1, 6) as u8 - 1,
+            hold: hold(settings),
         };
         let pairing = engine::PairingCode::parse(&choice.pairing);
         let invalid_code = !choice.pairing.is_empty() && pairing.is_none();
@@ -211,6 +249,7 @@ impl Receiver {
             bind: choice.interface.parse().ok(),
             pairing,
             audio_track: choice.audio_track,
+            hold: choice.hold,
         });
         let (running, sink) = (self.running.clone(), self.sink.clone());
         self.lifecycle.run(move || {
@@ -218,9 +257,18 @@ impl Receiver {
             if running.as_ref().map(|r| &r.choice) == Some(&choice) {
                 return;
             }
-            // Stop the old receiver (joins its threads) before starting the new.
+            // Stop the old receiver (joins its threads) before starting the
+            // new. The picture stays for a receiver of the same sender, which
+            // replaces it or lets its hold run out; for another sender or
+            // none it goes now.
+            let same = running
+                .as_ref()
+                .is_some_and(|r| r.choice.same_target(&choice));
             drop(running.take());
             *lock(&sink.status) = None;
+            if !same || invalid_code || config.is_none() {
+                sink.clear();
+            }
             if invalid_code {
                 *lock(&sink.status) = Some(Status::Disconnected(
                     "the pairing code should be 26 letters A–Z and digits 2–7".into(),
@@ -257,6 +305,7 @@ impl InputSource for Receiver {
             sink: Arc::new(Sink {
                 source,
                 first_video_ns: AtomicU64::new(0),
+                showing: AtomicBool::new(false),
                 status: Mutex::new(None),
                 connected: Mutex::new(None),
             }),
@@ -293,6 +342,7 @@ impl InputSource for Receiver {
         settings.set_default_string(INTERFACE, "");
         settings.set_default_string(PAIRING_CODE, "");
         settings.set_default_int(AUDIO_TRACK, 1);
+        settings.set_default_string(HOLD, DEFAULT_HOLD);
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
@@ -344,6 +394,13 @@ impl InputSource for Receiver {
             .long_description(
                 "Which of the sender's audio tracks to play (1 is OBS's default). If the sender does not send it, its lowest track plays.",
             );
+        let mut list = props.add_list(HOLD, "When the Sender Is Gone");
+        for (label, value) in HOLDS {
+            list = list.item(label, value);
+        }
+        list.long_description(
+            "What this source shows while the connection is down, for example while the sending OBS restarts its output or the network drops for a moment. Keeping the last frame avoids a black flash on stream.",
+        );
         props
             .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
             .long_description(

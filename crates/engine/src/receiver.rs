@@ -38,6 +38,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const SEARCH_RETRY: Duration = Duration::from_millis(500);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// After a connection that streamed ends, retry this often for
+/// [`QUICK_RETRY_FOR`]: a sender restarting (a new codec, a new port
+/// announced over mDNS) is back within moments, and the picture is frozen
+/// meanwhile.
+const QUICK_RETRY: Duration = Duration::from_millis(200);
+const QUICK_RETRY_FOR: Duration = Duration::from_secs(5);
 /// Retry after a pairing failure; a new code restarts the receiver anyway.
 const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
@@ -71,6 +77,11 @@ pub struct ReceiverConfig {
     /// OBS mix index (0..6) to play when the sender sends several; see
     /// [`playing_track`].
     pub audio_track: u8,
+    /// How long the sink keeps showing the last frame when the connection
+    /// ends or none has started yet: [`FrameSink::clear`] follows only once
+    /// this has passed with no new frame shown. Zero clears at once;
+    /// [`Duration::MAX`] never clears.
+    pub hold: Duration,
 }
 
 /// The audio track a receiver plays: the one it wants if the sender sends
@@ -130,7 +141,9 @@ pub trait FrameSink: Send + Sync + 'static {
     /// matrix and transfer function (SDR, PQ or HLG) to show it with.
     fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo, transfer: Transfer);
     fn audio(&self, audio: &AudioFrame<'_>);
-    /// Stop showing anything (disconnected).
+    /// Stop showing anything: no frame was shown for
+    /// [`ReceiverConfig::hold`] after the connection ended. Until then the
+    /// sink keeps its last frame on screen.
     fn clear(&self);
     fn status(&self, status: &Status);
 }
@@ -170,6 +183,9 @@ struct Shared {
     /// The newest JPEG frame shown, by generation and timestamp.
     newest_jpeg: Mutex<(u64, u64)>,
     stats: Mutex<Recorder>,
+    /// Since when the sink holds its last frame (local clock), or 0 while
+    /// frames are being shown; see [`ReceiverConfig::hold`].
+    held_since: AtomicU64,
 }
 
 /// What the latest StreamInfo said, as the decoders and presenter need it.
@@ -255,6 +271,7 @@ impl Shared {
                 stream.transfer,
             )
         };
+        self.held_since.store(0, Ordering::Relaxed);
         self.sink.video(&frame, capture, &color, transfer);
         let now = clock::now();
         lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
@@ -312,7 +329,52 @@ impl Shared {
     fn to_local(&self, remote: u64) -> Option<u64> {
         lock(&self.clock).to_local(remote, clock::now())
     }
+
+    /// Starts holding the last frame, unless already holding.
+    fn hold(&self) {
+        let _ = self.held_since.compare_exchange(
+            0,
+            clock::now().max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Clears the sink once it has held its last frame for the configured
+    /// time without a new one.
+    fn release_hold(&self) {
+        let since = self.held_since.load(Ordering::Relaxed);
+        if since == 0 {
+            return;
+        }
+        let held = Duration::from_nanos(clock::now().saturating_sub(since));
+        if held >= self.config.hold
+            && self
+                .held_since
+                .compare_exchange(since, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.sink.clear();
+        }
+    }
+
+    /// Sleeps up to `total` like [`sleep_unless`], releasing the hold when
+    /// it expires meanwhile.
+    fn idle(&self, total: Duration) {
+        let deadline = Instant::now() + total;
+        loop {
+            self.release_hold();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            sleep_unless(&self.stop, left.min(HOLD_CHECK));
+        }
+    }
 }
+
+/// How often a hold is checked while nothing else happens.
+const HOLD_CHECK: Duration = Duration::from_millis(100);
 
 /// What showing a frame needs to know about it.
 #[derive(Clone, Copy)]
@@ -397,6 +459,9 @@ impl Receiver {
             clock: Mutex::new(ClockEstimator::new()),
             newest_jpeg: Mutex::new((0, 0)),
             stats: Mutex::new(Recorder::default()),
+            // Nothing is shown yet: whatever the sink shows from before
+            // this receiver (a restarted source) is held, then cleared.
+            held_since: AtomicU64::new(clock::now().max(1)),
         });
 
         let (jobs_tx, jobs_rx) = bounded::<Job>(JPEG_QUEUE);
@@ -447,7 +512,8 @@ impl Drop for Receiver {
         for thread in self.threads.drain(..).rev() {
             let _ = thread.join();
         }
-        self.shared.sink.clear();
+        // No clear: the sink keeps its picture for whatever replaces this
+        // receiver, and its owner clears it if nothing will.
     }
 }
 
@@ -466,14 +532,27 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         report(Status::Disconnected(format!(
             "'{addr}' is not an IP address and port, like 192.168.1.20:7000"
         )));
+        // Nothing will connect; only let the hold run out.
+        while !shared.stop.load(Ordering::Acquire) {
+            shared.idle(SEARCH_RETRY);
+        }
         return;
     }
 
+    // Until when failed attempts retry quickly.
+    let mut quick_until: Option<Instant> = None;
+    let retry = |quick_until: Option<Instant>, normal: Duration| {
+        if quick_until.is_some_and(|until| Instant::now() < until) {
+            QUICK_RETRY
+        } else {
+            normal
+        }
+    };
     while !shared.stop.load(Ordering::Acquire) {
         let candidates = resolve(shared);
         if candidates.is_empty() {
             report(Status::Searching);
-            sleep_unless(&shared.stop, SEARCH_RETRY);
+            shared.idle(retry(quick_until, SEARCH_RETRY));
             continue;
         }
 
@@ -497,10 +576,11 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 }
                 Err(e) => log::debug!("{}: {addr}: {e}", shared.config.name),
             }
+            shared.release_hold();
         }
         let Some((stream, addr)) = connected else {
             report(Status::Disconnected("sender not reachable".into()));
-            sleep_unless(&shared.stop, RECONNECT_DELAY);
+            shared.idle(retry(quick_until, RECONNECT_DELAY));
             continue;
         };
 
@@ -509,36 +589,52 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         shared.keyframe_wanted.store(false, Ordering::Relaxed);
         *lock(&shared.clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
-        let ended = match session(shared, stream, addr, generation, &decoders, &mut report) {
+        let mut connected_at = None;
+        let ended = match session(shared, stream, addr, generation, &decoders, &mut |status| {
+            if matches!(status, Status::Connected { .. }) {
+                connected_at = Some(Instant::now());
+            }
+            report(status);
+        }) {
             Ok(()) => Status::Disconnected("sender closed the connection".into()),
             Err(Ended(status)) => status,
         };
         if let Some(summary) = lock(&shared.stats).session_summary(clock::now()) {
             log::info!("{}: {summary}", shared.config.name);
         }
-        // Invalidate frames still in the decoders, then blank the source.
+        // Invalidate frames still in the decoders, then hold the last one
+        // shown: a sender that comes back within the hold replaces it with
+        // no blank in between.
         shared.generation.fetch_add(1, Ordering::AcqRel);
         // A JPEG frame being shown holds this lock; once it is free, every
         // later one sees the new generation and is not shown.
         drop(lock(&shared.newest_jpeg));
         lock(&shared.socket).take();
-        shared.sink.clear();
         close_decoder(shared, &decoders);
         if shared.stop.load(Ordering::Acquire) {
+            // Stopping, not disconnected: the picture is the owner's to keep.
             return;
         }
+        shared.hold();
+        shared.release_hold();
         log::info!(
             "{}: disconnected from {addr}: {ended:?}",
             shared.config.name
         );
         // A pairing failure repeats until the user changes the code, which
         // restarts the receiver; retry slowly so the sender's log stays quiet.
+        // A connection that streamed for a while is retried at once and
+        // then quickly (see [`QUICK_RETRY`]). One that ended sooner waits,
+        // so a sender that keeps dropping us is not hammered.
+        let streamed = connected_at.is_some_and(|at| at.elapsed() >= RECONNECT_DELAY);
+        quick_until = streamed.then(|| Instant::now() + QUICK_RETRY_FOR);
         let delay = match ended {
             Status::PairingRequired { .. } => PAIRING_RETRY,
+            _ if streamed => Duration::ZERO,
             _ => RECONNECT_DELAY,
         };
         report(ended);
-        sleep_unless(&shared.stop, delay);
+        shared.idle(delay);
     }
 }
 
@@ -862,6 +958,9 @@ fn read_messages(
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        // A sender that connects but sends no video (yet) lets a hold run
+        // out; Pongs arrive twice a second, so this runs often enough.
+        shared.release_hold();
         let now = clock::now();
         if now.saturating_sub(last_log) >= STATS_LOG_INTERVAL_NS {
             last_log = now;

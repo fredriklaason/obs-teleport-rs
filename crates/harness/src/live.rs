@@ -118,6 +118,10 @@ struct Slot {
     shown: bool,
 }
 
+/// How long the harness receiver holds its last frame: the plugin's
+/// default, so a chaos run shows whether a fault would blank the picture.
+pub const RECEIVER_HOLD: Duration = Duration::from_secs(5);
+
 /// What arrived in one window of time.
 #[derive(Clone, Debug, Default)]
 pub struct Window {
@@ -131,6 +135,8 @@ pub struct Window {
     pub unreadable: u64,
     /// Shown between a disconnect and the next connect.
     pub shown_disconnected: u64,
+    /// Times the receiver blanked the picture: its hold ran out.
+    pub cleared: u64,
     pub latency_ms: Vec<f64>,
     pub audio_packets: u64,
     /// Packets missing between two received ones of a connection.
@@ -370,11 +376,14 @@ impl FrameSink for LiveSink {
     }
 
     fn clear(&self) {
-        self.state.lock().unwrap().connected = false;
+        self.state.lock().unwrap().window.cleared += 1;
     }
 
     fn status(&self, status: &Status) {
         let mut s = self.state.lock().unwrap();
+        // The receiver reports the end of a connection after it stopped
+        // showing that connection's frames.
+        s.connected = matches!(status, Status::Connected { .. });
         if matches!(status, Status::Connected { .. }) {
             s.connected = true;
             s.connections += 1;
@@ -523,6 +532,7 @@ impl Live {
                 bind: None,
                 pairing: None,
                 audio_track: 0,
+                hold: RECEIVER_HOLD,
             },
             self.sink.clone(),
             self.discovery.clone(),

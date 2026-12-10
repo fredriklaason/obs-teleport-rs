@@ -802,6 +802,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 bind: None,
                 pairing: None,
                 audio_track: 0,
+                hold: Duration::from_secs(5),
             },
             listener.clone(),
             discovery.clone(),
@@ -960,6 +961,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 bind: None,
                 pairing: None,
                 audio_track: 0,
+                hold: Duration::from_secs(5),
             },
             counter.clone(),
             discovery,
@@ -1190,6 +1192,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     bind: None,
                     pairing: None,
                     audio_track: 0,
+                    hold: Duration::from_secs(5),
                 },
                 handoffs.clone(),
                 discovery.clone(),
@@ -1321,6 +1324,165 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 pct(total),
             ));
         }
+
+        // The sender goes away for a while and comes back on the same port,
+        // as one restarting its output does. With the hold, OBS keeps the
+        // last frame on screen; what matters is that it never goes black
+        // and that OBS's pacing after the reconnect is no worse than before
+        // the cut (OBS anchors a buffered source on its first frame).
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map_err(|e| e.to_string())?
+            .port();
+        // Brightness 31–126 before the cut and 131–226 after, so the held
+        // frame is never taken for a new one, and neither is OBS's black.
+        const GAP_LEVELS: usize = 20;
+        let gap_level = |phase: usize, k: usize| (31 + phase * 100 + k * 5) as u8;
+        let gap_decode = |y: u8| {
+            let phase = usize::from(y >= 129);
+            let k = ((i32::from(y) - 29 - phase as i32 * 100).max(0) / 5) as usize;
+            (phase, k.min(GAP_LEVELS - 1))
+        };
+        let gap_lumas: Vec<Vec<u8>> = (0..2 * GAP_LEVELS)
+            .map(|j| vec![gap_level(j / GAP_LEVELS, j % GAP_LEVELS); w * h])
+            .collect();
+        for (gap_ms, hold) in [(300u64, "5"), (1_500, "5"), (3_000, "5"), (1_500, "0")] {
+            let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+            let start_sender = || {
+                Sender::start(
+                    SenderConfig {
+                        id: "smoke-gap".into(),
+                        name: "smoke gap".into(),
+                        port,
+                        bind: None,
+                        pairing: None,
+                        codec: Codec::Jpeg,
+                        quality: 90,
+                        has_video: true,
+                        audio_tracks: 0,
+                    },
+                    &discovery,
+                    |_| {},
+                )
+                .map_err(|e| format!("gap sender: {e}"))
+            };
+            let mut sender = Some(start_sender()?);
+            let address_c = CString::new(format!("127.0.0.1:{port}")).expect("no NUL");
+            let hold_c = CString::new(hold).expect("no NUL");
+            // SAFETY: as for the latency source above.
+            let source = unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_string)(settings, c"manual-address".as_ptr(), address_c.as_ptr());
+                (api.data_set_string)(settings, c"hold".as_ptr(), hold_c.as_ptr());
+                let source = (api.create_private)(
+                    c"obs-teleport-rs-source".as_ptr(),
+                    c"smoke gap receiver".as_ptr(),
+                    settings,
+                );
+                (api.data_release)(settings);
+                set_output_source(0, source);
+                source
+            };
+            let interval = Duration::from_nanos(16_666_667);
+            let mut pushed: Vec<u64> = Vec::new();
+            let run = |sender: &Sender, frames: usize, phase: usize, pushed: &mut Vec<u64>| {
+                let start = Instant::now();
+                for k in 0..frames {
+                    std::thread::sleep(
+                        (start + interval * k as u32).saturating_duration_since(Instant::now()),
+                    );
+                    let i = pushed.len();
+                    let planes = [
+                        Plane {
+                            data: &gap_lumas[phase * GAP_LEVELS + i % GAP_LEVELS],
+                            linesize: w,
+                        },
+                        Plane {
+                            data: &uv,
+                            linesize: w / 2,
+                        },
+                        Plane {
+                            data: &uv,
+                            linesize: w / 2,
+                        },
+                    ];
+                    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
+                        .expect("valid frame");
+                    let at = engine::clock::now();
+                    sender.push_video(&frame, at, &color);
+                    pushed.push(at);
+                }
+            };
+            // Connect, settle, then a baseline before the cut.
+            run(sender.as_ref().expect("started"), 180, 0, &mut pushed);
+            shown.lock().unwrap().clear();
+            let baseline = pushed.len()..pushed.len() + 120;
+            run(sender.as_ref().expect("started"), 120, 0, &mut pushed);
+            let cut = obs_now();
+            drop(sender.take());
+            std::thread::sleep(Duration::from_millis(gap_ms));
+            let back = obs_now();
+            sender = Some(start_sender()?);
+            let first_new = pushed.len();
+            run(sender.as_ref().expect("started"), 300, 1, &mut pushed);
+            let end = obs_now();
+            let after = pushed.len() - 120..pushed.len();
+            std::thread::sleep(Duration::from_millis(300));
+            // SAFETY: as above.
+            unsafe {
+                set_output_source(0, std::ptr::null_mut());
+                (api.source_release)(source);
+            }
+            drop(sender.take());
+
+            let which = |y: u8, at: u64| {
+                let (phase, k) = gap_decode(y);
+                let range = if phase == 0 {
+                    0..first_new
+                } else {
+                    first_new..pushed.len()
+                };
+                range
+                    .rev()
+                    .find(|&i| i % GAP_LEVELS == k && pushed[i] <= at)
+                    .filter(|&i| at - pushed[i] < 300_000_000)
+            };
+            let records = shown.lock().unwrap().clone();
+            let black: Vec<f64> = records
+                .iter()
+                .filter(|&&(_, tick, y)| (cut..end).contains(&tick) && y <= 20)
+                .map(|&(_, tick, _)| ms(tick as i64 - back as i64))
+                .collect();
+            let mut first = vec![None; pushed.len()];
+            for &(_, tick, y) in &records {
+                if y > 20
+                    && let Some(i) = which(y, tick)
+                {
+                    first[i].get_or_insert(tick);
+                }
+            }
+            let returned = (first_new..pushed.len())
+                .find_map(|i| first[i])
+                .map(|tick| ms(tick as i64 - back as i64));
+            let to_tick = |range: std::ops::Range<usize>| -> Vec<f64> {
+                range
+                    .filter_map(|i| first[i].map(|tick| ms(tick as i64 - pushed[i] as i64)))
+                    .collect()
+            };
+            lines.push(format!(
+                "  sender gone {:.1} s, hold {hold} s: {} black ticks{}; new picture {} after the sender returned; push → tick p50 / p95 ms {} before, {} after",
+                gap_ms as f64 / 1e3,
+                black.len(),
+                match (black.first(), black.last()) {
+                    (Some(a), Some(b)) => format!(" ({a:.0} to {b:.0} ms after it returned)"),
+                    _ => String::new(),
+                },
+                returned.map_or("never".into(), |ms| format!("{ms:.0} ms")),
+                pct(to_tick(baseline)),
+                pct(to_tick(after)),
+            ));
+        }
+
         // SAFETY: registered above with the same pair; `shown` drops after.
         unsafe { remove_raw(on_frame, param) };
         drop(shown);

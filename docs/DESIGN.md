@@ -317,6 +317,19 @@ out darker on the receiver.
   packet of the played track that starts more than 2 ms before or after the
   previous one ends, by the sender's clock (lost or re-timed audio, which OBS
   fills or cuts). About 13 KB per hour per side.
+- **Holding the last frame.** When a connection ends, the source keeps its
+  last frame on screen instead of going black, and blanks only once
+  `ReceiverConfig::hold` (the "When the Sender Is Gone" setting, 5 s by
+  default) has passed with no new frame shown. The hold also covers a
+  receiver that has not shown anything yet, so a restarted source lets go
+  of a stale picture. A receiver that stops (deleted, or its settings
+  changed) never blanks; the plugin blanks only when the new settings
+  show another sender or none. After a connection that streamed for a
+  second or more ends, the receiver retries every 200 ms for 5 s, so a
+  sender restarting its output is back within moments. A new connection's
+  video still reaches OBS only after it has streamed for a second (§ OBS
+  around Teleport RS in docs/PERFORMANCE.md); meanwhile OBS shows the held
+  frame.
 
 ## 8. Backpressure
 

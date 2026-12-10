@@ -688,6 +688,7 @@ fn run_inner(
             bind: None,
             pairing,
             audio_track: 0,
+            hold: crate::live::RECEIVER_HOLD,
         },
         sink.clone(),
         discovery.clone(),
