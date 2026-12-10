@@ -6,16 +6,18 @@
   connection over the same network, so a microphone on the streaming PC
   can be lined up with the gameplay once, with its Sync Offset. The
   source picks the delay in the first second of a connection and shows it
-  in its status line, for example "Picture and sound play 25 ms after
+  in its status line, for example "Picture and sound play 45 ms after
   capture". Before, OBS set the picture's delay from whichever frame came
   first, and added a frame interval each time a frame was late: in real
   libobs it ranged 18 to 46 ms between connections and only ever grew,
   while the sound kept its own timing. Now the source hands OBS each frame
   just before the render tick nearest its capture time plus the delay, and
   stamps the sound with the same delay. Teleport RS Audio Track sources
-  play at the delay of the picture source of the same sender.
-- The fixed delay is 5 ms shorter (20 ms instead of 25 over localhost
-  at 1080p60). The sound now goes to OBS as soon as it arrives, so it
+  play at the delay of the picture source of the same sender, and follow
+  it when it picks a new one.
+- The fixed delay is 5 ms shorter (20 ms instead of 25 in the localhost
+  smoke test at 1080p60, whose sender skips the ~21 ms a real OBS sender
+  takes to hand over a frame). The sound now goes to OBS as soon as it arrives, so it
   plays at exactly the delay: handed over only when due, it could end up
   a mixing window (21 ms) late for the rest of the connection, which OBS
   does whenever it mixes before a source's audio is all there.

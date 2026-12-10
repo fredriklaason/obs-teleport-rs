@@ -163,11 +163,15 @@ network, so leave it off for streaming.
 
 **Picture and sound play a fixed delay after capture.** For the first
 second of a connection the source watches how late frames arrive, then
-picks a delay just above that, in 5 ms steps, and keeps it for the whole
+picks a delay with room to spare (the latest arrival plus half a frame
+and 6 ms, rounded up to 5 ms steps) and keeps it for the whole
 connection. Its sound and every Teleport RS Audio Track source of the same
 sender play at the same delay, so the tracks stay in step with the
-picture. The picture can only change on one of OBS's render ticks, so it
-lands within half a frame of the delay (8 ms at 60 fps).
+picture; when the picture source picks a new delay, on a reconnect or
+when "Show frames as soon as they arrive" changes, the tracks follow it.
+The picture can only change on one of OBS's render ticks, so it lands up
+to half a frame before the delay or half a frame and 3 ms after it (8 and
+11 ms at 60 fps).
 
 "When the Sender Is Gone" decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
@@ -219,7 +223,9 @@ if the voice still leads, add a frame or so for the game's capture and
 the monitor to the microphone's Sync Offset and to the filter. Deleting
 the Teleport RS source, or choosing None, takes back what it added. With
 "Show frames as soon as they arrive" on there is no fixed delay, so
-nothing is added.
+the source takes back what it added. Pick a microphone or camera in one
+Teleport RS source only: two sources that pick the same one each add
+their delay to it.
 
 An audio-track source needs Teleport RS of this version or newer on the
 sending PC to save the bandwidth; an older sender sends its video too,

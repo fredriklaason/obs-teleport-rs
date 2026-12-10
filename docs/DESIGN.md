@@ -180,6 +180,14 @@ report per receiver; the Tools dialog and the minute log show the estimate
 ("link ~2.4 Gbit/s"). The quality governor (§8) acts on it. A 1.2.x receiver reads id 6 as `Unknown(6)` and sends no reports; a
 1.2.x sender never lists it and gets none.
 
+**Senders without video.** A sender that sends no video (the Teleport RS
+(Audio) filter) lists the pseudo-codec `NoVideo` (id 8; 7 is reserved for
+`JpegStripSkip`, docs/plans/README.md) after `Reports`. A receiver then
+plays its sound at once instead of waiting for frames to pick a delay
+(§7). A 1.3.x receiver reads id 8 as `Unknown(8)`; a 1.3.x sender never
+lists it, and a receiver waits 3 s for its video before playing at
+capture time.
+
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
 by `proto` tests. Any format change updates the fixtures and the protocol version
 in the same commit, except a new message type sent only to peers that ask
@@ -423,7 +431,9 @@ out darker on the receiver.
   The delay is picked once per connection, 1 s in, from how
   late frames arrive, in 5 ms steps, and shown in the status line.
   Audio-track sources play at the delay of the picture source of the same
-  sender. OBS's own buffering anchored on the first frame and grew by a
+  sender and follow it when it picks again. A sender that lists
+  `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
+  OBS's own buffering anchored on the first frame and grew by a
   frame interval at each late one, so it differed per connection.
   "Show frames as soon as they arrive" plays at once instead, with no
   delay.

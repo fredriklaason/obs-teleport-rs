@@ -311,10 +311,11 @@ fn a_subscribe_with_tracks_over_six_is_malformed_and_not_encoded() {
     ));
 }
 
-/// The no-video capability is codec id 7; a receiver that predates it reads
-/// `Unknown(7)`.
+/// The no-video capability is codec id 8 (7 is reserved for `JpegStripSkip`,
+/// docs/plans/README.md); a receiver that predates it reads
+/// `Unknown(8)`.
 #[test]
-fn the_no_video_capability_travels_as_codec_id_seven() {
+fn the_no_video_capability_travels_as_codec_id_eight() {
     let Message::Hello(mut hello) = support::hello() else {
         unreachable!()
     };
@@ -325,7 +326,7 @@ fn the_no_video_capability_travels_as_codec_id_seven() {
         .map(|s| 2 + s.len())
         .sum::<usize>();
     let codecs = 8 + 2 + strings;
-    assert_eq!(&bytes[codecs..codecs + 4], [3, 1, 5, 7]);
+    assert_eq!(&bytes[codecs..codecs + 4], [3, 1, 5, 8]);
     assert_eq!(
         read_message(&mut bytes.as_slice()).unwrap(),
         Some(Message::Hello(hello))
