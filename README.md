@@ -163,8 +163,9 @@ network, so leave it off for streaming.
 
 **Picture and sound play a fixed delay after capture.** For the first
 second of a connection the source watches how late frames arrive, then
-picks a delay with room to spare (the latest arrival plus half a frame
-and 6 ms, rounded up to 5 ms steps) and keeps it for the whole
+picks a delay with room to spare (the second-latest arrival, so one
+held-up frame does not count, plus half a frame and 6 ms, rounded up to
+5 ms steps) and keeps it for the whole
 connection. Its sound and every Teleport RS Audio Track source of the same
 sender play at the same delay, so the tracks stay in step with the
 picture; when the picture source picks a new delay, on a reconnect or
@@ -209,9 +210,9 @@ gameplay they react to arrives the delay later, so voice and face come
 slightly early. Pick them in the Teleport RS source under "Delay
 Microphone to Match" and "Delay Camera to Match", and each new connection
 delays them by the delay it picked. The lists show only devices: the
-microphone list has Mic/Aux, Audio Input Capture sources and cameras with
-sound, the camera list Video Capture Device, capture card and NDI
-sources. A microphone that OBS does not capture yet needs one of those
+microphone list has Mic/Aux, Audio Input Capture, JACK Input Client and
+cameras with sound, the camera list Video Capture Device, capture card,
+Blackmagic and NDI sources. A microphone that OBS does not capture yet needs one of those
 first (Settings → Audio → Mic/Auxiliary Audio, or an Audio Input Capture
 source).
 
@@ -266,10 +267,10 @@ it: a 1440p frame takes 9 ms to cross gigabit Ethernet and under 4 ms on
 
 | Stream | Gigabit Ethernet | 2.5 GbE |
 |---|---|---|
-| 1080p60, JPEG 90 | 6.4 / 6.6 ms, 322 Mbit/s | 3.0 / 3.3 ms |
-| 1440p60, JPEG 90 | 10.0 / 10.4 ms, 508 Mbit/s | **4.5 / 4.9 ms** |
-| 4K60, JPEG 90 | does not fit (963 Mbit/s) | 8.4 / 9.0 ms |
-| 1440p60, HEVC | 9.2 / 10.6 ms, 16 Mbit/s | about the same |
+| 1080p60, JPEG 90 | 6.4 / 6.6 ms, 322 Mbit/s | 2.9 / 3.1 ms |
+| 1440p60, JPEG 90 | 10.0 / 10.2 ms, 508 Mbit/s | **4.3 / 4.6 ms** |
+| 4K60, JPEG 90 | does not fit (963 Mbit/s) | 7.7 / 8.2 ms |
+| 1440p60, HEVC | 9.1 / 10.2 ms, 16 Mbit/s | about the same |
 
 - **1080p**: wired gigabit is plenty.
 - **1440p**: gigabit works; 2.5 GbE halves the delay, or leaves room for
@@ -364,12 +365,12 @@ load shows it: % of the whole machine, all 18 cores.
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **1.2 / 1.5 ms** | 317 Mbit/s | 3.5 % |
-| 1080p60, test card | 0.9 / 1.2 ms | 265 Mbit/s | 2.8 % |
-| 1080p60, encrypted (Paired) | 1.2 / 1.5 ms | 269 Mbit/s | 3.0 % |
-| 1440p60, game-like scene | **1.7 / 2.6 ms** | 517 Mbit/s | 5.6 % |
-| 4K60, game-like scene | **2.9 / 4.5 ms** | 963 Mbit/s | 10.7 % |
-| 720p60 overlay with transparency | 1.7 / 2.3 ms | 329 Mbit/s | 3.2 % |
+| 1080p60, game-like scene in a fast pan | **1.2 / 1.5 ms** | 322 Mbit/s | 3.4 % |
+| 1080p60, test card | 1.0 / 1.2 ms | 265 Mbit/s | 2.6 % |
+| 1080p60, encrypted (Paired) | 1.1 / 1.3 ms | 265 Mbit/s | 2.8 % |
+| 1440p60, game-like scene | **1.7 / 2.1 ms** | 508 Mbit/s | 5.4 % |
+| 4K60, game-like scene | **2.9 / 3.3 ms** | 963 Mbit/s | 10.4 % |
+| 720p60 overlay with transparency | 1.7 / 2.1 ms | 324 Mbit/s | 3.1 % |
 
 <p align="center">
   <picture>
@@ -396,18 +397,20 @@ load shows it: % of the whole machine, all 18 cores.
   runner, 1080p60 p95 is 5–6 ms.
 - **Bounded memory**: a sender holds at most four raw frames (12 MB at
   1080p) plus 500 ms of encoded video per receiver; a receiver decodes
-  into one reused frame. A slow receiver drops frames instead of queueing.
+  into reused frames and holds at most eight waiting for OBS's render
+  tick, usually one or two. A slow receiver drops frames instead of
+  queueing.
 - **Picture quality**: 35.8 dB PSNR on the game scene at quality 90 (the
   default), 42.9 dB for overlay alpha.
 
 On a real LAN, add wire time: on gigabit Ethernet a 1080p game frame
 (about 670 KB) takes 5.7 ms and a 1440p one (about 1.06 MB) 9 ms; with
 `--link 940` the harness measures 6.4 and 10.0 ms p50 end to end
-(1440p60: 10.4 ms p95), and over 2.5 GbE 1440p60 measures 4.5 / 4.9 ms
-p50 / p95. 4K60 at
-quality 90 needs more than gigabit carries: lower the quality, use 2.5 GbE,
-or use HEVC. HEVC from Apple's hardware encoder at 1440p60 measures
-9.2 / 10.6 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
+(1440p60: 10.2 ms p95), and over 2.5 GbE 1440p60 measures 4.3 / 4.6 ms
+p50 / p95. 4K60 at quality 90 needs more than gigabit carries: lower the
+quality, use 2.5 GbE (7.7 / 8.2 ms p50 / p95), or use HEVC. HEVC from
+Apple's hardware encoder at 1440p60 measures
+9.1 / 10.2 ms p50 / p95 over gigabit at about 16 Mbit/s, most of it the
 encoder's own time. Every number comes from `cargo harness`
 ([docs/HARNESS.md](docs/HARNESS.md)); the log of each change is in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

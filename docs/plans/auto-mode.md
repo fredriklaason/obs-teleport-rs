@@ -1,6 +1,7 @@
 # Plan: Auto mode and the direct cable
 
-Status: Part A is built (A1, A2, the "blocked" line, A4), unreleased.
+Status: Part A (A1, A2, the "blocked" line, A4) shipped in 1.3.0; "What
+exists today" below describes the code before it.
 macOS reads Wi-Fi from the `SIOCGIFFUNCTIONALTYPE` ioctl rather than
 SystemConfiguration. Not yet tried on two real PCs with a cable. Parts B
 and C (apart from the blocked line) are not started.

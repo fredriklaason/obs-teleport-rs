@@ -118,10 +118,10 @@ def latency(t):
     X0, X1, MAX = 196, 860, 18.0
     def X(ms): return X0 + (X1 - X0) * ms / MAX
     rows = [
-        ("1080p60", "JPEG", (6.4, 6.6), (3.0, 3.3)),
-        ("1440p60", "JPEG", (10.0, 10.4), (4.5, 4.9)),
-        ("4K60", "JPEG", None, (8.4, 9.0)),
-        ("1440p60", "HEVC", (9.2, 10.6), "same"),
+        ("1080p60", "JPEG", (6.4, 6.6), (2.9, 3.1)),
+        ("1440p60", "JPEG", (10.0, 10.2), (4.3, 4.6)),
+        ("4K60", "JPEG", None, (7.7, 8.2)),
+        ("1440p60", "HEVC", (9.1, 10.2), "same"),
     ]
     out = []
     out.append('<text x="0" y="18" font-size="15" font-weight="600" class="t">End-to-end latency by network</text>')

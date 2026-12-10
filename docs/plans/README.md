@@ -1,7 +1,7 @@
 # Plans
 
 Implementation plans for four features proposed on 2026-12-10. Each plan
-starts with what the code does today, corrects the proposal where the code
+starts with what the code did then, before any of it was built, corrects the proposal where the code
 disagrees with it, and then lays out phases that can ship one at a time.
 The hold-frame and audio buses plans are built, phases 1 and 2 of rate
 control, and part A of auto mode; the rest is not.
@@ -34,8 +34,8 @@ what it can do as pseudo-codecs in its `Hello`, as receivers already list
 | message 13 | `StripResync` | R→S | rate control |
 | `VideoPart` flag bit 1 | strip unchanged | S→R | rate control |
 
-Senders today list exactly one codec in their Hello
-(`crates/engine/src/sender.rs:706`) and receivers take the first as the
-stream codec (`crates/engine/src/receiver.rs:691`), so capabilities must
-go after the stream codec, never first. Each addition gets a golden fixture
+Senders list their one stream codec first in their Hello, then
+capabilities (`crates/engine/src/sender.rs:901`), and receivers take the
+first as the stream codec (`crates/engine/src/receiver.rs:1115`), so
+capabilities must go after the stream codec, never first. Each addition gets a golden fixture
 in `fixtures/proto/` and a line in docs/DESIGN.md §4.
