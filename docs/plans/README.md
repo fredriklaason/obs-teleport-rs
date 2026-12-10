@@ -6,7 +6,8 @@ disagrees with it, and then lays out phases that can ship one at a time.
 The hold-frame and audio buses plans are built, phases 1 and 2 of rate
 control, and part A of auto mode; the rest is not. Two more plans were
 added later the same day, a standby path and measured sync. The standby
-path is built; measured sync is not started.
+path is built; measured sync is not started. A plan for NV12 from the
+GPU in Faster Frame Capture followed; it is not started.
 
 | Plan | Ships first | Depends on |
 |---|---|---|
@@ -16,6 +17,7 @@ path is built; measured sync is not started.
 | [Auto mode and the direct cable](auto-mode.md) | Plug-in direct cable over link-local addresses | `ReceiverReport` from rate control; hold-frame for codec switches |
 | [A standby path](standby-path.md) | Fail over to another path in under 2 s, over TCP | nothing |
 | [Measured sync for the microphone and camera](sync-calibration.md) | A Sync Trim setting and a delay floor | nothing; measuring waits on its phase 0 |
+| [NV12 from the GPU for Faster Frame Capture](gpu-nv12-readback.md) | A prototype in the smoke test, checked byte for byte against OBS's NV12 | nothing; phase 1 waits on its phase 0 |
 
 Suggested order: hold-frame, audio buses phases 0–1, rate control phase 1,
 auto mode, then strip skipping if its measurements justify it. Of the two
