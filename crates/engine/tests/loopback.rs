@@ -2878,8 +2878,8 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
         lowest
     });
     drop(receiver);
-    assert_eq!(
-        lowest, 90,
-        "the connection over the silent path lowered the quality to {lowest}"
-    );
+    // Neither end of the move is a busy link: not the connection left
+    // behind, whose queue backs up, nor the one moved to, where the
+    // receiver drops a frame that waited while it changed over.
+    assert_eq!(lowest, 90, "the failover lowered the quality to {lowest}");
 }

@@ -84,6 +84,20 @@ are in. It differs from the plan here:
   at most: `cargo harness --rate --check` afterwards dropped nothing in
   the halved step, held 82 to 90 (mean 84.6) with p95 latency 39 ms, and
   was back at 90 3 s after the link recovered, as before.
+- The connection moved to lowered the quality as well, at about one
+  failover in twenty: the same test went to 86 in 1 of 17 runs of the
+  loopback suite, again at run 21 of a second series, and in 1 of 30
+  runs on its own with nothing else running. The sender sends video on
+  the new connection from its handshake on, and the receiver reads it
+  only once the old session has ended. When that took over 50 ms the
+  first frame was late on arrival and skipped for the next (7 ms after
+  the connection was up, in the run traced on its own), the new
+  connection's first report said one frame dropped, and the sender took
+  a step down. A frame captured before the receiver was reading the
+  connection is now left out of the report; it still counts as dropped
+  at the receiver. With the change-over held back 80 ms the test failed
+  5 of 5 runs without that and passed 5 of 5 with it, the skipped
+  frames left out; the suite then passed 30 of 30 runs. No wire change.
 - On Windows the failover as first built could not take effect before
   the old connection's 5 s of silence ran out. The watcher ends the old
   connection by shutting its socket down, which wakes the reader on Unix

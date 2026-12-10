@@ -349,9 +349,11 @@ const STREAM_QUEUE: usize = 8;
 const BEHIND_QUIET_NS: u64 = 2_000_000_000;
 
 impl Shared {
-    /// Counts a frame dropped for being behind.
-    fn dropped_behind(&self) {
-        lock(&self.stats).dropped_behind();
+    /// Counts a frame captured at `timestamp_ns` (sender clock) dropped for
+    /// being behind.
+    fn dropped_behind(&self, timestamp_ns: u64) {
+        let capture = self.to_local(timestamp_ns);
+        lock(&self.stats).dropped_behind(capture);
         self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
         self.behind.hit(&self.config.name);
     }
@@ -372,7 +374,7 @@ impl Shared {
         }
         let late = self.late(job.timestamp_ns);
         if late {
-            self.dropped_behind();
+            self.dropped_behind(job.timestamp_ns);
         }
         late
     }
@@ -2479,7 +2481,7 @@ fn read_messages(
                 let stream_codec = codec != Codec::Jpeg;
                 if stream_codec && skip_to_keyframe && !video.keyframe {
                     if !video.catch_up {
-                        shared.dropped_behind();
+                        shared.dropped_behind(video.timestamp_ns);
                     }
                     continue;
                 }
@@ -2513,9 +2515,9 @@ fn read_messages(
                     Ok(()) => {
                         skip_to_keyframe = false;
                     }
-                    Err(TrySendError::Full(_)) => {
+                    Err(TrySendError::Full(job)) => {
                         if !catch_up {
-                            shared.dropped_behind();
+                            shared.dropped_behind(job.timestamp_ns);
                         }
                         skip_to_keyframe = stream_codec;
                     }
@@ -2783,7 +2785,7 @@ impl Parts {
             && shared.late(before)
             && canceller.cancel()
         {
-            shared.dropped_behind();
+            shared.dropped_behind(before);
         }
     }
 
@@ -2793,7 +2795,7 @@ impl Parts {
         }
         let (Some(decoder), Ok(frame)) = (self.decoder.as_mut(), self.free.1.try_recv()) else {
             // Both frame buffers are decoding: never wait (docs/DESIGN.md §8).
-            shared.dropped_behind();
+            shared.dropped_behind(part.timestamp_ns);
             return;
         };
         let meta = Meta {

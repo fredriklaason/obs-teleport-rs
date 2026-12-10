@@ -180,7 +180,14 @@ worth of that movement after the second exchange: 15 ms for a 0.3 ms
 round trip, a second for a first Pong read 20 ms late. The floor never
 rises, so one period that read short would understate it for the whole
 connection, and every later report would read as queueing. Until a period
-counts, a report gives its own median as the floor. Capacity is
+counts, a report gives its own median as the floor. The dropped count
+leaves out a frame captured before the receiver was reading the
+connection: it waited while the receiver connected. A sender sends video
+from the handshake on, and a connection that takes over from a silent one
+(§5) is read only once the old session has ended, so its first frame can
+be more than 50 ms old already and is skipped for the next (§8). That is
+the change-over and not the link. The frame still counts in the
+receiver's own total of dropped frames. Capacity is
 packet-train dispersion: a frame leaves the
 sender as a burst of parts, so the bytes after its first part divided by
 the time from its first part's arrival to its last is the bottleneck rate.
@@ -597,7 +604,11 @@ out darker on the receiver.
   per sender follows the busiest video receiver. The network is busy when
   a receiver's reports show its median transit over its floor by more than
   max(2 ms, 15 % of the frame interval) twice in a row, when a report says
-  it dropped frames as behind, when the sender dropped video for it, or
+  it dropped frames as behind (a frame that waited while the receiver
+  connected is not in the report: §4, "Receiver reports"; reported, it
+  cost a step of quality at one failover in some twenty on loopback),
+  when the
+  sender dropped video for it, or
   when more than one frame interval of video waits in its queue (the last
   two also cover receivers too old to report). Those last two count once
   the receiver is heard from after them, within 2 s: a receiver pings
