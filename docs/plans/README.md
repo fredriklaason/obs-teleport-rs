@@ -4,7 +4,9 @@ Implementation plans for four features proposed on 2026-12-10. Each plan
 starts with what the code did then, before any of it was built, corrects the proposal where the code
 disagrees with it, and then lays out phases that can ship one at a time.
 The hold-frame and audio buses plans are built, phases 1 and 2 of rate
-control, and part A of auto mode; the rest is not.
+control, and part A of auto mode; the rest is not. Two more plans were
+added later the same day, lossy links and measured sync; neither is
+started.
 
 | Plan | Ships first | Depends on |
 |---|---|---|
@@ -12,9 +14,13 @@ control, and part A of auto mode; the rest is not.
 | [Audio buses and return audio](audio-buses.md) | Docs for what already works, then an audio-only receiver source | nothing |
 | [Rate control and strip skipping](rate-control.md) | `ReceiverReport` and an adaptive JPEG quality | nothing; strip skipping waits on data from its phase 0 |
 | [Auto mode and the direct cable](auto-mode.md) | Plug-in direct cable over link-local addresses | `ReceiverReport` from rate control; hold-frame for codec switches |
+| [A standby path and a loss-tolerant transport](lossy-links.md) | Fail over to another path in under 2 s, over TCP | nothing; the datagram transport waits on its phase 0 and shares the last-frame buffer with strip skipping |
+| [Measured sync for the microphone and camera](sync-calibration.md) | A Sync Trim setting and a delay floor | nothing; measuring waits on its phase 0 |
 
 Suggested order: hold-frame, audio buses phases 0–1, rate control phase 1,
-auto mode, then strip skipping if its measurements justify it.
+auto mode, then strip skipping if its measurements justify it. Of the two
+later plans, each one's phase 1 can go any time; their phase 0s are
+measurements to start early, since the rest waits on them.
 
 ## Wire changes across the plans
 
@@ -32,6 +38,10 @@ what it can do as pseudo-codecs in its `Hello`, as receivers already list
 | message 11 | `Subscribe { video, tracks }` | R→S | audio buses |
 | message 12 | `ReceiverReport` | R→S | rate control, auto mode |
 | message 13 | `StripResync` | R→S | rate control |
+| codec 9 | `Datagrams` capability (sender takes a datagram flow) | S→R Hello | lossy links |
+| message 14 | `FlowOpen { token }` | R→S, over TCP and as datagrams | lossy links |
+| message 15 | `Piece` (one datagram of a part) | S→R, datagram | lossy links |
+| message 16 | `Nack` | R→S, datagram | lossy links |
 | `VideoPart` flag bit 1 | strip unchanged | S→R | rate control |
 
 Senders list their one stream codec first in their Hello, then
