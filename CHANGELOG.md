@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-10)
 
 - A cable straight between the two PCs works with nothing to set up. The
   sender now listens on IPv6 as well as IPv4, and the receiver reaches it
