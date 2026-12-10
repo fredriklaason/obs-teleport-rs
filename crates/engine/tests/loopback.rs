@@ -1567,6 +1567,50 @@ fn a_receiver_that_falls_behind_loses_video_stamped_apart_from_its_audio() {
     );
 }
 
+#[test]
+fn the_queue_reads_as_long_as_what_waits_in_it_with_video_stamped_apart_from_audio() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    // Video ten seconds behind its audio as above, then ten seconds ahead.
+    let apart = 10_000 * MS;
+    for (name, video_late, audio_late) in [("queued-behind", 0, apart), ("queued-ahead", apart, 0)]
+    {
+        let sender = sender(&discovery, name);
+        let _stream = hand_receiver(&sender, released_receiver_codecs());
+
+        // For a receiver that reads nothing, the queue is read after each
+        // audio packet and again once the frame after it has had time to
+        // be queued, so with audio newest and with video newest, until the
+        // first frame is dropped.
+        let start = engine::clock::now();
+        let silence = [0f32; 480];
+        let receiver = || sender.receivers().first().cloned();
+        let queued = || receiver().map_or(0, |r| r.queued_ms);
+        let mut readings = Vec::new();
+        for i in 0..240u32 {
+            let at = start + u64::from(i) * 16_666_667;
+            sender.push_audio(0, &[&silence, &silence], 480, 48_000, at + audio_late);
+            readings.push(queued());
+            push_noise(&sender, i, at + video_late);
+            std::thread::sleep(Duration::from_millis(6));
+            if receiver().is_none_or(|r| r.dropped_frames > 0) {
+                break;
+            }
+            readings.push(queued());
+        }
+        // By then 500 ms of video waits, and as much audio. No reading is
+        // the ten seconds between the two, and none falls back to nothing
+        // once half of that waited.
+        let last = *readings.last().unwrap();
+        assert!((400..=700).contains(&last), "{name}: {readings:?}");
+        assert!(readings.iter().all(|&ms| ms <= 700), "{name}: {readings:?}");
+        let half = readings.iter().position(|&ms| ms >= 250).unwrap();
+        assert!(
+            readings[half..].iter().all(|&ms| ms >= 100),
+            "{name}: {readings:?}"
+        );
+    }
+}
+
 /// A sender written by hand for a real receiver: handshake done, clock
 /// synced, the receiver connected. Returns the receiver's Hello too.
 fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {
