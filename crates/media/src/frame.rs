@@ -223,6 +223,31 @@ impl OwnedFrame {
         }
     }
 
+    /// Shapes this frame as `width`×`height` of the one-plane packed
+    /// `format` and returns its pixels, rows `linesize` apart, for the caller
+    /// to fill in place of [`copy_from`](Self::copy_from), keeping the
+    /// allocation as it does. `None` for a format with more planes or a size
+    /// [`FrameRef::new`] rejects.
+    pub fn packed_mut(
+        &mut self,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<(&mut [u8], usize)> {
+        if format::plane_count(format) != 1
+            || !(1..=MAX_DIMENSION).contains(&width)
+            || !(1..=MAX_DIMENSION).contains(&height)
+        {
+            return None;
+        }
+        let linesize = format::row_bytes(format, width, 0).next_multiple_of(OWNED_ALIGN);
+        let mut layout = [PlaneLayout::default(); MAX_PLANES];
+        layout[0].linesize = linesize;
+        let len = linesize * format::plane_rows(format, height, 0);
+        let buf = self.prepare(format, width, height, layout, len);
+        Some((buf, linesize))
+    }
+
     /// Sets the shape and plane layout and returns the whole buffer, at least
     /// `len` bytes and large enough for every plane's rows.
     pub(crate) fn prepare(

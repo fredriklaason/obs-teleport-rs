@@ -376,6 +376,27 @@ Windows (Direct3D 11) on a gaming PC under a game's load, where mapping
 the setting, mean the read waits for the GPU while OBS cannot render;
 raising Read Back After trades some of the gain for that.
 
+**One copy per frame** (2026-12-10). The read-back thread copied the
+mapped frame into a buffer of its own, and the sender then copied that
+into a frame of its pool before encoding. It now copies the mapped frame
+straight into a frame from the sender's pool (`obs::ReadbackSink`,
+`Sender::push_owned_video`), which the sender takes by swapping it for a
+spare. The copy left under the graphics context is the same one as
+before. What the second copy cost, timed alone (`OwnedFrame::copy_from`
+of BGRX, one frame every 16 ms into a pool of four, M5 Pro, p50 / p95):
+
+| Canvas | Copy saved per frame |
+|---|---|
+| 1920×1080 (8.3 MB) | 0.22 / 0.40 ms |
+| 2560×1440 (14.7 MB) | 0.39 / 0.61 ms |
+| 3840×2160 (33.2 MB) | 0.86 / 1.26 ms |
+
+That much comes off push → encode for each frame, and off the sender's
+CPU. The smoke's tick → decoded spread (6.2-7.8 ms p50 over seven runs)
+is wider than the 1080p saving, so one run cannot show it: after the
+change it measured 6.7 / 7.5 ms p50 / p95 (8.2-8.9 ms p95 before), the
+graphics context held 0.2 / 0.3 ms (max 1.3), 0 lagged frames.
+
 ## Log
 
 Load 1 (one core kept busy) unless stated.
@@ -465,6 +486,18 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
 - **Strip count.** On 12 performance cores, 12 and 16 strips beat 8 at the
   same CPU (1080p60 p95 2.2 → 1.8 ms, 4K60 6.5 → 5.2 ms); 16 is no worse
   than 12.
+- **NV12 chroma, split per strip** (2026-12-10). libjpeg-turbo takes Cb
+  and Cr as separate planes, so NV12's interleaved chroma was split for
+  the whole frame on one thread before any strip started. Each strip's
+  thread now splits only its own rows, into a small buffer of its own.
+  The JPEG is byte for byte the same. Timed alone (`Encoder::encode_parts`
+  back to back, three interleaved runs, M5 Pro, p50 before → after):
+  first part out 0.18-0.19 → 0.16-0.17 ms at 1080p, 0.26 → 0.21 ms at
+  1440p, 0.57-0.60 → 0.43-0.50 ms at 4K; whole frame 0.46-0.48 →
+  0.44-0.45, 0.73-0.76 → 0.68-0.72 and 1.58-1.61 → 1.46-1.55 ms. In
+  `cargo harness` (game-1080p60 and game-1440p60, three interleaved runs)
+  that is inside the run-to-run spread: p95 1.8-2.0 → 1.6-1.7 ms and
+  2.2-2.3 → 2.3 ms. game-4k60 is I420 and does not take this path.
 - **Hardware encoders at 1440p over gigabit** (`--link 940`, game scene,
   VideoToolbox through FFmpeg on an M5 Pro). Apple's encoder takes 6.7 ms
   (H.264) and 7.4 ms (HEVC) per 1440p frame, and no option moves it:
