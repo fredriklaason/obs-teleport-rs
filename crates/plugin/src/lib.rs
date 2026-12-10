@@ -6,6 +6,7 @@ mod any_source;
 mod bridge;
 mod encoding;
 mod lifecycle;
+mod lineup;
 mod logger;
 mod program;
 mod receiver;

@@ -21,6 +21,7 @@ mod output;
 mod properties;
 mod signal;
 mod source;
+mod sources;
 mod view;
 
 use std::ffi::{CStr, CString, c_char};
@@ -44,6 +45,7 @@ pub use source::{
     InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,
     register_input, register_settings_source,
 };
+pub use sources::{SourceInfo, input_sources, queue_ui_task};
 pub use view::{CanvasHandle, CanvasInfo, RawVideoTap, VideoRef, View, extra_canvases};
 
 #[doc(hidden)]

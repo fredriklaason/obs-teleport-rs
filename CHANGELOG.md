@@ -14,6 +14,12 @@
   just before the render tick nearest its capture time plus the delay, and
   stamps the sound with the same delay. Teleport RS Audio Track sources
   play at the delay of the picture source of the same sender.
+- A Teleport RS source can delay a microphone and a camera of the
+  streaming PC by the same delay ("Delay Microphone to Match" and "Delay
+  Camera to Match"), so voice, face and gameplay line up. The microphone's
+  Sync Offset gets the delay on top of the user's own offset, and the
+  camera a Video Delay (Async) filter named Teleport RS Delay; both follow
+  a new delay, and deleting the source or choosing None takes them back.
 - A source receiving a sender with no video (an audio filter) plays its
   sound at once; a receiver learns this from a new capability in the
   sender's greeting. Senders before this version are waited on for 3 s.
