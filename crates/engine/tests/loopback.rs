@@ -731,6 +731,30 @@ fn a_sender_bound_to_one_address_is_unreachable_on_others() {
     );
 }
 
+/// macOS gives ports out in order, and gave a sender that bound `[::]:0` the
+/// next one whatever listened there over IPv4: with other programs'
+/// listeners on the next ports the sender shared a port with one of them,
+/// which got its IPv4 receivers. This tests the sender only where ports
+/// come in order; elsewhere the listeners are not where its port will be.
+#[test]
+fn an_automatic_port_is_not_one_another_program_listens_on() {
+    let next = free_port();
+    let others: Vec<std::net::TcpListener> = (1..=64)
+        .filter_map(|i| std::net::TcpListener::bind(("127.0.0.1", next.checked_add(i)?)).ok())
+        .collect();
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "auto-port");
+    assert!(
+        others
+            .iter()
+            .all(|other| other.local_addr().unwrap().port() != sender.port()),
+        "the sender shares port {} with another listener",
+        sender.port()
+    );
+    // What that is for: a receiver over IPv4 reaches the sender, not them.
+    hand_receiver(&sender, released_receiver_codecs());
+}
+
 #[test]
 fn a_receiver_connects_from_the_address_it_is_bound_to() {
     let discovery = Arc::new(Discovery::new().unwrap());
