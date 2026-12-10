@@ -2449,9 +2449,33 @@ fn push_frames(sender: &Sender, stop: &AtomicBool) {
 }
 
 /// Waits until a frame captured at or after `since_ns` is shown.
+///
+/// A receiver stamps a frame with its capture time by its estimate of the
+/// sender's clock, which early in a connection can run ahead by half its
+/// first exchange's round trip: a frame from just before `since_ns` can
+/// then read as after it, and so can one shown already. So this suits a
+/// moment when no frame is on its way; for a receiver that moved, see
+/// [`wait_for_frame_over_connection`].
 fn wait_for_frame_since(sink: &Recorder, since_ns: u64) -> Vec<Event> {
     sink.wait_for("a frame captured since", |e| {
         Recorder::videos(e).iter().any(|&(t, _)| t >= since_ns)
+    })
+}
+
+/// Waits until a frame is shown after the receiver's connection number
+/// `nth` came up: video over the path it moved to, when the path before
+/// went silent and can have carried nothing since.
+fn wait_for_frame_over_connection(sink: &Recorder, nth: usize) -> Vec<Event> {
+    sink.wait_for("a frame over the next connection", |events| {
+        let mut connected = 0;
+        events.iter().any(|event| match event {
+            Event::Status(Status::Connected { .. }) => {
+                connected += 1;
+                false
+            }
+            Event::Video { .. } => connected >= nth,
+            _ => false,
+        })
     })
 }
 
@@ -2475,9 +2499,8 @@ fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
         wait_for_frame_since(&sink, engine::clock::now());
 
         let silent_at = Instant::now();
-        let silent_ns = engine::clock::now();
         wired.set_silent(true);
-        let events = wait_for_frame_since(&sink, silent_ns);
+        let events = wait_for_frame_over_connection(&sink, 2);
         let frozen = silent_at.elapsed();
         eprintln!("frames again {frozen:?} after the path went silent");
         // Quiet for 500 ms, then a handshake on the other path. In OBS the
@@ -2549,9 +2572,8 @@ fn a_receiver_that_moves_to_a_slower_path_keeps_its_estimate_of_the_senders_cloc
         wait_for_frame_since(&sink, engine::clock::now());
         // A few exchanges over the path in use first.
         std::thread::sleep(Duration::from_millis(1500));
-        let silent_ns = engine::clock::now();
         wired.set_silent(true);
-        wait_for_frame_since(&sink, silent_ns);
+        wait_for_frame_over_connection(&sink, 2);
         // Long enough for a fresh estimate to have slewed only part way.
         std::thread::sleep(Duration::from_millis(500));
         stop.store(true, Ordering::Release);
@@ -2880,7 +2902,6 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
         // socket buffers fill. How long they take to fill is the
         // machine's: under 5 s in all on macOS and Windows, more on CI's
         // x86-64 Linux. The quality is watched for as long as it lasts.
-        let silent_ns = engine::clock::now();
         let silent_at = Instant::now();
         wired.set_silent(true);
         let mut lowest = sender.quality();
@@ -2898,13 +2919,13 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
             silent_at.elapsed()
         );
         // It moved meanwhile.
-        wait_for_frame_since(&sink, silent_ns);
+        wait_for_frame_over_connection(&sink, 2);
         stop.store(true, Ordering::Release);
         lowest
     });
     drop(receiver);
-    assert_eq!(
-        lowest, 90,
-        "the connection over the silent path lowered the quality to {lowest}"
-    );
+    // Neither end of the move is a busy link: not the connection left
+    // behind, whose queue backs up, nor the one moved to, where the
+    // receiver drops a frame that waited while it changed over.
+    assert_eq!(lowest, 90, "the failover lowered the quality to {lowest}");
 }
