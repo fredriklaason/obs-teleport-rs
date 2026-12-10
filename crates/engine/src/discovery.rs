@@ -81,6 +81,12 @@ pub struct Discovery {
     browser: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Most announced records kept: far more senders than any network has.
+const MAX_RECORDS: usize = 256;
+/// Most addresses kept per record. Each is tried on its own thread at
+/// every connection attempt; a PC with many adapters has a dozen or two.
+const MAX_ADDRESSES: usize = 32;
+
 /// Announced records by instance name, newest first per sender id.
 #[derive(Default)]
 struct Peers {
@@ -91,6 +97,18 @@ struct Peers {
 impl Peers {
     fn resolved(&mut self, fullname: String, peer: Peer) {
         self.resolved += 1;
+        // A LAN flooded with announcements keeps its newest records, not
+        // every one ever seen.
+        if self.by_name.len() >= MAX_RECORDS
+            && !self.by_name.contains_key(&fullname)
+            && let Some(oldest) = self
+                .by_name
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(name, _)| name.clone())
+        {
+            self.by_name.remove(&oldest);
+        }
         self.by_name.insert(fullname, (self.resolved, peer));
     }
 
@@ -238,36 +256,48 @@ fn browse(
             Err(mdns_sd::RecvTimeoutError::Timeout) => continue,
             Err(mdns_sd::RecvTimeoutError::Disconnected) => break,
         };
-        match event {
-            ServiceEvent::ServiceResolved(service) => {
-                let txt = service
-                    .txt_properties
-                    .iter()
-                    .map(|p| (p.key().to_owned(), p.val_str().to_owned()));
-                let Ok(announce) = Announce::from_txt(txt) else {
-                    continue;
-                };
-                let mut addresses: Vec<SocketAddr> = service
-                    .addresses
-                    .iter()
-                    .filter_map(|a| socket_addr(a, service.port))
-                    .collect();
-                addresses.sort();
-                addresses.dedup();
-                lock(&peers).resolved(
-                    service.fullname.clone(),
-                    Peer {
-                        announce,
-                        addresses,
-                        port: service.port,
-                    },
-                );
-            }
-            ServiceEvent::ServiceRemoved(_, fullname) => {
-                lock(&peers).removed(&fullname);
-            }
-            _ => {}
+        // A panic costs this event, not discovery (docs/DESIGN.md D7): the
+        // Stream list keeps updating.
+        let handled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(event, &peers)));
+        if handled.is_err() {
+            log::error!("discovery skipped an announcement after a panic");
         }
+    }
+}
+
+/// Records one browse event.
+fn handle(event: ServiceEvent, peers: &Mutex<Peers>) {
+    match event {
+        ServiceEvent::ServiceResolved(service) => {
+            let txt = service
+                .txt_properties
+                .iter()
+                .map(|p| (p.key().to_owned(), p.val_str().to_owned()));
+            let Ok(announce) = Announce::from_txt(txt) else {
+                return;
+            };
+            let mut addresses: Vec<SocketAddr> = service
+                .addresses
+                .iter()
+                .filter_map(|a| socket_addr(a, service.port))
+                .collect();
+            addresses.sort();
+            addresses.dedup();
+            addresses.truncate(MAX_ADDRESSES);
+            lock(peers).resolved(
+                service.fullname.clone(),
+                Peer {
+                    announce,
+                    addresses,
+                    port: service.port,
+                },
+            );
+        }
+        ServiceEvent::ServiceRemoved(_, fullname) => {
+            lock(peers).removed(&fullname);
+        }
+        _ => {}
     }
 }
 
