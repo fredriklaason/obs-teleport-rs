@@ -65,3 +65,31 @@ fn copy_from_reuses_the_allocation_for_same_size_frames() {
     assert_eq!(luma.data.as_ptr(), before);
     assert_eq!(luma.data[0], 7);
 }
+
+#[test]
+fn a_packed_frame_filled_in_place_matches_one_copied_in() {
+    let source = gradient(PixelFormat::Bgra, 33, 17, 7);
+    let mut copied = OwnedFrame::new();
+    copied.copy_from(&source.frame());
+
+    let mut filled = OwnedFrame::new();
+    let (pixels, linesize) = filled.packed_mut(PixelFormat::Bgra, 33, 17).unwrap();
+    for (y, row) in pixels.chunks_mut(linesize).take(17).enumerate() {
+        let src = source.frame().planes()[0];
+        row[..33 * 4].copy_from_slice(&src.data[y * src.linesize..][..33 * 4]);
+    }
+    let (a, b) = (
+        copied.as_frame_ref().unwrap(),
+        filled.as_frame_ref().unwrap(),
+    );
+    assert_eq!((b.format(), b.width(), b.height()), (a.format(), 33, 17));
+    for y in 0..17 {
+        let (pa, pb) = (a.planes()[0], b.planes()[0]);
+        assert_eq!(
+            &pa.data[y * pa.linesize..][..33 * 4],
+            &pb.data[y * pb.linesize..][..33 * 4]
+        );
+    }
+    assert!(filled.packed_mut(PixelFormat::Nv12, 33, 17).is_none());
+    assert!(filled.packed_mut(PixelFormat::Bgra, 0, 17).is_none());
+}

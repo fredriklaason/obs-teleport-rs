@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use engine::media::{FrameRef, PixelFormat, Plane};
+use engine::media::{FrameRef, OwnedFrame, PixelFormat, Plane};
 use engine::proto::{self, ByeReason, Codec, ColorInfo, Hello, Message};
 use engine::{
     AudioFrame, Discovery, FrameSink, PairingCode, Receiver, ReceiverConfig, Sender, SenderConfig,
@@ -354,6 +354,52 @@ fn every_receiver_gets_every_frame() {
     for sink in &sinks {
         let events = sink.wait_for("10 frames", |e| Recorder::videos(e).len() >= 10);
         assert_eq!(Recorder::videos(&events).len(), 10);
+    }
+}
+
+/// A flat grey 64×48 frame filled in place, as Faster Frame Capture fills
+/// one: packed BGRX whose every channel is `n`, so its JFIF luma is `n`.
+fn fill_owned(frame: &mut OwnedFrame, n: u8) {
+    let (pixels, linesize) = frame
+        .packed_mut(PixelFormat::BgrxJfif, 64, 48)
+        .expect("a packed format");
+    assert!(linesize >= 64 * 4);
+    pixels.fill(n);
+}
+
+#[test]
+fn frames_pushed_without_a_copy_arrive_and_the_caller_gets_a_spare() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "owned");
+    let mut frame = OwnedFrame::new();
+
+    // No receiver takes video yet: the frame stays with the caller.
+    fill_owned(&mut frame, 30);
+    sender.push_owned_video(&mut frame, 5_000_000_000, &color());
+    assert!(frame.as_frame_ref().is_some(), "an untaken frame was lost");
+
+    let sink = Arc::new(Recorder::default());
+    let _receiver = receiver(&discovery, sender.port(), sink.clone());
+    wait_connected(&sender, &[&sink]);
+    // One frame at a time, so a small encoder pool never drops one.
+    for i in 0..10usize {
+        fill_owned(&mut frame, 40 + i as u8 * 10);
+        let before = frame.plane(0).map(|p| p.data.as_ptr());
+        sender.push_owned_video(&mut frame, 5_000_000_000 + i as u64 * 16 * MS, &color());
+        assert_ne!(
+            frame.plane(0).map(|p| p.data.as_ptr()),
+            before,
+            "frame {i} was not taken"
+        );
+        sink.wait_for("the frame", |e| Recorder::videos(e).len() > i);
+    }
+    let videos = Recorder::videos(&sink.wait_for("10 frames", |e| Recorder::videos(e).len() >= 10));
+    for (i, (_, luma)) in videos.iter().enumerate() {
+        let want = 40 + i as i32 * 10;
+        assert!(
+            (i32::from(*luma) - want).abs() <= 2,
+            "frame {i}: luma {luma}, want {want}"
+        );
     }
 }
 

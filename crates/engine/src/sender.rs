@@ -275,6 +275,34 @@ impl Sender {
 
     /// Queues one video frame. Copies it and returns; never blocks.
     pub fn push_video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo) {
+        let size = (frame.width(), frame.height());
+        self.push_frame(size, timestamp_ns, color, |owned| owned.copy_from(frame));
+    }
+
+    /// Queues `frame` like [`push_video`](Self::push_video), without
+    /// copying it: it is swapped for a spare frame of the sender's, which the
+    /// caller fills next time. Left as it is when not taken (no receiver
+    /// takes video, or the frame is dropped) or when never filled.
+    pub fn push_owned_video(&self, frame: &mut OwnedFrame, timestamp_ns: u64, color: &ColorInfo) {
+        if frame.format().is_none() {
+            return;
+        }
+        let size = (frame.width(), frame.height());
+        self.push_frame(size, timestamp_ns, color, |owned| {
+            std::mem::swap(owned, frame);
+        });
+    }
+
+    /// Queues a `width`×`height` frame that `fill` puts into a frame from
+    /// the pool. Swapping keeps the count: a frame out of the pool for one
+    /// into it.
+    fn push_frame(
+        &self,
+        (width, height): (u32, u32),
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        fill: impl FnOnce(&mut OwnedFrame),
+    ) {
         let shared = &self.shared;
         if !shared.config.has_video
             || shared.config.codec != Codec::Jpeg
@@ -283,8 +311,8 @@ impl Sender {
             return;
         }
         shared.set_video_info(VideoInfo {
-            width: frame.width(),
-            height: frame.height(),
+            width,
+            height,
             color: color.clone(),
             transfer: Transfer::Sdr,
             extradata: Vec::new(),
@@ -305,7 +333,7 @@ impl Sender {
                 return;
             }
         };
-        owned.copy_from(frame);
+        fill(&mut owned);
         let job = Job {
             timestamp_ns,
             frame: owned,

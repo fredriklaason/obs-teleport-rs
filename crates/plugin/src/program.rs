@@ -266,14 +266,13 @@ impl Route {
         let color = obs::jfif_color().ok_or("no JFIF colour parameters")?;
         let color = bridge::color_info(&color);
         let route = Arc::downgrade(self);
-        MainReadback::start(&self.key, after, move |frame| {
+        let sink = sender::ReadbackPush::new(color, move |push| {
             if let Some(route) = route.upgrade() {
-                route
-                    .sender
-                    .with(|s| sender::push_readback(s, frame, &color));
+                route.sender.with(|s| push(s));
             }
-        })
-        .ok_or_else(|| "its thread could not start".to_owned())
+        });
+        MainReadback::start(&self.key, after, sink)
+            .ok_or_else(|| "its thread could not start".to_owned())
     }
 
     /// Stops and releases the outputs, then the canvas, on this thread.

@@ -53,6 +53,32 @@ fn odd_width_and_height_survive_a_round_trip() {
     assert_round_trips(33, 17, 7);
 }
 
+/// NV12's chroma is split strip by strip on the coding threads, I420's is
+/// read in place: the same samples must give the same bytes, whole and in
+/// parts, at sizes cut into many strips, odd ones and padded rows included.
+#[test]
+fn nv12_codes_exactly_like_i420() {
+    let mut encoder = Encoder::new().unwrap();
+    let (mut nv12, mut i420) = (Vec::new(), Vec::new());
+    for (width, height, padding) in [(1920, 1080, 0), (1923, 1081, 7), (33, 17, 7)] {
+        let a = gradient(PixelFormat::Nv12, width, height, padding);
+        let b = gradient(PixelFormat::I420, width, height, padding);
+        encoder.encode(&a.frame(), QUALITY, &mut nv12).unwrap();
+        encoder.encode(&b.frame(), QUALITY, &mut i420).unwrap();
+        assert!(nv12 == i420, "{width}x{height}: whole frames differ");
+
+        let mut parts = 0;
+        encoder
+            .encode_parts(&a.frame(), QUALITY, &mut nv12, &mut |_| parts += 1)
+            .unwrap();
+        encoder
+            .encode_parts(&b.frame(), QUALITY, &mut i420, &mut |_| {})
+            .unwrap();
+        assert!(nv12 == i420, "{width}x{height}: parted frames differ");
+        println!("{width}x{height}: {parts} parts");
+    }
+}
+
 #[test]
 fn bgr3_keeps_red_red() {
     let source = solid_rgb(PixelFormat::Bgr3, 16, 16, [255, 0, 0]);
