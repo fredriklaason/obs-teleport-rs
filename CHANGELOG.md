@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The once-a-minute log line on each side, and the line logged when a
+  connection ends, carry the TCP counters the operating system keeps for
+  the connection: segments resent (bytes on Windows) and retransmission
+  timeouts in that minute, where the system reports them, and the smoothed
+  round trip. Logs from streams over Wi-Fi then show how often TCP resends.
 - A receiving source's properties no longer freeze OBS's UI for up to a
   second while the source restarts its connection: the status line then
   leaves out the track and rates.
