@@ -155,6 +155,16 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   frame lands against OBS's tick. A 400 ms settle instead of 1 s was
   tried and is worse: several connections anchored at 150-280 ms push →
   tick, so 1 s stays.
+- **Audio-only connections beside a video one** (measured 2026-12-10,
+  `cargo harness --sync 60s`, 1440p60 JPEG with audio, 2438 packets
+  compared after the first 8 s): over a 940 Mbit/s link both receivers
+  stamp each packet within 4 µs of each other and 5 µs of its capture
+  time. Over 250 Mbit/s, too slow for the video, the video connection's
+  pongs queued behind it and its own clock estimate drifted to 24.7 ms
+  from the audio-only one's; with one estimate per sender, shared by both,
+  it is 6 µs apart and 5 µs from the truth. In real libobs, 94 of 94
+  packets on track 2 came back sample-exact through a Teleport RS Audio
+  Track source (`cargo xtask smoke`).
 
 ## Log
 

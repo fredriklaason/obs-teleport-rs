@@ -39,8 +39,8 @@ fn packet(n: u64) -> [Vec<f32>; CHANNELS] {
     })
 }
 
-/// Pushes [`PACKETS`] packets on track 0 in real time.
-pub fn send(sender: &Sender) {
+/// Pushes [`PACKETS`] packets on `track` (OBS mix index) in real time.
+pub fn send(sender: &Sender, track: u8) {
     let start = Instant::now();
     let t0 = engine::clock::now();
     for n in 0..PACKETS {
@@ -50,7 +50,7 @@ pub fn send(sender: &Sender) {
         }
         let planes = packet(n);
         let planes: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-        sender.push_audio(0, &planes, FRAMES, RATE, t0 + offset_ns(n));
+        sender.push_audio(track, &planes, FRAMES, RATE, t0 + offset_ns(n));
     }
 }
 

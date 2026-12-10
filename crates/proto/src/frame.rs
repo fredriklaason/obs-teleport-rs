@@ -19,6 +19,8 @@
 //!   bits must be 0), data (rest of payload). Sent only to receivers that
 //!   list `Codec::JpegStrips`, so peers that predate it never see one.
 //! - `KeyframeRequest`: empty.
+//! - `Subscribe`: video bool, tracks u8 (bit n = track n; bits 6 and 7 must
+//!   be 0). Sent only to senders that list `Codec::Subscribe`.
 //! - `Audio`: timestamp_ns u64, track u8 (0..6), sample_rate u32,
 //!   channels u16, frames u32,
 //!   data (rest of payload, exactly channels × frames × 4 bytes).
@@ -33,7 +35,7 @@ use crate::announce::Auth;
 use crate::limits;
 use crate::message::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, SenderStats, StreamInfo,
-    Transfer, Video, VideoInfo, VideoPart,
+    Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 const HEADER_LEN: usize = 8;
@@ -50,6 +52,7 @@ const TYPE_PONG: u16 = 7;
 const TYPE_SENDER_STATS: u16 = 8;
 const TYPE_KEYFRAME_REQUEST: u16 = 9;
 const TYPE_VIDEO_PART: u16 = 10;
+const TYPE_SUBSCRIBE: u16 = 11;
 
 /// Payload cap for a message type (see [`limits`]).
 fn max_payload(message_type: u16) -> u32 {
@@ -60,7 +63,8 @@ fn max_payload(message_type: u16) -> u32 {
         | TYPE_PING
         | TYPE_PONG
         | TYPE_SENDER_STATS
-        | TYPE_KEYFRAME_REQUEST => limits::CONTROL,
+        | TYPE_KEYFRAME_REQUEST
+        | TYPE_SUBSCRIBE => limits::CONTROL,
         TYPE_VIDEO | TYPE_VIDEO_PART => limits::VIDEO,
         TYPE_AUDIO => limits::AUDIO,
         _ => limits::UNKNOWN,
@@ -204,6 +208,7 @@ pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>,
                 | TYPE_SENDER_STATS
                 | TYPE_KEYFRAME_REQUEST
                 | TYPE_VIDEO_PART
+                | TYPE_SUBSCRIBE
         ) {
             skip(reader, len)?;
             continue;
@@ -406,6 +411,14 @@ fn encode_payload(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
             Ok(TYPE_SENDER_STATS)
         }
         Message::KeyframeRequest => Ok(TYPE_KEYFRAME_REQUEST),
+        Message::Subscribe(subscribe) => {
+            if subscribe.tracks >> MAX_AUDIO_TRACKS != 0 {
+                return Err(EncodeError::Invalid("audio track over 6"));
+            }
+            put_bool(out, subscribe.video);
+            out.push(subscribe.tracks);
+            Ok(TYPE_SUBSCRIBE)
+        }
     }
 }
 
@@ -605,6 +618,15 @@ fn decode(message_type: u16, payload: Vec<u8>) -> Result<Message, &'static str> 
         TYPE_KEYFRAME_REQUEST => {
             cur.finish()?;
             Ok(Message::KeyframeRequest)
+        }
+        TYPE_SUBSCRIBE => {
+            let video = cur.bool()?;
+            let tracks = cur.u8()?;
+            if tracks >> MAX_AUDIO_TRACKS != 0 {
+                return Err("audio track over 6");
+            }
+            cur.finish()?;
+            Ok(Message::Subscribe(Subscribe { video, tracks }))
         }
         _ => unreachable!("read_message skips unknown types"),
     }

@@ -10,7 +10,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,8 @@ use proto::clock::{ClockEstimator, Exchange};
 use proto::pairing::PairingCode;
 use proto::secure::{HandshakeError, Session};
 use proto::{
-    Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Transfer, VideoPart,
+    Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Subscribe,
+    Transfer, VideoPart,
 };
 
 use crate::clock;
@@ -74,15 +75,56 @@ pub struct ReceiverConfig {
     /// Code shown by a sender in Paired mode (docs/DESIGN.md §10). With a code set,
     /// an unencrypted sender is refused, so nobody can downgrade the stream.
     pub pairing: Option<PairingCode>,
-    /// OBS mix index (0..6) to play when the sender sends several; see
-    /// [`playing_track`].
-    pub audio_track: u8,
+    /// Whether to show video. Without it the receiver asks the sender for
+    /// audio only, and drops any video an older sender sends anyway,
+    /// undecoded.
+    pub video: bool,
+    /// The audio track to play.
+    pub audio: AudioWanted,
     /// How long the sink keeps showing the last frame when the connection
     /// ends or none has started yet: [`FrameSink::clear`] follows only once
     /// this has passed with no new frame shown. Zero clears at once;
     /// [`Duration::MAX`] never clears.
     pub hold: Duration,
 }
+
+/// Which of the sender's audio tracks (OBS mix index, 0..6) to play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioWanted {
+    /// No audio.
+    None,
+    /// This track, or the sender's lowest if it does not send this one; see
+    /// [`playing_track`].
+    Track(u8),
+    /// This track, or nothing.
+    Only(u8),
+}
+
+impl AudioWanted {
+    /// The track to play of those the sender sends (`StreamInfo::audio_tracks`).
+    pub fn playing(self, available: u8) -> Option<u8> {
+        match self {
+            AudioWanted::None => None,
+            AudioWanted::Track(track) => playing_track(track, available),
+            AudioWanted::Only(track) => {
+                (track < proto::MAX_AUDIO_TRACKS && available & (1 << track) != 0).then_some(track)
+            }
+        }
+    }
+
+    /// The tracks to subscribe to: before the sender says which it sends,
+    /// `Track` could fall back to any of them.
+    fn subscription(self) -> u8 {
+        match self {
+            AudioWanted::None => 0,
+            AudioWanted::Track(_) => ALL_TRACKS,
+            AudioWanted::Only(track) if track < proto::MAX_AUDIO_TRACKS => 1 << track,
+            AudioWanted::Only(_) => 0,
+        }
+    }
+}
+
+const ALL_TRACKS: u8 = (1 << proto::MAX_AUDIO_TRACKS) - 1;
 
 /// The audio track a receiver plays: the one it wants if the sender sends
 /// it, else the sender's lowest track. `available` is
@@ -115,6 +157,9 @@ pub enum Status {
         /// The video codec the sender sends.
         codec: Codec,
         encrypted: bool,
+        /// The sender predates audio-only connections and sends video this
+        /// receiver drops: update it to save the bandwidth.
+        unwanted_video: bool,
     },
     /// The sender is in Paired mode and this receiver has no code for it, or
     /// (`rejected`) the sender refused the code.
@@ -178,8 +223,11 @@ struct Shared {
     behind: Episode,
     /// When video was last dropped for being behind (process clock, ns).
     last_behind_ns: AtomicU64,
-    /// Sender clock → local clock, per connection.
-    clock: Mutex<ClockEstimator>,
+    /// Sender clock → local clock: from the sender's Hello on, the estimate
+    /// every receiver of that sender shares ([`sender_clock`]).
+    clock: Mutex<Arc<Mutex<ClockEstimator>>>,
+    /// This connection's own exchanges, for its round trip in the stats.
+    own_clock: Mutex<ClockEstimator>,
     /// The newest JPEG frame shown, by generation and timestamp.
     newest_jpeg: Mutex<(u64, u64)>,
     stats: Mutex<Recorder>,
@@ -327,7 +375,8 @@ impl Shared {
     /// A sender timestamp on the local clock. Media is only read once the
     /// first Pong gave an estimate, so this is `None` only between sessions.
     fn to_local(&self, remote: u64) -> Option<u64> {
-        lock(&self.clock).to_local(remote, clock::now())
+        let estimate = lock(&self.clock).clone();
+        lock(&estimate).to_local(remote, clock::now())
     }
 
     /// Starts holding the last frame, unless already holding.
@@ -456,7 +505,8 @@ impl Receiver {
             decode_errors: Episode::new("dropping corrupt frames"),
             behind: Episode::new("receiver behind, dropping video"),
             last_behind_ns: AtomicU64::new(0),
-            clock: Mutex::new(ClockEstimator::new()),
+            clock: Mutex::new(Arc::new(Mutex::new(ClockEstimator::new()))),
+            own_clock: Mutex::new(ClockEstimator::new()),
             newest_jpeg: Mutex::new((0, 0)),
             stats: Mutex::new(Recorder::default()),
             // Nothing is shown yet: whatever the sink shows from before
@@ -492,6 +542,12 @@ impl Receiver {
             })?);
         }
         Ok(Receiver { shared, threads })
+    }
+
+    /// The audio tracks the sender sends (bit n is mix n + 1), as its last
+    /// StreamInfo said; 0 before one arrived.
+    pub fn sender_tracks(&self) -> u8 {
+        lock(&self.shared.stream).audio_tracks
     }
 
     /// Latency and rates of the current connection; `None` before the first
@@ -587,7 +643,8 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
         shared.keyframe_wanted.store(false, Ordering::Relaxed);
-        *lock(&shared.clock) = ClockEstimator::new();
+        *lock(&shared.clock) = Arc::new(Mutex::new(ClockEstimator::new()));
+        *lock(&shared.own_clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
         let mut connected_at = None;
         let ended = match session(shared, stream, addr, generation, &decoders, &mut |status| {
@@ -697,7 +754,13 @@ fn session(
         plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
         id: shared.config.id.clone(),
         name: shared.config.name.clone(),
-        codecs: decodable(),
+        codecs: if shared.config.video {
+            decodable()
+        } else {
+            // Every codec a sender may send, so it admits an audio-only
+            // receiver whatever it sends; video is never decoded.
+            vec![Codec::Hevc, Codec::H264, Codec::Jpeg]
+        },
         auth: if shared.config.pairing.is_some() {
             Auth::Paired
         } else {
@@ -725,6 +788,7 @@ fn session(
             )));
         }
     };
+    *lock(&shared.clock) = sender_clock(&sender.id);
     let encrypted = sender.auth == Auth::Paired;
     let (mut reader, mut writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match (
         &shared.config.pairing,
@@ -761,13 +825,24 @@ fn session(
             )
         }
     };
+    // What this receiver wants, before the Ping that registers it with the
+    // sender, so nothing else is ever queued for it. Only when it wants less
+    // than everything, and only to a sender that understands.
+    let subscribe = Subscribe {
+        video: shared.config.video,
+        tracks: shared.config.audio.subscription(),
+    };
+    let subscribed = sender.codecs.contains(&Codec::Subscribe);
+    if subscribed && (!subscribe.video || subscribe.tracks != ALL_TRACKS) {
+        proto::write_message(&mut writer, &Message::Subscribe(subscribe))?;
+    }
     // One clock exchange before any media, so every timestamp handed to
     // OBS is mapped (docs/DESIGN.md §7). Media read meanwhile is dropped.
     proto::write_message(&mut writer, &Message::Ping(Ping { t1: clock::now() }))?;
     loop {
         match proto::read_message(&mut reader).map_err(read_error)? {
             Some(Message::Pong(pong)) => {
-                record_pong(shared, pong);
+                record_first_pong(shared, pong);
                 break;
             }
             Some(Message::StreamInfo(info)) => shared.set_stream_info(info),
@@ -786,6 +861,7 @@ fn session(
         sender: sender.name.clone(),
         codec: sender.codecs.first().cloned().unwrap_or(Codec::Jpeg),
         encrypted,
+        unwanted_video: !shared.config.video && !subscribed,
     });
 
     let session_done = Arc::new(AtomicBool::new(false));
@@ -815,17 +891,75 @@ fn session(
     Ok(result?)
 }
 
-fn record_pong(shared: &Shared, pong: Pong) {
-    let t4 = clock::now();
-    let mut clock = lock(&shared.clock);
-    clock.add(Exchange {
+/// One clock estimate per sender id in this process, shared by every
+/// receiver connected to that sender. Each connection's exchanges are
+/// skewed by half the queueing on its own path, and a connection that
+/// carries video queues its pongs behind the video on a slow link (24 ms
+/// off at 250 Mbit/s, `cargo harness --sync`) while an audio-only one does
+/// not. They all read the same sender clock, so pooling their exchanges
+/// and trusting the fastest maps a packet to the same local time on each:
+/// an audio-only source stays in sync with the video source beside it.
+fn sender_clock(sender_id: &str) -> Arc<Mutex<ClockEstimator>> {
+    static CLOCKS: Mutex<Vec<(String, Weak<Mutex<ClockEstimator>>)>> = Mutex::new(Vec::new());
+    let mut clocks = lock(&CLOCKS);
+    clocks.retain(|(_, clock)| clock.strong_count() > 0);
+    if let Some(clock) = clocks
+        .iter()
+        .find(|(id, _)| id == sender_id)
+        .and_then(|(_, clock)| clock.upgrade())
+    {
+        return clock;
+    }
+    let clock = Arc::new(Mutex::new(ClockEstimator::new()));
+    clocks.push((sender_id.to_owned(), Arc::downgrade(&clock)));
+    clock
+}
+
+/// An offset this far from the shared estimate is another clock: the
+/// sender restarted with a new one (a reboot, or another process in tests).
+/// Queueing alone moves an exchange by half the sender's media queue at
+/// most, a quarter of a second.
+const OTHER_CLOCK_NS: u64 = 1_000_000_000;
+
+fn exchange(pong: Pong) -> Exchange {
+    Exchange {
         t1: pong.t1,
         t2: pong.t2,
         t3: pong.t3,
-        t4,
-    });
-    let rtt = clock.rtt_ns();
-    drop(clock);
+        t4: clock::now(),
+    }
+}
+
+/// The session's first exchange: if it puts the sender's clock elsewhere
+/// than the shared estimate does, that estimate is of an older clock and
+/// starts over.
+fn record_first_pong(shared: &Shared, pong: Pong) {
+    let exchange = exchange(pong);
+    {
+        let estimate = lock(&shared.clock).clone();
+        let mut estimate = lock(&estimate);
+        if estimate.disagrees(exchange, OTHER_CLOCK_NS) {
+            log::info!(
+                "{}: the sender's clock changed; estimating it afresh",
+                shared.config.name
+            );
+            *estimate = ClockEstimator::new();
+        }
+    }
+    add_exchange(shared, exchange);
+}
+
+fn record_pong(shared: &Shared, pong: Pong) {
+    add_exchange(shared, exchange(pong));
+}
+
+fn add_exchange(shared: &Shared, exchange: Exchange) {
+    let estimate = lock(&shared.clock).clone();
+    lock(&estimate).add(exchange);
+    let mut own = lock(&shared.own_clock);
+    own.add(exchange);
+    let rtt = own.rtt_ns();
+    drop(own);
     lock(&shared.stats).rtt_ns = rtt;
 }
 
@@ -853,7 +987,9 @@ fn read_messages(
     // drop until the next keyframe.
     let mut skip_to_keyframe = false;
     // The handshake may already have described the stream.
-    warm_up_decoder(shared, decoders, generation);
+    if shared.config.video {
+        warm_up_decoder(shared, decoders, generation);
+    }
     loop {
         let message = match proto::read_message(stream).map_err(read_error)? {
             Some(message) => message,
@@ -862,8 +998,12 @@ fn read_messages(
         match message {
             Message::StreamInfo(info) => {
                 shared.set_stream_info(info);
-                warm_up_decoder(shared, decoders, generation);
+                if shared.config.video {
+                    warm_up_decoder(shared, decoders, generation);
+                }
             }
+            // From an older sender that sends everything.
+            Message::Video(_) | Message::VideoPart(_) if !shared.config.video => {}
             Message::Video(video) => {
                 let arrived = clock::now();
                 if !video.catch_up {
@@ -876,7 +1016,7 @@ fn read_messages(
                 let decoder = match codec {
                     Codec::Jpeg => &decoders.jpeg,
                     Codec::H264 | Codec::Hevc => &decoders.stream,
-                    Codec::JpegStrips | Codec::Unknown(_) => continue,
+                    Codec::JpegStrips | Codec::Subscribe | Codec::Unknown(_) => continue,
                 };
                 let stream_codec = codec != Codec::Jpeg;
                 if stream_codec && skip_to_keyframe && !video.keyframe {
@@ -929,7 +1069,7 @@ fn read_messages(
             Message::VideoPart(part) => parts.add(shared, part),
             Message::Audio(audio) => {
                 let available = lock(&shared.stream).audio_tracks;
-                if playing_track(shared.config.audio_track, available) != Some(audio.track) {
+                if shared.config.audio.playing(available) != Some(audio.track) {
                     continue;
                 }
                 if let Some(timestamp_ns) = shared.to_local(audio.timestamp_ns) {
@@ -953,7 +1093,10 @@ fn read_messages(
             Message::Bye(bye) => {
                 return Err(io::Error::other(format!("sender left: {:?}", bye.reason)));
             }
-            Message::Hello(_) | Message::Ping(_) | Message::KeyframeRequest => {}
+            Message::Hello(_)
+            | Message::Ping(_)
+            | Message::KeyframeRequest
+            | Message::Subscribe(_) => {}
         }
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());

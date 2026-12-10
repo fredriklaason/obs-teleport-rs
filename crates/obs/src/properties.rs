@@ -209,6 +209,23 @@ impl<S: 'static> Properties<S> {
         self.property(raw)
     }
 
+    /// A drop-down of integer values, stored as an int setting; add items
+    /// with [`Property::int_item`].
+    pub fn add_int_list(&mut self, name: &CStr, description: &str) -> Property<'_, S> {
+        let description = cstring(description);
+        // SAFETY: valid properties and strings; OBS copies the strings.
+        let raw = unsafe {
+            sys::obs_properties_add_list(
+                self.raw.as_ptr(),
+                name.as_ptr(),
+                description.as_ptr(),
+                sys::OBS_COMBO_TYPE_LIST,
+                sys::OBS_COMBO_FORMAT_INT,
+            )
+        };
+        self.property(raw)
+    }
+
     /// A button. `on_click` returns whether OBS should rebuild the view.
     pub fn add_button(
         &mut self,
@@ -338,6 +355,17 @@ impl<S: 'static> Property<'_, S> {
     pub fn item(self, label: &str, value: &str) -> Self {
         if let Some(view) = &self.view {
             view.add_item(label, value);
+        }
+        self
+    }
+
+    /// Appends an item to an integer list property.
+    pub fn int_item(self, label: &str, value: i64) -> Self {
+        if let Some(view) = &self.view {
+            let label = cstring(label);
+            // SAFETY: `raw` is valid; OBS copies the label and ignores
+            // properties that are not integer lists.
+            unsafe { sys::obs_property_list_add_int(view.raw.as_ptr(), label.as_ptr(), value) };
         }
         self
     }

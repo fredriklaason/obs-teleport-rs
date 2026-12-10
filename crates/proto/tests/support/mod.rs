@@ -7,7 +7,7 @@
 use proto::announce::Auth;
 use proto::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong,
-    SenderStats, StreamInfo, Transfer, Video, VideoInfo, VideoPart, encode,
+    SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart, encode,
 };
 
 /// One representative message per type, named after its fixture file.
@@ -28,6 +28,13 @@ pub fn golden_messages() -> Vec<(&'static str, Message)> {
         ),
         ("ping", Message::Ping(Ping { t1: 1_000_000_007 })),
         ("keyframe_request", Message::KeyframeRequest),
+        (
+            "subscribe",
+            Message::Subscribe(Subscribe {
+                video: false,
+                tracks: 0b1010,
+            }),
+        ),
         (
             "pong",
             Message::Pong(Pong {
@@ -53,7 +60,7 @@ pub fn hello() -> Message {
         plugin_version: "0.1.0".into(),
         id: "3f6c2a9e-sender".into(),
         name: "Studio PC".into(),
-        codecs: vec![Codec::Jpeg],
+        codecs: vec![Codec::Jpeg, Codec::Subscribe],
         auth: Auth::Paired,
     })
 }

@@ -15,6 +15,10 @@ pub enum Codec {
     /// `Hello`, it takes JPEG frames as [`VideoPart`]s. Senders before it
     /// read it as `Unknown` and ignore it.
     JpegStrips,
+    /// Not a stream codec but a sender capability: listed in a sender's
+    /// `Hello`, it honours a receiver's [`Subscribe`]. Receivers before it
+    /// read it as `Unknown` and ignore it.
+    Subscribe,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -26,6 +30,7 @@ impl Codec {
             2 => Codec::H264,
             3 => Codec::Hevc,
             4 => Codec::JpegStrips,
+            5 => Codec::Subscribe,
             other => Codec::Unknown(other),
         }
     }
@@ -36,6 +41,7 @@ impl Codec {
             Codec::H264 => 2,
             Codec::Hevc => 3,
             Codec::JpegStrips => 4,
+            Codec::Subscribe => 5,
             Codec::Unknown(id) => id,
         }
     }
@@ -47,7 +53,7 @@ impl Codec {
             Codec::Jpeg => Some("jpeg"),
             Codec::H264 => Some("h264"),
             Codec::Hevc => Some("hevc"),
-            Codec::JpegStrips | Codec::Unknown(_) => None,
+            Codec::JpegStrips | Codec::Subscribe | Codec::Unknown(_) => None,
         }
     }
 
@@ -218,6 +224,16 @@ pub struct Pong {
     pub t3: u64,
 }
 
+/// What a receiver wants of the stream, sent once to a sender that lists
+/// [`Codec::Subscribe`]. A receiver that never sends one gets video and
+/// every track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subscribe {
+    pub video: bool,
+    /// Audio tracks wanted: bit n is OBS mix n + 1. Zero for none.
+    pub tracks: u8,
+}
+
 /// What the sender sees of one receiver, sent about once a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SenderStats {
@@ -243,4 +259,5 @@ pub enum Message {
     /// From a receiver whose decoder failed: resend the current group of
     /// pictures. Empty payload.
     KeyframeRequest,
+    Subscribe(Subscribe),
 }

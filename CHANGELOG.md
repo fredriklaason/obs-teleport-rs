@@ -12,6 +12,21 @@
   sender that restarts its output (a new codec or bitrate) is back sooner.
 - Harness: `--chaos` fails a run whose receiver blanks the picture; every
   fault it fires ends within the 5 s hold.
+- New source "Teleport RS Audio Track": plays one of the sender's audio
+  tracks on its own mixer fader, over a connection that carries no video
+  (about 3 Mbit/s). Add one per track to mix the gaming PC's game, voice
+  chat and music separately on the streaming PC, in sync with the
+  picture. The "Teleport RS" source's Audio Track gains "None (video
+  only)". A sender of this version sends such a connection only the track
+  it asks for, and captures no video for it; an older sender sends
+  everything, and the source drops the video and says so. The README has
+  a new section on separate audio and on hearing the streaming PC's
+  alerts in the gaming PC's headset.
+- Receivers of one sender in the same OBS share one estimate of its
+  clock, so their audio and video line up within microseconds even when
+  one connection's link is busy (it was 25 ms apart over a saturated
+  link). Harness: `--sync` measures it.
+- The Tools dialog marks audio-only receivers.
 - OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
   "Teleport RS" instead of "obs-teleport-rs". Packages carry a
   `manifest.json` with the plugin's name, version and links, which OBS

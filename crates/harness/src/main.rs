@@ -8,6 +8,7 @@
 //! cargo harness --soak <duration> [--fast [--cpu <percent>]] [--only <scenario>]
 //!               [--link <Mbit/s>] [--check]
 //! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
+//! cargo harness --sync <duration> [--link <Mbit/s>] [--check]
 //! ```
 //!
 //! - `--soak` streams one scenario (default `game-1440p60`) for hours and
@@ -17,6 +18,8 @@
 //! - `--chaos` streams each scenario (default `game-1080p60`, plus
 //!   `h264-game-1080p60` where VideoToolbox exists) for the duration while
 //!   seeded faults fire (see `chaos.rs`).
+//! - `--sync` checks that an audio-only receiver stamps audio within 1 ms
+//!   of a video receiver of the same sender (see `sync.rs`).
 //!
 //! - `--load` keeps that many cores busy in child processes while scenarios
 //!   run (default 1), the way OBS's own rendering does on a streaming
@@ -42,6 +45,7 @@ mod pattern;
 mod report;
 mod scenario;
 mod soak;
+mod sync;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -68,6 +72,7 @@ struct Args {
     cpu: Option<f64>,
     chaos: Option<Duration>,
     seed: Option<u64>,
+    sync: Option<Duration>,
 }
 
 /// Child processes that each keep a core busy, stopped on drop. A child
@@ -134,6 +139,7 @@ fn parse() -> Result<Args, String> {
         cpu: None,
         chaos: None,
         seed: None,
+        sync: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -180,6 +186,7 @@ fn parse() -> Result<Args, String> {
                 args.cpu = Some(cpu);
             }
             "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
+            "--sync" => args.sync = Some(live::parse_duration(&value()?)?),
             "--seed" => {
                 args.seed = Some(
                     value()?
@@ -271,8 +278,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.soak.is_some() && args.chaos.is_some() {
-        eprintln!("harness: --soak and --chaos are separate runs");
+    if [args.soak, args.chaos, args.sync]
+        .iter()
+        .filter(|m| m.is_some())
+        .count()
+        > 1
+    {
+        eprintln!("harness: --soak, --chaos and --sync are separate runs");
         return ExitCode::from(2);
     }
     // The long-run modes pick their own defaults.
@@ -333,6 +345,18 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if let Some(duration) = args.sync {
+        if duration < Duration::from_secs(20) {
+            eprintln!("harness: --sync needs 20 s or more; the first 8 s are left out");
+            return ExitCode::from(2);
+        }
+        let _load = Load::start(args.load);
+        eprintln!("harness: sync for {duration:?}…");
+        let report = sync::run(duration, &discovery, args.link_mbps, commit());
+        let summary = sync::summary_markdown(&report);
+        let failed = report.checks.iter().filter(|c| !c.ok).count();
+        return finish_long_run(&args, &summary, &report, failed, report.error.is_some());
+    }
     if let Some(duration) = args.soak {
         // Frame stamps carry 24 bits: 77 hours at 60 fps. A fast run stops
         // at the limit by itself.

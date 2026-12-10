@@ -1,6 +1,10 @@
-//! Receiver source: shows a stream from another OBS.
+//! Receiver sources: "Teleport RS" shows a stream from another OBS, video
+//! and one audio track; "Teleport RS Audio Track" plays one audio track of
+//! it alone, over a connection that carries no video, so each track can
+//! have its own mixer fader.
 
 use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,7 +12,7 @@ use std::time::Duration;
 
 use engine::media::FrameRef;
 use engine::proto::{Codec, ColorInfo, Transfer};
-use engine::{AudioFrame, FrameSink, ReceiverConfig, Status, Target};
+use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{DataRef, InfoKind, InputSource, Level, Properties, SourceRef, TextKind, sys};
 
 use crate::bridge;
@@ -22,7 +26,7 @@ const MANUAL_ADDRESS: &CStr = c"manual-address";
 const UNBUFFERED: &CStr = c"unbuffered";
 const INTERFACE: &CStr = c"interface";
 const PAIRING_CODE: &CStr = c"pairing-code";
-/// OBS audio track to play, 1–6.
+/// OBS audio track to play, 1–6; 0 for none (video only).
 const AUDIO_TRACK: &CStr = c"audio-track";
 /// What to show while the sender is gone: "0", "5" (seconds) or "forever".
 const HOLD: &CStr = c"hold";
@@ -40,13 +44,39 @@ const RECEIVER_ID: &CStr = c"receiver-id";
 const REMEMBERED_ID: &CStr = c"remembered-id";
 const REMEMBERED_ADDRESS: &CStr = c"remembered-address";
 
-pub struct Receiver {
+/// Which receiver source: video and audio, or one audio track alone.
+pub trait Kind: Send + Sync + 'static {
+    const ID: &'static CStr;
+    const NAME: &'static CStr;
+    const VIDEO: bool;
+}
+
+/// "Teleport RS": video and one audio track.
+pub struct Av;
+
+impl Kind for Av {
+    const ID: &'static CStr = c"obs-teleport-rs-source";
+    const NAME: &'static CStr = c"Teleport RS";
+    const VIDEO: bool = true;
+}
+
+/// "Teleport RS Audio Track": one audio track, no video on the wire.
+pub struct AudioTrack;
+
+impl Kind for AudioTrack {
+    const ID: &'static CStr = c"obs-teleport-rs-audio-source";
+    const NAME: &'static CStr = c"Teleport RS Audio Track";
+    const VIDEO: bool = false;
+}
+
+pub struct Receiver<K: Kind> {
     // Dropped first: finishes queued swaps, so the engine stops on the thread
     // that destroys the source.
     lifecycle: Lifecycle,
     sink: Arc<Sink>,
     id: String,
     running: Arc<Mutex<Option<Running>>>,
+    kind: PhantomData<K>,
 }
 
 struct Running {
@@ -61,7 +91,7 @@ struct Choice {
     manual: String,
     interface: String,
     pairing: String,
-    audio_track: u8,
+    audio: AudioWanted,
     hold: Duration,
 }
 
@@ -92,6 +122,8 @@ const SETTLE_NS: u64 = 1_000_000_000;
 /// Where the engine delivers media: straight into the OBS source.
 struct Sink {
     source: SourceRef,
+    /// The source shows video.
+    video: bool,
     /// When this connection's first video frame arrived (OBS clock); 0
     /// before it.
     first_video_ns: AtomicU64,
@@ -145,7 +177,9 @@ impl FrameSink for Sink {
     fn clear(&self) {
         self.first_video_ns.store(0, Ordering::Relaxed);
         self.showing.store(false, Ordering::Relaxed);
-        self.source.clear();
+        if self.video {
+            self.source.clear();
+        }
     }
 
     fn status(&self, status: &Status) {
@@ -160,7 +194,9 @@ impl FrameSink for Sink {
     }
 }
 
-fn describe(status: Option<&Status>) -> String {
+/// The status line. `track` is the audio track an audio-track source plays
+/// (0..6), with the tracks the sender sends; `None` for the video source.
+fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
     match status {
         None => "Not receiving.".into(),
         Some(Status::Searching) => "Looking for the sender…".into(),
@@ -170,16 +206,33 @@ fn describe(status: Option<&Status>) -> String {
             sender,
             codec,
             encrypted,
+            unwanted_video,
         }) => {
             let how = if *encrypted {
                 "encrypted"
             } else {
                 "unencrypted"
             };
-            format!(
-                "Receiving '{sender}' from {addr} ({}, {how}).",
-                codec_name(codec)
-            )
+            let Some((track, sent)) = track else {
+                return format!(
+                    "Receiving '{sender}' from {addr} ({}, {how}).",
+                    codec_name(codec)
+                );
+            };
+            let mut text = format!(
+                "Receiving track {} of '{sender}' from {addr} ({how}).",
+                track + 1
+            );
+            if sent & (1 << track) == 0 {
+                text += &format!(
+                    " It does not send track {}; tick it in the sender's Teleport RS settings.",
+                    track + 1
+                );
+            }
+            if *unwanted_video {
+                text += " Its Teleport RS is older and sends its video here too: update it to save the bandwidth.";
+            }
+            text
         }
         Some(Status::PairingRequired {
             sender,
@@ -197,18 +250,24 @@ fn describe(status: Option<&Status>) -> String {
     }
 }
 
-impl Receiver {
+impl<K: Kind> Receiver<K> {
     /// Status plus latency and rates, for the properties' status line.
     fn status_text(&self) -> String {
         let status = lock(&self.sink.status).clone();
-        let mut text = describe(status.as_ref());
+        let running = lock(&self.running);
+        let track = running.as_ref().and_then(|r| match r.choice.audio {
+            AudioWanted::Only(track) if !K::VIDEO => Some((track, r.receiver.sender_tracks())),
+            _ => None,
+        });
+        let mut text = describe(status.as_ref(), track);
         let away = !matches!(status, None | Some(Status::Connected { .. }));
         if away && self.sink.showing.load(Ordering::Relaxed) {
             text += " Showing its last frame meanwhile.";
         }
-        let stats = lock(&self.running)
+        let stats = running
             .as_ref()
             .and_then(|running| running.receiver.stats());
+        drop(running);
         if let Some(stats) = stats {
             text += "\n";
             text += &stats.summary();
@@ -217,7 +276,7 @@ impl Receiver {
     }
 }
 
-impl Receiver {
+impl<K: Kind> Receiver<K> {
     /// Reads the settings here (OBS's thread) and swaps the engine on the
     /// lifecycle thread: async video sources get `update` on the graphics
     /// thread, and stopping a connecting receiver can take a second.
@@ -227,8 +286,18 @@ impl Receiver {
             manual: settings.string(MANUAL_ADDRESS).trim().to_owned(),
             interface: settings.string(INTERFACE),
             pairing: settings.string(PAIRING_CODE).trim().to_owned(),
-            audio_track: settings.int(AUDIO_TRACK).clamp(1, 6) as u8 - 1,
-            hold: hold(settings),
+            audio: match settings.int(AUDIO_TRACK).clamp(0, 6) as u8 {
+                // An audio-track source always plays a track.
+                0 if !K::VIDEO => AudioWanted::Only(0),
+                0 => AudioWanted::None,
+                n if K::VIDEO => AudioWanted::Track(n - 1),
+                n => AudioWanted::Only(n - 1),
+            },
+            hold: if K::VIDEO {
+                hold(settings)
+            } else {
+                Duration::ZERO
+            },
         };
         let pairing = engine::PairingCode::parse(&choice.pairing);
         let invalid_code = !choice.pairing.is_empty() && pairing.is_none();
@@ -248,7 +317,8 @@ impl Receiver {
             target,
             bind: choice.interface.parse().ok(),
             pairing,
-            audio_track: choice.audio_track,
+            video: K::VIDEO,
+            audio: choice.audio,
             hold: choice.hold,
         });
         let (running, sink) = (self.running.clone(), self.sink.clone());
@@ -288,11 +358,14 @@ impl Receiver {
     }
 }
 
-impl InputSource for Receiver {
-    const ID: &'static CStr = c"obs-teleport-rs-source";
-    const NAME: &'static CStr = c"Teleport RS";
-    const OUTPUT_FLAGS: u32 =
-        sys::OBS_SOURCE_ASYNC_VIDEO | sys::OBS_SOURCE_AUDIO | sys::OBS_SOURCE_DO_NOT_DUPLICATE;
+impl<K: Kind> InputSource for Receiver<K> {
+    const ID: &'static CStr = K::ID;
+    const NAME: &'static CStr = K::NAME;
+    const OUTPUT_FLAGS: u32 = if K::VIDEO {
+        sys::OBS_SOURCE_ASYNC_VIDEO | sys::OBS_SOURCE_AUDIO | sys::OBS_SOURCE_DO_NOT_DUPLICATE
+    } else {
+        sys::OBS_SOURCE_AUDIO | sys::OBS_SOURCE_DO_NOT_DUPLICATE
+    };
 
     fn create(settings: DataRef<'_>, source: SourceRef) -> Self {
         let mut id = settings.string(RECEIVER_ID);
@@ -304,6 +377,7 @@ impl InputSource for Receiver {
             lifecycle: Lifecycle::new(),
             sink: Arc::new(Sink {
                 source,
+                video: K::VIDEO,
                 first_video_ns: AtomicU64::new(0),
                 showing: AtomicBool::new(false),
                 status: Mutex::new(None),
@@ -311,16 +385,21 @@ impl InputSource for Receiver {
             }),
             id,
             running: Arc::new(Mutex::new(None)),
+            kind: PhantomData,
         };
-        source.set_async_unbuffered(settings.bool(UNBUFFERED));
+        if K::VIDEO {
+            source.set_async_unbuffered(settings.bool(UNBUFFERED));
+        }
         receiver.apply(settings);
         receiver
     }
 
     fn update(&self, settings: DataRef<'_>) {
-        self.sink
-            .source
-            .set_async_unbuffered(settings.bool(UNBUFFERED));
+        if K::VIDEO {
+            self.sink
+                .source
+                .set_async_unbuffered(settings.bool(UNBUFFERED));
+        }
         self.apply(settings);
     }
 
@@ -389,23 +468,36 @@ impl InputSource for Receiver {
             .long_description(
                 "Only for Paired senders: the code shown in the sender's Teleport RS settings. Leave empty for Open senders; with a code set, unencrypted senders are refused.",
             );
-        props
-            .add_int(AUDIO_TRACK, "Audio Track", 1, 6, 1)
-            .long_description(
-                "Which of the sender's audio tracks to play (1 is OBS's default). If the sender does not send it, its lowest track plays.",
-            );
-        let mut list = props.add_list(HOLD, "When the Sender Is Gone");
-        for (label, value) in HOLDS {
-            list = list.item(label, value);
+        let mut tracks = props.add_int_list(AUDIO_TRACK, "Audio Track");
+        if K::VIDEO {
+            tracks = tracks.int_item("None (video only)", 0);
         }
-        list.long_description(
-            "What this source shows while the connection is down, for example while the sending OBS restarts its output or the network drops for a moment. Keeping the last frame avoids a black flash on stream.",
-        );
-        props
-            .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
-            .long_description(
-                "Off (recommended): OBS shows each frame at its capture time, so fast motion stays smooth and audio stays in sync. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters.",
+        for n in 1..=6 {
+            tracks = tracks.int_item(&format!("Track {n}"), n);
+        }
+        if K::VIDEO {
+            tracks.long_description(
+                "Which of the sender's audio tracks to play (1 is OBS's default). If the sender does not send it, its lowest track plays. Choose None when Teleport RS Audio Track sources play the sender's tracks, each on its own mixer fader.",
             );
+        } else {
+            tracks.long_description(
+                "The sender's audio track this source plays, on its own mixer fader. Add one source per track. No video is sent to this source; the sender ticks which tracks it sends in its Teleport RS settings.",
+            );
+        }
+        if K::VIDEO {
+            let mut list = props.add_list(HOLD, "When the Sender Is Gone");
+            for (label, value) in HOLDS {
+                list = list.item(label, value);
+            }
+            list.long_description(
+                "What this source shows while the connection is down, for example while the sending OBS restarts its output or the network drops for a moment. Keeping the last frame avoids a black flash on stream.",
+            );
+            props
+                .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
+                .long_description(
+                    "Off (recommended): OBS shows each frame at its capture time, so fast motion stays smooth and audio stays in sync. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters.",
+                );
+        }
         props
             .add_bool(ADVANCED, "Show Advanced")
             .on_modified(|_, props, settings| {
@@ -463,7 +555,7 @@ fn stream_items() -> Vec<(String, String)> {
 fn codec_name(codec: &Codec) -> &'static str {
     match codec {
         // A sender names only stream codecs; the capability is JPEG anyway.
-        Codec::Jpeg | Codec::JpegStrips => "JPEG",
+        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe => "JPEG",
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",

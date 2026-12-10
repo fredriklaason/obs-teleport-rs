@@ -11,9 +11,9 @@ mod util;
 
 pub use discovery::{Announcer, Discovery, Interface, Peer, interfaces};
 pub use receiver::{
-    AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target, playing_track,
+    AudioFrame, AudioWanted, FrameSink, Receiver, ReceiverConfig, Status, Target, playing_track,
 };
-pub use sender::{ReceiverInfo, Sender, SenderConfig};
+pub use sender::{ReceiverInfo, Receivers, Sender, SenderConfig};
 pub use stats::Stats;
 
 /// Re-exported so the plugin builds frames and colour data without its own

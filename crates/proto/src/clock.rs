@@ -88,6 +88,18 @@ impl ClockEstimator {
             .map(|(_, offset)| *offset)
     }
 
+    /// Whether `exchange` puts the remote clock more than `by_ns` away from
+    /// the current estimate: a different clock, such as a sender's after a
+    /// reboot. `false` before the first exchange and for inconsistent ones.
+    pub fn disagrees(&self, exchange: Exchange, by_ns: u64) -> bool {
+        match (exchange.sample(), self.target()) {
+            (Some((_, offset)), Some(target)) => {
+                (offset - target).unsigned_abs() > u128::from(by_ns)
+            }
+            _ => false,
+        }
+    }
+
     /// Fastest round trip in the window, in nanoseconds.
     pub fn rtt_ns(&self) -> Option<u64> {
         self.window.iter().map(|(rtt, _)| *rtt).min()

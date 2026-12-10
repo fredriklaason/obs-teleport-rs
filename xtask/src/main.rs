@@ -28,6 +28,7 @@ const PLUGIN_ID: &str = "com.obs-teleport-rs.plugin";
 /// Source and filter types the plugin must register: (id, display name).
 const SOURCE_TYPES: &[(&CStr, &str)] = &[
     (c"obs-teleport-rs-source", "Teleport RS"),
+    (c"obs-teleport-rs-audio-source", "Teleport RS Audio Track"),
     (c"obs-teleport-rs-filter", "Teleport RS"),
     (c"obs-teleport-rs-video-filter", "Teleport RS (Video)"),
     (c"obs-teleport-rs-audio-filter", "Teleport RS (Audio)"),
@@ -48,6 +49,7 @@ const LIFECYCLE: &[(&CStr, &CStr)] = &[
     // JPEG is the default codec, so the encoder choice is hidden.
     (c"obs-teleport-rs-settings", c"encoder"),
     (c"obs-teleport-rs-source", c"manual-address"),
+    (c"obs-teleport-rs-audio-source", c"manual-address"),
     (c"obs-teleport-rs-filter", c"port"),
     (c"obs-teleport-rs-video-filter", c"port"),
     (c"obs-teleport-rs-audio-filter", c"port"),
@@ -625,7 +627,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     Err(format!(
                         "{id:?}: {hidden:?} visible at default settings; its modified callback did not run"
                     ))
-                } else if id != c"obs-teleport-rs-source" && quality != 90 {
+                } else if !id.to_bytes().ends_with(b"-source") && quality != 90 {
                     Err(format!("{id:?}: default quality is {quality}, expected 90"))
                 } else {
                     Ok(format!(
@@ -728,13 +730,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         }
     }
 
-    /// Streams [`tone::PACKETS`] audio packets from an engine sender to a
-    /// Teleport RS source, through OBS to a Teleport RS (Audio) filter on
-    /// it, and to an engine receiver, and checks every sample came back.
+    /// Streams [`tone::PACKETS`] audio packets on `track` (1-6) from an
+    /// engine sender that sends tracks 1 and 2 to a receiving source of type
+    /// `source_id` set to play that track, through OBS to a Teleport RS
+    /// (Audio) filter on it, and to an engine receiver, and checks every
+    /// sample came back. An audio-track source must also have connected
+    /// for audio only.
     ///
     /// # Safety
     /// libobs is started with audio and the plugin loaded.
-    unsafe fn audio_round_trip(api: &Api) -> Result<String, String> {
+    unsafe fn audio_round_trip(api: &Api, source_id: &CStr, track: u8) -> Result<String, String> {
         use engine::proto::Codec;
         use engine::{Receiver, ReceiverConfig, Sender, SenderConfig, Target};
         use std::sync::Arc;
@@ -751,12 +756,13 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 codec: Codec::Jpeg,
                 quality: 90,
                 has_video: false,
-                audio_tracks: 1,
+                audio_tracks: 0b11,
             },
             &discovery,
             |_| {},
         )
         .map_err(|e| format!("tone sender: {e}"))?;
+        let audio_only = source_id != c"obs-teleport-rs-source";
         let filter_port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .and_then(|l| l.local_addr())
             .map_err(|e| format!("no free port: {e}"))?
@@ -772,8 +778,9 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 c"manual-address".as_ptr(),
                 source_address.as_ptr(),
             );
+            (api.data_set_int)(settings, c"audio-track".as_ptr(), i64::from(track));
             let source = (api.create_private)(
-                c"obs-teleport-rs-source".as_ptr(),
+                source_id.as_ptr(),
                 c"smoke audio receiver".as_ptr(),
                 settings,
             );
@@ -801,7 +808,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 target: Target::Manual(format!("127.0.0.1:{filter_port}")),
                 bind: None,
                 pairing: None,
-                audio_track: 0,
+                video: true,
+                audio: engine::AudioWanted::Track(0),
                 hold: Duration::from_secs(5),
             },
             listener.clone(),
@@ -817,10 +825,20 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let wanted = sender
+                .receivers()
+                .iter()
+                .any(|r| r.video != audio_only && r.tracks & (1 << (track - 1)) != 0);
+            if !wanted {
+                return Err(format!(
+                    "the source subscribed wrongly: {:?}",
+                    sender.receivers()
+                ));
+            }
             // The source maps timestamps only after its first clock ping
             // answer, a moment after it counts as connected.
             std::thread::sleep(Duration::from_millis(300));
-            tone::send(&sender);
+            tone::send(&sender, track - 1);
             std::thread::sleep(Duration::from_millis(500));
             drop(receiver);
             listener.verdict()
@@ -832,7 +850,126 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             (api.source_release)(filter);
             (api.source_release)(source);
         }
-        result.map(|line| format!("  audio through OBS and back: {line}"))
+        let what = if audio_only {
+            format!("audio-only track {track}")
+        } else {
+            format!("audio track {track}")
+        };
+        result.map(|line| format!("  {what} through OBS and back: {line}"))
+    }
+
+    /// Turns on the program sender with tracks 1 and 2 and connects an
+    /// audio-only receiver for track 2: OBS's mix must reach it while the
+    /// program's video output stays off (no video is set up here, so an
+    /// attempt to start it would log a warning), and turning the sender off
+    /// must stop the audio tap promptly.
+    ///
+    /// # Safety
+    /// libobs is started with audio and video and the plugin loaded, no
+    /// output running.
+    #[cfg(target_os = "macos")]
+    unsafe fn program_audio_only(api: &Api) -> Result<String, String> {
+        use engine::media::FrameRef;
+        use engine::proto::{ColorInfo, Transfer};
+        use engine::{AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Counter {
+            frames: AtomicU64,
+            packets: AtomicU64,
+        }
+        impl FrameSink for Counter {
+            fn video(&self, _: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                self.frames.fetch_add(1, Ordering::Relaxed);
+            }
+            fn audio(&self, _: &AudioFrame<'_>) {
+                self.packets.fetch_add(1, Ordering::Relaxed);
+            }
+            fn clear(&self) {}
+            fn status(&self, _: &Status) {}
+        }
+
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let from = obslog::len();
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let (program, settings) = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_bool)(settings, c"enabled".as_ptr(), true);
+            (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+            (api.data_set_bool)(settings, c"track-1".as_ptr(), true);
+            (api.data_set_bool)(settings, c"track-2".as_ptr(), true);
+            let program = (api.create_private)(
+                c"obs-teleport-rs-settings".as_ptr(),
+                c"smoke audio-only program".as_ptr(),
+                settings,
+            );
+            if program.is_null() {
+                (api.data_release)(settings);
+                return Err("could not create the program settings source".into());
+            }
+            (api.source_update)(program, settings);
+            (program, settings)
+        };
+
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let counter = Arc::new(Counter::default());
+        let received = Receiver::start(
+            ReceiverConfig {
+                id: "smoke-program-audio".into(),
+                name: "smoke program audio".into(),
+                target: Target::Manual(format!("127.0.0.1:{port}")),
+                bind: None,
+                pairing: None,
+                video: false,
+                audio: engine::AudioWanted::Only(1),
+                hold: Duration::ZERO,
+            },
+            counter.clone(),
+            discovery,
+        )
+        .map(|receiver| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while counter.packets.load(Ordering::Relaxed) < 20 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(receiver);
+        })
+        .map_err(|e| format!("audio-only receiver: {e}"));
+
+        let stopping = Instant::now();
+        // SAFETY: as above; turning the sender off removes the audio tap.
+        unsafe {
+            (api.data_set_bool)(settings, c"enabled".as_ptr(), false);
+            (api.source_update)(program, settings);
+            (api.data_release)(settings);
+            (api.source_release)(program);
+        }
+        let stopped_ms = stopping.elapsed().as_millis();
+        received?;
+        let (packets, frames) = (
+            counter.packets.load(Ordering::Relaxed),
+            counter.frames.load(Ordering::Relaxed),
+        );
+        let warnings: Vec<String> = obslog::since(from)
+            .into_iter()
+            .filter(|(level, l)| *level <= obslog::WARNING && l.contains("obs-teleport-rs"))
+            .map(|(_, l)| l)
+            .collect();
+        if packets < 20 || frames > 0 || !warnings.is_empty() || stopped_ms > 2_000 {
+            return Err(format!(
+                "program sender to an audio-only receiver: {packets} audio packets, {frames} frames, stopped in {stopped_ms} ms, warnings {warnings:?}"
+            ));
+        }
+        Ok(format!(
+            "  program audio to an audio-only receiver: {packets} packets of track 2, no video captured, stopped in {stopped_ms} ms"
+        ))
     }
 
     /// Starts OBS's video, loads OBS's VideoToolbox plugin, turns on the
@@ -960,7 +1097,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 target: Target::Manual(format!("127.0.0.1:{port}")),
                 bind: None,
                 pairing: None,
-                audio_track: 0,
+                video: true,
+                audio: engine::AudioWanted::Track(0),
                 hold: Duration::from_secs(5),
             },
             counter.clone(),
@@ -1191,7 +1329,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     target: Target::Manual(address.clone()),
                     bind: None,
                     pairing: None,
-                    audio_track: 0,
+                    video: true,
+                    audio: engine::AudioWanted::Track(0),
                     hold: Duration::from_secs(5),
                 },
                 handoffs.clone(),
@@ -1531,7 +1670,12 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                         .map(|(id, hidden)| lifecycle(&api, id, hidden)),
                 )
                 .chain(std::iter::once_with(|| connect(&api)))
-                .chain(std::iter::once_with(|| audio_round_trip(&api)))
+                .chain(std::iter::once_with(|| {
+                    audio_round_trip(&api, c"obs-teleport-rs-source", 1)
+                }))
+                .chain(std::iter::once_with(|| {
+                    audio_round_trip(&api, c"obs-teleport-rs-audio-source", 2)
+                }))
                 .chain(std::iter::once_with(|| {
                     #[cfg(target_os = "macos")]
                     {
@@ -1557,6 +1701,20 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     #[cfg(not(target_os = "macos"))]
                     {
                         Ok(String::from("  OBS around Teleport RS: macOS only"))
+                    }
+                }))
+                // Needs OBS's video set up, as the steps above do on macOS:
+                // the program route reads it.
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        program_audio_only(&api)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from(
+                            "  program audio to an audio-only receiver: macOS only",
+                        ))
                     }
                 }))
                 .collect::<Result<Vec<_>, _>>()

@@ -107,8 +107,9 @@ on top of the Teleport RS source instead.
 
 Audio: the receiving source plays one of the sender's audio tracks (track 1
 by default, under Audio Track), so mix everything you want on stream into
-that track. OBS on the gaming PC must be running for the stream to have a
-picture.
+that track, or give each its own fader on the streaming PC (see
+[Separate audio on the streaming PC](#separate-audio-on-the-streaming-pc)).
+OBS on the gaming PC must be running for the stream to have a picture.
 
 ## Use
 
@@ -147,6 +148,33 @@ keeps the sender's last frame for 5 s and then shows nothing, so a short
 interruption freezes the picture on stream instead of flashing black.
 "Keep its last frame until it returns" never blanks; "Show nothing" blanks
 at once, as earlier versions did.
+
+### Separate audio on the streaming PC
+
+To mix the gaming PC's game, voice chat, music and microphone separately on
+the streaming PC, each on its own fader:
+
+- **By track.** On the gaming PC, put each in its own audio track (Edit →
+  Advanced Audio Properties) and tick those tracks in Tools → Teleport RS.
+  On the streaming PC, add a "Teleport RS Audio Track" source per track,
+  each with the same Stream and its own Audio Track. These connections
+  carry no video, about 3 Mbit/s each, and stay in sync with the
+  picture. Set the "Teleport RS" source's Audio Track to "None (video
+  only)" so nothing plays twice.
+- **By source.** Add the "Teleport RS (Audio)" filter to a source on the
+  gaming PC (Discord, music, a microphone) and receive it with a "Teleport
+  RS" source on the streaming PC. Each is its own stream.
+
+An audio-track source needs Teleport RS of this version or newer on the
+sending PC to save the bandwidth; an older sender sends its video too,
+which the source drops, and its status line says so.
+
+**Alerts in your headset.** To hear the streaming PC's alerts on the
+gaming PC, add the "Teleport RS (Audio)" filter to the alert source on the
+streaming PC and a "Teleport RS" source on the gaming PC that receives it.
+On the gaming PC, set that source's Audio Monitoring to "Monitor Only (mute
+output)" (Edit → Advanced Audio Properties). Without it the alerts reach a
+track the gaming PC sends, and the stream hears them twice.
 
 ## Which network?
 

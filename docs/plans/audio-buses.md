@@ -1,5 +1,19 @@
 # Plan: audio buses and return audio
 
+**Status (2026-12-10): phases 0 and 1 built**; phase 2 (the monitoring
+checkbox and the loop warning) is not. Changes from the plan below: the
+source is called "Teleport RS Audio Track", since a filter is already
+called "Teleport RS (Audio)"; `Subscribe` goes right before the first
+`Ping`, not after it, so the sender registers the connection already
+knowing it, and is sent only when the receiver wants less than everything;
+`AudioWanted` has `Only(track)` (that track or nothing) for the audio-track
+source beside `Track(track)` (falls back to the lowest), so a missing
+track cannot double the main source's audio; the video source still
+receives every track unless set to None. The sync measurement failed as
+first built (24.7 ms over a saturated 250 Mbit/s link), so the plan's
+remedy went in: one clock estimate per sender id, shared by its receivers
+(docs/PERFORMANCE.md).
+
 Goal: on the streaming PC, each of the gaming PC's audio tracks (game,
 voice chat, music, mic) gets its own OBS mixer fader, in sync with the
 video, without opening a second video stream. And alerts on the streaming

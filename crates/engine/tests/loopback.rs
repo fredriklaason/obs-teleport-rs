@@ -170,7 +170,8 @@ fn paired_receiver(
             target: Target::Manual(format!("127.0.0.1:{port}")),
             bind: None,
             pairing,
-            audio_track: AUDIO_TRACK,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
             hold: HOLD,
         },
         sink,
@@ -366,7 +367,8 @@ fn held_receiver(
             target: Target::Manual(format!("127.0.0.1:{port}")),
             bind: None,
             pairing: None,
-            audio_track: AUDIO_TRACK,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
             hold,
         },
         sink,
@@ -546,7 +548,8 @@ fn a_receiver_with_no_sender_stops_promptly() {
             },
             bind: None,
             pairing: None,
-            audio_track: AUDIO_TRACK,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
             hold: HOLD,
         },
         sink.clone(),
@@ -631,7 +634,8 @@ fn a_manual_address_that_is_not_an_ip_is_reported() {
             target: Target::Manual("studio.example:7000".into()),
             bind: None,
             pairing: None,
-            audio_track: AUDIO_TRACK,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
             hold: HOLD,
         },
         sink.clone(),
@@ -718,7 +722,8 @@ fn a_receiver_connects_from_the_address_it_is_bound_to() {
             target: Target::Manual(format!("127.0.0.1:{}", sender.port())),
             bind: Some("127.0.0.1".parse().unwrap()),
             pairing: None,
-            audio_track: AUDIO_TRACK,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
             hold: HOLD,
         },
         sink.clone(),
@@ -1057,7 +1062,8 @@ fn track_receiver(
             target: Target::Manual(format!("127.0.0.1:{port}")),
             bind: None,
             pairing: None,
-            audio_track,
+            video: true,
+            audio: engine::AudioWanted::Track(audio_track),
             hold: HOLD,
         },
         sink,
@@ -1403,10 +1409,42 @@ fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
 /// A sender written by hand for a real receiver: handshake done, clock
 /// synced, the receiver connected. Returns the receiver's Hello too.
 fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {
+    let (stream, receiver, hello, _) = hand_sender_for(
+        sink,
+        true,
+        engine::AudioWanted::Track(AUDIO_TRACK),
+        vec![Codec::Jpeg],
+    );
+    (stream, receiver, hello)
+}
+
+/// [`hand_sender`] for a receiver that wants `video` and `audio`, from a
+/// sender that lists `codecs`. Also returns what the receiver sent between
+/// the Hellos and its first Ping.
+fn hand_sender_for(
+    sink: &Arc<Recorder>,
+    video: bool,
+    audio: engine::AudioWanted,
+    codecs: Vec<Codec>,
+) -> (TcpStream, Receiver, Hello, Vec<Message>) {
     let discovery = Arc::new(Discovery::new().unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let receiver = receiver(&discovery, port, sink.clone());
+    let receiver = Receiver::start(
+        ReceiverConfig {
+            id: "test-receiver".into(),
+            name: "test receiver".into(),
+            target: Target::Manual(format!("127.0.0.1:{port}")),
+            bind: None,
+            pairing: None,
+            video,
+            audio,
+            hold: HOLD,
+        },
+        sink.clone(),
+        discovery,
+    )
+    .expect("receiver starts");
     let (mut stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let hello = proto::read_hello(&mut stream).unwrap().unwrap();
@@ -1417,15 +1455,16 @@ fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {
             plugin_version: "1.1.3".into(),
             id: "hand-sender".into(),
             name: "hand sender".into(),
-            codecs: vec![Codec::Jpeg],
+            codecs,
             auth: proto::announce::Auth::Open,
         }),
     )
     .unwrap();
+    let mut before_ping = Vec::new();
     let ping = loop {
         match proto::read_message(&mut stream).unwrap() {
             Some(Message::Ping(ping)) => break ping,
-            Some(_) => {}
+            Some(other) => before_ping.push(other),
             None => panic!("closed before its first Ping"),
         }
     };
@@ -1443,7 +1482,7 @@ fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {
         e.iter()
             .any(|e| matches!(e, Event::Status(Status::Connected { .. })))
     });
-    (stream, receiver, hello)
+    (stream, receiver, hello, before_ping)
 }
 
 /// A flat 640×360 I420 frame of luma `luma`, coded in parts.
@@ -1629,4 +1668,309 @@ fn a_restarted_sender_is_listed_once_at_its_new_port() {
         .map(|p| p.port)
         .collect();
     assert_eq!(listed, [sender.port()]);
+}
+
+// ---- audio-only receivers (docs/plans/audio-buses.md, phase 1) ----
+
+fn audio_receiver(
+    discovery: &Arc<Discovery>,
+    port: u16,
+    sink: Arc<Recorder>,
+    video: bool,
+    audio: engine::AudioWanted,
+) -> Receiver {
+    Receiver::start(
+        ReceiverConfig {
+            id: format!("audio-{video}-{audio:?}"),
+            name: format!("audio {video} {audio:?}"),
+            target: Target::Manual(format!("127.0.0.1:{port}")),
+            bind: None,
+            pairing: None,
+            video,
+            audio,
+            hold: HOLD,
+        },
+        sink,
+        discovery.clone(),
+    )
+    .expect("receiver starts")
+}
+
+fn video_count(events: &[Event]) -> usize {
+    Recorder::videos(events).len()
+}
+
+#[test]
+fn an_audio_only_receiver_gets_its_track_and_no_video_beside_a_video_receiver() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let sender = {
+        let counts = counts.clone();
+        Sender::start(
+            SenderConfig {
+                id: "test-sender-subscribe".into(),
+                name: "subscribe".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 90,
+                has_video: true,
+                audio_tracks: 0b11,
+            },
+            &discovery,
+            move |r| counts.lock().unwrap().push(r),
+        )
+        .unwrap()
+    };
+    let video = Arc::new(Recorder::default());
+    let audio = Arc::new(Recorder::default());
+    let silent = Arc::new(Recorder::default());
+    let _video = audio_receiver(
+        &discovery,
+        sender.port(),
+        video.clone(),
+        true,
+        engine::AudioWanted::Track(0),
+    );
+    let _audio = audio_receiver(
+        &discovery,
+        sender.port(),
+        audio.clone(),
+        false,
+        engine::AudioWanted::Only(1),
+    );
+    let _silent = audio_receiver(
+        &discovery,
+        sender.port(),
+        silent.clone(),
+        true,
+        engine::AudioWanted::None,
+    );
+    wait_connected(&sender, &[&video, &audio, &silent]);
+
+    let mut listed: Vec<(bool, u8)> = sender
+        .receivers()
+        .iter()
+        .map(|r| (r.video, r.tracks))
+        .collect();
+    listed.sort();
+    assert_eq!(listed, [(false, 0b10), (true, 0), (true, 0b11)]);
+    assert_eq!(
+        counts.lock().unwrap().last(),
+        Some(&engine::Receivers { all: 3, video: 2 })
+    );
+
+    let now = engine::clock::now();
+    for i in 0..5u8 {
+        push_frame(&sender, 60 + i * 10, now + u64::from(i) * 16 * MS);
+        for track in [0u8, 1] {
+            let samples = [f32::from(track) + 0.5; 4];
+            sender.push_audio(track, &[&samples], 4, 48_000, now + u64::from(i) * 16 * MS);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    video.wait_for("video", |e| video_count(e) >= 1);
+    silent.wait_for("video", |e| video_count(e) >= 1);
+    audio.wait_for("track 2", |e| first_samples(e).len() >= 5);
+    // Anything else on its way arrives meanwhile.
+    std::thread::sleep(Duration::from_millis(200));
+    let audio_events = audio.wait_for("nothing", |_| true);
+    assert_eq!(first_samples(&audio_events).len(), 5);
+    assert_eq!(video_count(&audio_events), 0, "no video for audio only");
+    assert!(first_samples(&audio_events).iter().all(|&s| s == 1.5));
+    let video_events = video.wait_for("track 1", |e| first_samples(e).len() >= 5);
+    assert!(first_samples(&video_events).iter().all(|&s| s == 0.5));
+    assert!(first_samples(&silent.wait_for("nothing", |_| true)).is_empty());
+    assert!(audio_events.iter().any(|e| matches!(
+        e,
+        Event::Status(Status::Connected {
+            unwanted_video: false,
+            ..
+        })
+    )));
+}
+
+/// A receiver written by hand that subscribes before its first Ping.
+fn subscribed_hand_receiver(sender: &Sender, subscribe: proto::Subscribe) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    proto::write_message(
+        &mut stream,
+        &Message::Hello(Hello {
+            protocol: proto::PROTOCOL_VERSION,
+            plugin_version: "hand".into(),
+            id: "hand".into(),
+            name: "hand".into(),
+            codecs: released_receiver_codecs(),
+            auth: proto::announce::Auth::Open,
+        }),
+    )
+    .unwrap();
+    let Some(Message::Hello(hello)) = proto::read_message(&mut stream).unwrap() else {
+        panic!("no Hello");
+    };
+    assert!(hello.codecs.contains(&Codec::Subscribe));
+    proto::write_message(&mut stream, &Message::Subscribe(subscribe)).unwrap();
+    proto::write_message(&mut stream, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() == 0 {
+        assert!(Instant::now() < deadline, "never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stream
+}
+
+#[test]
+fn an_audio_only_receiver_gets_no_video_bytes_and_starts_no_encoder() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "audio only");
+    let mut stream = subscribed_hand_receiver(
+        &sender,
+        proto::Subscribe {
+            video: false,
+            tracks: 0b1,
+        },
+    );
+    let now = engine::clock::now();
+    for i in 0..10u64 {
+        push_frame(&sender, 100, now + i * 16 * MS);
+        sender.push_audio(0, &[&[0.25; 4]], 4, 48_000, now + i * 16 * MS);
+        sender.push_audio(1, &[&[0.75; 4]], 4, 48_000, now + i * 16 * MS);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut audio = Vec::new();
+    loop {
+        match proto::read_message(&mut stream) {
+            Ok(Some(Message::Audio(a))) => audio.push(a.track),
+            Ok(Some(Message::Video(_) | Message::VideoPart(_))) => panic!("video sent"),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert_eq!(audio, [0; 10], "track 1 only, every packet");
+    // The encoder never ran: no frame was taken, so none was dropped or
+    // timed.
+    assert_eq!(sender.dropped_frames(), 0);
+}
+
+#[test]
+fn an_audio_only_receiver_subscribes_before_its_ping_and_never_lists_strips() {
+    let sink = Arc::new(Recorder::default());
+    let (_stream, _receiver, hello, before_ping) = hand_sender_for(
+        &sink,
+        false,
+        engine::AudioWanted::Only(2),
+        vec![Codec::Jpeg, Codec::Subscribe],
+    );
+    assert_eq!(hello.codecs, [Codec::Hevc, Codec::H264, Codec::Jpeg]);
+    assert_eq!(
+        before_ping,
+        [Message::Subscribe(proto::Subscribe {
+            video: false,
+            tracks: 0b100,
+        })]
+    );
+}
+
+#[test]
+fn a_receiver_that_wants_everything_sends_no_subscribe() {
+    let sink = Arc::new(Recorder::default());
+    let (.., before_ping) = hand_sender_for(
+        &sink,
+        true,
+        engine::AudioWanted::Track(3),
+        vec![Codec::Jpeg, Codec::Subscribe],
+    );
+    assert!(before_ping.is_empty(), "{before_ping:?}");
+}
+
+/// Against a 1.2.x sender, which knows no Subscribe and sends everything,
+/// an audio-only receiver still plays its track and drops the video
+/// undecoded.
+#[test]
+fn an_audio_only_receiver_plays_its_track_from_a_sender_that_sends_everything() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, _receiver, _, before_ping) = hand_sender_for(
+        &sink,
+        false,
+        engine::AudioWanted::Only(1),
+        vec![Codec::Jpeg],
+    );
+    assert!(before_ping.is_empty(), "no Subscribe to an older sender");
+    let connected = sink.wait_for("Connected", |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Status(Status::Connected { .. })))
+    });
+    assert!(connected.iter().any(|e| matches!(
+        e,
+        Event::Status(Status::Connected {
+            unwanted_video: true,
+            ..
+        })
+    )));
+    proto::write_message(
+        &mut stream,
+        &Message::StreamInfo(proto::StreamInfo {
+            codec: Codec::Jpeg,
+            video: None,
+            audio_tracks: 0b11,
+        }),
+    )
+    .unwrap();
+    let now = engine::clock::now();
+    let jpeg = {
+        let parts = frame_parts(90);
+        parts
+            .into_iter()
+            .flat_map(|(_, _, d)| d)
+            .collect::<Vec<u8>>()
+    };
+    for i in 0..3u64 {
+        proto::write_message(
+            &mut stream,
+            &Message::Video(proto::Video {
+                timestamp_ns: now + i * 16 * MS,
+                keyframe: true,
+                catch_up: false,
+                data: jpeg.clone(),
+                alpha: Vec::new(),
+            }),
+        )
+        .unwrap();
+        for track in [0u8, 1] {
+            let samples = [f32::from(track) + 0.5; 4];
+            proto::write_message(
+                &mut stream,
+                &Message::Audio(proto::Audio {
+                    timestamp_ns: now + i * 16 * MS,
+                    track,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    frames: 4,
+                    data: samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                }),
+            )
+            .unwrap();
+        }
+    }
+    sink.wait_for("track 2", |e| first_samples(e).len() >= 3);
+    // Anything else on its way arrives meanwhile.
+    std::thread::sleep(Duration::from_millis(200));
+    let events = sink.wait_for("nothing", |_| true);
+    assert_eq!(first_samples(&events), [1.5; 3]);
+    assert_eq!(video_count(&events), 0);
+}
+
+#[test]
+fn only_plays_its_track_or_nothing_while_track_falls_back() {
+    use engine::AudioWanted::{None as NoAudio, Only, Track};
+    assert_eq!(Only(2).playing(0b011), None);
+    assert_eq!(Only(1).playing(0b011), Some(1));
+    assert_eq!(Track(2).playing(0b011), Some(0));
+    assert_eq!(NoAudio.playing(0b011), None);
+    assert_eq!(Only(7).playing(0xff), None);
 }
