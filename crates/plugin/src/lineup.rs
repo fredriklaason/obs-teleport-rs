@@ -264,41 +264,129 @@ fn add_filter(camera: obs::SourceRef, ms: i64) {
     }
 }
 
-/// Our own receiver types, which a microphone or camera list leaves out.
-fn ours(source: &SourceInfo) -> bool {
-    source.kind.starts_with("obs-teleport-rs")
+/// Source types that capture a microphone: Audio Input Capture on Windows,
+/// macOS and Linux, and JACK Input Client.
+const MIC_KINDS: &[&str] = &[
+    "wasapi_input_capture",
+    "coreaudio_input_capture",
+    "pulse_input_capture",
+    "alsa_input_capture",
+    "jack_output_capture",
+];
+
+/// Source types that capture a camera: Video Capture Device on Windows,
+/// macOS (and its legacy type) and Linux, Capture Card Device, Blackmagic
+/// and NDI (DistroAV). Those with sound can carry the microphone too.
+const CAMERA_KINDS: &[&str] = &[
+    "dshow_input",
+    "macos-avcapture",
+    "macos-avcapture-fast",
+    "av_capture_input",
+    "v4l2_input",
+    "pipewire-camera-source",
+    "decklink-input",
+    "ndi_source",
+];
+
+/// Whether `source` belongs in a list of `kinds` that needs `flag`. Images,
+/// browser and media sources have sound or video too, but are no device.
+fn listed(source: &SourceInfo, kinds: &[&str], flag: u32) -> bool {
+    source.flags & flag == flag && kinds.contains(&source.kind.as_str())
 }
 
 /// The Microphone and Camera lists, for a picture source's properties.
 pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
-    let sources = obs::input_sources();
-    let mut sorted: Vec<&SourceInfo> = sources.iter().filter(|s| !ours(s)).collect();
-    sorted.sort_by_key(|s| s.name.to_lowercase());
+    let mut sources = obs::input_sources();
+    sources.sort_by_key(|s| s.name.to_lowercase());
+    let both = [MIC_KINDS, CAMERA_KINDS].concat();
     let lists = [
         (
             MIC,
             "Delay Microphone to Match",
+            both.as_slice(),
             sys::OBS_SOURCE_AUDIO,
-            "A microphone on this PC, delayed as much as this source's picture and sound, so your voice lines up with the gameplay. Teleport RS adds the delay shown in the status line to its Sync Offset (Advanced Audio Properties) and keeps the rest of the offset as you set it.",
+            "A microphone on this PC (Mic/Aux, an Audio Input Capture source, or a camera with sound), delayed as much as this source's picture and sound, so your voice lines up with the gameplay. Teleport RS adds the delay shown in the status line to its Sync Offset (Advanced Audio Properties) and keeps the rest of the offset as you set it.",
         ),
         (
             CAMERA,
             "Delay Camera to Match",
+            CAMERA_KINDS,
             sys::OBS_SOURCE_ASYNC_VIDEO,
-            "A camera on this PC, delayed by the same amount through a Video Delay (Async) filter named Teleport RS Delay, so your face stays in step with your voice and the gameplay. To line the camera up with the microphone, add the difference to the microphone's Sync Offset (camera lags) or to that filter's Delay (camera leads); Teleport RS keeps both.",
+            "A camera on this PC (a Video Capture Device, capture card or NDI source), delayed by the same amount through a Video Delay (Async) filter named Teleport RS Delay, so your face stays in step with your voice and the gameplay. To line the camera up with the microphone, add the difference to the microphone's Sync Offset (camera lags) or to that filter's Delay (camera leads); Teleport RS keeps both.",
         ),
     ];
-    for (key, label, flag, help) in lists {
+    for (key, label, kinds, flag, help) in lists {
         let current = settings.string(key);
         let mut list = props.add_list(key, label).item("None", "");
         let mut found = false;
-        for source in sorted.iter().filter(|s| s.flags & flag == flag) {
+        for source in sources.iter().filter(|s| listed(s, kinds, flag)) {
             found |= source.uuid == current;
             list = list.item(&source.name, &source.uuid);
         }
+        // A source picked before, or of a type this list leaves out, stays.
         if !current.is_empty() && !found {
-            list = list.item("(not found)", &current);
+            let name = sources.iter().find(|s| s.uuid == current);
+            list = list.item(name.map_or("(not found)", |s| s.name.as_str()), &current);
         }
         list.long_description(help);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(kind: &str, flags: u32) -> SourceInfo {
+        SourceInfo {
+            name: kind.into(),
+            uuid: kind.into(),
+            kind: kind.into(),
+            flags,
+        }
+    }
+
+    #[test]
+    fn lists_devices_only() {
+        let audio = sys::OBS_SOURCE_AUDIO;
+        let camera = sys::OBS_SOURCE_ASYNC_VIDEO;
+        let mics = [MIC_KINDS, CAMERA_KINDS].concat();
+        // Microphones and cameras with sound in the microphone list.
+        assert!(listed(&source("wasapi_input_capture", audio), &mics, audio));
+        assert!(listed(&source("dshow_input", audio | camera), &mics, audio));
+        // Sound that is no microphone, and our own sources, stay out.
+        for kind in [
+            "browser_source",
+            "ffmpeg_source",
+            "wasapi_output_capture",
+            "obs-teleport-rs-source",
+        ] {
+            assert!(
+                !listed(&source(kind, audio | camera), &mics, audio),
+                "{kind}"
+            );
+        }
+        // A camera without sound is no microphone.
+        assert!(!listed(&source("v4l2_input", camera), &mics, audio));
+        // Only cameras in the camera list.
+        assert!(listed(
+            &source("macos-avcapture", camera),
+            CAMERA_KINDS,
+            camera
+        ));
+        assert!(!listed(
+            &source("coreaudio_input_capture", audio),
+            CAMERA_KINDS,
+            camera
+        ));
+        assert!(!listed(
+            &source("ffmpeg_source", audio | camera),
+            CAMERA_KINDS,
+            camera
+        ));
+        assert!(!listed(
+            &source("image_source", sys::OBS_SOURCE_VIDEO),
+            CAMERA_KINDS,
+            camera
+        ));
     }
 }

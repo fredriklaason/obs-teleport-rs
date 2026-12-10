@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- "Delay Microphone to Match" and "Delay Camera to Match" list only
+  devices. The microphone list showed every source with sound, images in
+  browser and media sources included, and the camera list every media
+  source. Now the microphone list has Mic/Aux, Audio Input Capture
+  sources and cameras with sound, and the camera list Video Capture
+  Device, capture card, Blackmagic and NDI sources. A source picked
+  before stays picked and listed.
+
 ## 1.4.0 (2026-12-10)
 
 - Picture and sound play a fixed delay after capture, the same on every
