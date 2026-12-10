@@ -1,7 +1,9 @@
 # Plan: a standby path and a loss-tolerant transport
 
-**Status (2026-12-10):** not started. Phase 1 stands on its own. Phases 2
-to 4 wait on the numbers from phase 0.
+**Status (2026-12-10):** phase 0's field log and phase 1's failover are
+built; each phase's own status says how it differs from the plan. Phase
+0's runs by hand, and phase 1's coming back and shorter settle, are not
+done. Phases 2 to 4 wait on the numbers from phase 0.
 
 Goal: a stream that keeps playing when the network misbehaves. Two cases:
 the path goes away (a cable is pulled, an adapter resets) while another
