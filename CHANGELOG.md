@@ -46,6 +46,13 @@
   the JPEG quality while it waits out the sender's write timeout (it took
   quality from 90 to 82 in a test). The sender now counts a receiver's
   backed-up queue only once that receiver is heard from after it.
+- With that setting on, the move itself no longer costs a step of JPEG
+  quality now and then (90 to 86 and back over about 9 s, at one move in
+  some twenty in a test). Video sent while the receiver changed over made
+  its first frame on the new path late; the receiver skipped it for the
+  next and reported it, and the sender takes a dropped frame for a busy
+  network. Such a frame still counts as dropped at the receiver, but its
+  report to the sender leaves it out.
 - On Windows, a connection over a path that carries nothing (a pulled
   cable) ends at once when OBS ends it. It used to wait there: removing
   or changing a receiving source could freeze OBS for up to 5 s, and
