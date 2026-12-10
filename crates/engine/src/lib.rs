@@ -5,6 +5,7 @@
 pub mod clock;
 pub mod discovery;
 mod governor;
+pub mod netinfo;
 pub mod receiver;
 pub mod sender;
 pub mod stats;

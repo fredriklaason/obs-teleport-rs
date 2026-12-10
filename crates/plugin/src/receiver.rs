@@ -332,24 +332,43 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
         Some(Status::Connecting(addr)) => format!("Connecting to {addr}…"),
         Some(Status::Connected {
             addr,
+            link,
+            blocked_cable,
             sender,
             codec,
             encrypted,
             unwanted_video,
         }) => {
-            let how = if *encrypted {
-                "encrypted"
-            } else {
-                "unencrypted"
+            let mut how = vec![];
+            if track.is_none() {
+                how.push(codec_name(codec).to_owned());
+            }
+            let link = link.to_string();
+            if !link.is_empty() {
+                how.push(link);
+            }
+            how.push(
+                if *encrypted {
+                    "encrypted"
+                } else {
+                    "unencrypted"
+                }
+                .to_owned(),
+            );
+            let how = how.join(", ");
+            let blocked = match blocked_cable {
+                Some(_) => format!(
+                    " {} {}",
+                    engine::receiver::cable_blocked_text(sender),
+                    engine::receiver::BLOCKED_HOW
+                ),
+                None => String::new(),
             };
             let Some((track, sent)) = track else {
-                return format!(
-                    "Receiving '{sender}' from {addr} ({}, {how}).",
-                    codec_name(codec)
-                );
+                return format!("Receiving '{sender}' from {addr} ({how}).{blocked}");
             };
             let mut text = format!(
-                "Receiving track {} of '{sender}' from {addr} ({how}).",
+                "Receiving track {} of '{sender}' from {addr} ({how}).{blocked}",
                 track + 1
             );
             if sent & (1 << track) == 0 {
@@ -707,5 +726,58 @@ fn codec_name(codec: &Codec) -> &'static str {
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::netinfo::{Link, Medium};
+
+    use super::*;
+
+    fn connected(link: Link, blocked_cable: Option<SocketAddr>) -> Status {
+        Status::Connected {
+            addr: "[fe80::1%7]:7000".parse().unwrap(),
+            link,
+            blocked_cable,
+            sender: "Studio".into(),
+            codec: Codec::Jpeg,
+            encrypted: true,
+            unwanted_video: false,
+        }
+    }
+
+    #[test]
+    fn the_status_names_the_link_it_receives_over() {
+        let wired = Link {
+            medium: Medium::Wired,
+            mbps: Some(2500),
+        };
+        assert_eq!(
+            describe(Some(&connected(wired, None)), None),
+            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 2.5 Gbit/s, encrypted)."
+        );
+        assert_eq!(
+            describe(Some(&connected(Link::UNKNOWN, None)), Some((0, 1))),
+            "Receiving track 1 of 'Studio' from [fe80::1%7]:7000 (encrypted)."
+        );
+    }
+
+    #[test]
+    fn a_blocked_cable_says_what_to_do_on_the_sender() {
+        let wifi = Link {
+            medium: Medium::Wireless,
+            mbps: Some(866),
+        };
+        let text = describe(
+            Some(&connected(wifi, Some("169.254.3.9:7000".parse().unwrap()))),
+            None,
+        );
+        assert!(
+            text.ends_with(
+                "(JPEG, Wi-Fi 866 Mbit/s, encrypted). The direct cable to 'Studio' is blocked. On that PC, set the network to Private, or allow OBS Studio through the firewall on public networks."
+            ),
+            "{text}"
+        );
     }
 }

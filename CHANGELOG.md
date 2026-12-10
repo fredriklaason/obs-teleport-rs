@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A cable straight between the two PCs works with nothing to set up. The
+  sender now listens on IPv6 as well as IPv4, and the receiver reaches it
+  over the address every OS gives a cable the moment it is plugged in
+  (IPv6 link-local), instead of waiting up to a minute for Windows to
+  self-assign 169.254.x.x or needing fixed addresses on both ends. The
+  receiver tries every address of a sender at once and keeps the best
+  path: wired before Wi-Fi, the faster link first, VPNs last. Before, it
+  kept the first that connected, so whether the cable won depended on how
+  the addresses sorted. The status line names the link, for example
+  "wired 2.5 Gbit/s".
+- When the cable is there but the sending PC's firewall blocks it (Windows
+  treats a cable between two PCs as a public network), the receiving
+  source says so and what to change on that PC.
 - Windows: Teleport RS installs into a portable OBS Studio. Portable OBS
   (`--portable` or `portable_mode.txt`) never loads plugins from
   `C:\ProgramData`, so it could not find the plugin. The installer's first

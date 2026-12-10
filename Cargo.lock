@@ -415,11 +415,13 @@ version = "1.2.3"
 dependencies = [
  "crossbeam-channel",
  "if-addrs",
+ "libc",
  "log",
  "mdns-sd",
  "media",
  "proto",
  "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

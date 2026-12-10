@@ -236,10 +236,11 @@ it: a 1440p frame takes 9 ms to cross gigabit Ethernet and under 4 ms on
 
 2.5 GbE is cheap: many gaming motherboards have it, and a USB or PCIe
 adapter costs about €20–30. You don't need a 2.5 GbE switch. A cable
-straight between the two PCs works; give each end a fixed address on
-that link (for example 10.0.0.1 and 10.0.0.2), keep the normal connection
-for the internet, and pick the direct link under Network Interface on the
-sender (Show Advanced).
+straight between the two PCs works, with nothing to set up: keep each
+PC's normal connection for the internet, plug the cable in, and pick the
+stream as usual. The receiver tries every way to reach the sender at once
+and keeps the best: wired before Wi-Fi, the faster link first. Its status
+line names the link it uses, for example "wired 2.5 Gbit/s".
 
 ## Troubleshooting
 
@@ -254,6 +255,20 @@ settings so the address doesn't change.
 **Windows doesn't connect.** The firewall asks once whether OBS may accept
 connections. If you clicked away, allow OBS in Windows Defender Firewall for
 private networks, and make sure the network is set to Private.
+
+**"The direct cable to '…' is blocked."** Windows calls a cable between two
+PCs an "Unidentified network" and treats it as public, and OBS was allowed
+through the firewall on private networks only. On the sending PC, open
+Settings → Network & internet → Ethernet, pick the cable's network and set
+it to Private; or allow OBS Studio on public networks in Windows Defender
+Firewall. Until then the receiver uses the other path it found, if any.
+
+**The direct cable isn't used.** Each PC gives itself an address on the
+cable when it is plugged in, and the sender announces itself there. If a
+network adapter or security software filters those self-assigned
+addresses, give each end a fixed address instead (for example 10.0.0.1
+and 10.0.0.2, no gateway), and pick the cable under Network Interface on
+the sender (Show Advanced).
 
 **Stutter or dropped frames.** JPEG at quality 90 needs about 300 Mbit/s at
 1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet, and
