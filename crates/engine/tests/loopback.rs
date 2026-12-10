@@ -2561,6 +2561,24 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
     let receiver = path_receiver(&discovery, id, worse.addr, sink.clone());
     wait_connected(&sender, &[&sink]);
     let _others = announce_other_paths(&discovery, id, sender.port());
+    // What this machine's network counts as is not the test's to choose. A
+    // virtual machine's card can be a virtual link, which ranks with
+    // loopback (CI's macOS machines): there is then no better path, and
+    // nothing to test here.
+    let links: Vec<(SocketAddr, engine::netinfo::Link)> = discovery
+        .find(&own(id))
+        .map(|peer| peer.addresses)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|addr| (addr, engine::netinfo::link_of(addr.ip())))
+        .collect();
+    if links
+        .iter()
+        .all(|(_, link)| link.medium == engine::netinfo::Medium::Virtual)
+    {
+        eprintln!("skipped: none of this machine's links ranks above loopback: {links:?}");
+        return;
+    }
 
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -2582,7 +2600,10 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
             if connections(&events).len() >= 2 {
                 break;
             }
-            assert!(Instant::now() < deadline, "never moved: {events:?}");
+            assert!(
+                Instant::now() < deadline,
+                "never moved, with the sender at {links:?}: {events:?}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -2716,18 +2737,29 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
         assert_eq!(sender.quality(), 90, "lowered before the path went silent");
 
         // The path stays silent, as a pulled cable does: the connection
-        // over it is left to the sender's write timeout.
+        // over it is left to the sender's write timeout, 2 s after the
+        // socket buffers fill. How long they take to fill is the
+        // machine's: under 5 s in all on macOS and Windows, more on CI's
+        // x86-64 Linux. The quality is watched for as long as it lasts.
         let silent_ns = engine::clock::now();
+        let silent_at = Instant::now();
         wired.set_silent(true);
         let mut lowest = sender.quality();
-        let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until {
+        while silent_at.elapsed() < Duration::from_secs(5) || sender.receiver_count() != 1 {
+            assert!(
+                silent_at.elapsed() < Duration::from_secs(30),
+                "the sender never ended the connection left behind: {} receivers",
+                sender.receiver_count()
+            );
             lowest = lowest.min(sender.quality());
             std::thread::sleep(Duration::from_millis(10));
         }
-        // It moved, and the sender ended the connection it left behind.
+        eprintln!(
+            "the connection left behind was gone {:?} after the path went silent",
+            silent_at.elapsed()
+        );
+        // It moved meanwhile.
         wait_for_frame_since(&sink, silent_ns);
-        assert_eq!(sender.receiver_count(), 1);
         stop.store(true, Ordering::Release);
         lowest
     });

@@ -2,9 +2,9 @@
 
 **Status (2026-12-10):** both phases are built; each phase's status below
 says how it differs from the plan. Everything was measured on one Mac,
-over loopback and in headless libobs. Not done yet: a run on two machines
-with a real cable and Wi-Fi, and any run of the failover on Windows,
-where its first run in CI hung (see phase 1).
+over loopback and in headless libobs; on Windows and Linux only CI's
+loopback tests have run. Not done yet: a run on two machines with a real
+cable and Wi-Fi.
 
 Goal: a stream that keeps playing when the path it is on goes away (a
 cable is pulled, an adapter resets) while another path to the same sender
@@ -89,7 +89,8 @@ are in. It differs from the plan here:
   that ends a connection from another thread now also cancels the
   waiting read on Windows (`util::hang_up`, docs/DESIGN.md §5), which
   fixes the same wait when a source or sender is removed over a dead
-  path. Type-checked for Windows only: it has not run there yet.
+  path. CI's Windows job passed with it the same day: the failover test,
+  and one that drops a receiver and a sender on a silent path.
 - Measured on loopback: frames show again 560 to 610 ms after the path
   goes silent (5 runs), 585 to 742 ms in two chaos runs (seed 11), down
   from 5 s and more. In OBS (`cargo xtask smoke --release`, which
