@@ -1,5 +1,9 @@
 # Plan: rate control and strip skipping
 
+**Status (2026-12-10):** phases 1 and 2 built (phase 2 opt-in); phases 3
+and 4 not started. "What exists today" below describes the code before
+phase 1.
+
 Two features that cut bytes on the wire: an adaptive JPEG quality that
 backs off before the link queues up, and skipping strips that did not
 change. The first is general and comes first; the second is gated on data
@@ -182,9 +186,9 @@ was sent and accepted.
 ### Receiver
 
 - A third frame buffer: the last presented frame is the reference
-  (`PART_FRAMES` = 2 today, `crates/engine/src/receiver.rs:952`).
+  (`PART_FRAMES` = 2 today, `crates/engine/src/receiver.rs:1475`).
 - Unchanged strips are filled at present time, under the `newest_jpeg`
-  lock (`present_jpeg`, line 270), by copying their rows from the
+  lock (`present_jpeg`, line 349), by copying their rows from the
   reference. Doing it there, not at decode time, means the reference is
   final: frames are presented in order.
 - The receiver tracks the epoch of each strip in the reference. An

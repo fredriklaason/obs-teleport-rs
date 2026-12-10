@@ -142,8 +142,8 @@ OBS's FFmpeg or NVENC did not open: check step 3 and the NVIDIA driver.
 
 Checks are correctness and stability rules that hold on any machine:
 encryption matches the mode, the first picture within 500 ms, ≥ 95 % of frames delivered (or, when
-overloaded, latency stays under a second), no reordering or repeats, every
-stamp readable, PSNR ≥ 35 dB, and latency p95 under 250 ms. `--check` fails on
+overloaded as in `slow-receiver`, at least 1 in 20 shown), no reordering or repeats, every
+stamp readable, PSNR ≥ 35 dB (34 dB on the game scene, 35 dB for alpha), and latency p95 under 250 ms. `--check` fails on
 them.
 
 Frames before the first one shown are reported as skipped at start, apart
