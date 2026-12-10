@@ -31,8 +31,8 @@ use proto::announce::{Announce, Auth};
 use proto::pairing::PairingCode;
 use proto::secure::Session;
 use proto::{
-    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong,
-    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
+    Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, ReceiverReport,
+    SenderStats, StreamInfo, Subscribe, Transfer, VideoInfo,
 };
 
 use crate::clock;
@@ -387,15 +387,8 @@ impl Sender {
                 }
             }
         }
-        let message = Message::Video(Video {
-            timestamp_ns,
-            keyframe,
-            catch_up: false,
-            data: data.to_vec(),
-            alpha: Vec::new(),
-        });
         let mut bytes = Vec::new();
-        match proto::encode(&message, &mut bytes) {
+        match proto::encode_video(&mut bytes, timestamp_ns, keyframe, false, data, &[]) {
             Ok(()) => shared
                 .broadcast_to(Item::video(timestamp_ns, keyframe, Arc::new(bytes)), |c| {
                     c.video
@@ -423,22 +416,9 @@ impl Sender {
         {
             return;
         }
-        let mut data = Vec::with_capacity(planes.len() * frames as usize * 4);
-        for plane in planes {
-            for sample in plane.iter().take(frames as usize) {
-                data.extend_from_slice(&sample.to_le_bytes());
-            }
-        }
-        let message = Message::Audio(Audio {
-            timestamp_ns,
-            track,
-            sample_rate,
-            channels: planes.len() as u16,
-            frames,
-            data,
-        });
         let mut bytes = Vec::new();
-        if proto::encode(&message, &mut bytes).is_ok() {
+        if proto::encode_audio(&mut bytes, timestamp_ns, track, sample_rate, planes, frames).is_ok()
+        {
             shared.broadcast_to(Item::audio(timestamp_ns, Arc::new(bytes)), |c| {
                 c.wants(track)
             });
@@ -573,15 +553,16 @@ impl Shared {
             *last = Some(Instant::now());
         }
         for packet in &lock(&self.gop).packets {
-            let message = Message::Video(Video {
-                timestamp_ns: packet.timestamp_ns,
-                keyframe: packet.keyframe,
-                catch_up: true,
-                data: packet.data.to_vec(),
-                alpha: Vec::new(),
-            });
             let mut bytes = Vec::new();
-            if proto::encode(&message, &mut bytes).is_ok() {
+            let encoded = proto::encode_video(
+                &mut bytes,
+                packet.timestamp_ns,
+                packet.keyframe,
+                true,
+                &packet.data,
+                &[],
+            );
+            if encoded.is_ok() {
                 let mut item = Item::video(packet.timestamp_ns, packet.keyframe, Arc::new(bytes));
                 item.catch_up = true;
                 conn.push(item, self.context());
@@ -605,14 +586,8 @@ impl Shared {
 
     /// Sends one part of a frame to the receivers that take parts.
     fn send_part(&self, timestamp_ns: u64, part: media::jpeg::Part<'_>) {
-        let message = Message::VideoPart(VideoPart {
-            timestamp_ns,
-            index: part.index,
-            last: part.last,
-            data: part.data.to_vec(),
-        });
         let mut bytes = Vec::new();
-        match proto::encode(&message, &mut bytes) {
+        match proto::encode_video_part(&mut bytes, timestamp_ns, part.index, part.last, part.data) {
             Ok(()) => {
                 let item = Item::part(timestamp_ns, part.index, part.last, Arc::new(bytes));
                 self.broadcast_to(item, |c| c.video && c.parts);
@@ -711,25 +686,15 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                         false
                     }
                 };
-                let message = Message::Video(Video {
-                    timestamp_ns: job.timestamp_ns,
-                    keyframe: true,
-                    catch_up: false,
-                    data: std::mem::take(&mut jpeg),
-                    alpha: if has_alpha {
-                        std::mem::take(&mut alpha)
-                    } else {
-                        Vec::new()
-                    },
-                });
                 let mut bytes = Vec::new();
-                let encoded = proto::encode(&message, &mut bytes);
-                if let Message::Video(video) = message {
-                    jpeg = video.data;
-                    if has_alpha {
-                        alpha = video.alpha;
-                    }
-                }
+                let encoded = proto::encode_video(
+                    &mut bytes,
+                    job.timestamp_ns,
+                    true,
+                    false,
+                    &jpeg,
+                    if has_alpha { &alpha } else { &[] },
+                );
                 match encoded {
                     Ok(()) => Some((Arc::new(bytes), in_parts)),
                     Err(e) => {
@@ -1431,13 +1396,12 @@ impl Conn {
             .unwrap_or(0);
         let lagging = queue.items.len() - queue.continuations >= MAX_QUEUED_MESSAGES
             || (item.kind == Kind::Video && span > MAX_QUEUED.as_nanos() as u64);
-        let context = format!("{context} → {}", self.addr);
         if lagging && item.kind != Kind::Control {
             if item.kind == Kind::Video {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 self.awaiting_keyframe.store(true, Ordering::Relaxed);
             }
-            self.lagging.hit(&context);
+            self.lagging.hit(format_args!("{context} → {}", self.addr));
             return;
         }
         if item.kind == Kind::Video && self.awaiting_keyframe.load(Ordering::Relaxed) {
@@ -1448,7 +1412,8 @@ impl Conn {
             self.awaiting_keyframe.store(false, Ordering::Relaxed);
         }
         if item.kind == Kind::Video {
-            self.lagging.clear(&context);
+            self.lagging
+                .clear(format_args!("{context} → {}", self.addr));
         }
         if item.part == Some((0, false)) {
             queue.taking = Some(item.timestamp_ns);

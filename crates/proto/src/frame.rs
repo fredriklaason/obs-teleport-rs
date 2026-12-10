@@ -43,6 +43,15 @@ use crate::message::{
 
 const HEADER_LEN: usize = 8;
 
+/// The fixed fields before a media message's data: `Video` timestamp and
+/// flags (then a colour length when it has alpha), `VideoPart` timestamp,
+/// index and flags, `Audio` timestamp, track, sample rate, channels and
+/// frames.
+const VIDEO_PREFIX: usize = 9;
+const VIDEO_ALPHA_PREFIX: usize = VIDEO_PREFIX + 4;
+const VIDEO_PART_PREFIX: usize = 11;
+const AUDIO_PREFIX: usize = 19;
+
 const TYPE_HELLO: u16 = 1;
 const TYPE_STREAM_INFO: u16 = 2;
 const TYPE_VIDEO: u16 = 3;
@@ -154,9 +163,161 @@ impl std::error::Error for ReadError {
 /// Appends one framed message to `out`. The sender encodes once and shares the
 /// bytes between receivers. On error `out` is left as it was.
 pub fn encode(message: &Message, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    match message {
+        Message::Video(video) => encode_video(
+            out,
+            video.timestamp_ns,
+            video.keyframe,
+            video.catch_up,
+            &video.data,
+            &video.alpha,
+        ),
+        Message::VideoPart(part) => {
+            encode_video_part(out, part.timestamp_ns, part.index, part.last, &part.data)
+        }
+        Message::Audio(audio) => encode_audio_with(out, audio, audio.data.len(), |out| {
+            out.extend_from_slice(&audio.data);
+        }),
+        _ => framed(out, 0, |out| encode_control(message, out)),
+    }
+}
+
+/// Appends a [`Video`] message built from borrowed bytes: exactly what
+/// [`encode`] writes for a `Video` holding them, without copying them into
+/// one first. An empty `alpha` sends none. On error `out` is left as it was.
+pub fn encode_video(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    keyframe: bool,
+    catch_up: bool,
+    data: &[u8],
+    alpha: &[u8],
+) -> Result<(), EncodeError> {
+    let has_alpha = !alpha.is_empty();
+    let alpha_len = if has_alpha { 4 + alpha.len() } else { 0 };
+    let len = VIDEO_PREFIX + data.len() + alpha_len;
+    // Check before copying the frame into `out`.
+    check_size(len, TYPE_VIDEO)?;
+    let colour_len = if has_alpha {
+        Some(u32::try_from(data.len()).map_err(|_| EncodeError::Invalid("video over 4 GiB"))?)
+    } else {
+        None
+    };
+    framed(out, len, |out| {
+        out.extend_from_slice(&timestamp_ns.to_le_bytes());
+        out.push(u8::from(keyframe) | u8::from(catch_up) << 1 | u8::from(has_alpha) << 2);
+        if let Some(colour_len) = colour_len {
+            out.extend_from_slice(&colour_len.to_le_bytes());
+        }
+        out.extend_from_slice(data);
+        out.extend_from_slice(alpha);
+        Ok(TYPE_VIDEO)
+    })
+}
+
+/// Appends a [`VideoPart`] message built from borrowed bytes: exactly what
+/// [`encode`] writes for a `VideoPart` holding them. On error `out` is left
+/// as it was.
+pub fn encode_video_part(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    index: u16,
+    last: bool,
+    data: &[u8],
+) -> Result<(), EncodeError> {
+    let len = VIDEO_PART_PREFIX + data.len();
+    check_size(len, TYPE_VIDEO_PART)?;
+    framed(out, len, |out| {
+        out.extend_from_slice(&timestamp_ns.to_le_bytes());
+        put_u16(out, index);
+        put_bool(out, last);
+        out.extend_from_slice(data);
+        Ok(TYPE_VIDEO_PART)
+    })
+}
+
+/// Appends an [`Audio`] message of the first `frames` samples of each of
+/// `planes`, one f32 slice per channel: exactly what [`encode`] writes for
+/// an `Audio` whose data is those samples, little-endian, channel after
+/// channel, without collecting them anywhere first. A plane shorter than
+/// `frames` is [`EncodeError::Invalid`]. On error `out` is left as it was.
+pub fn encode_audio(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    track: u8,
+    sample_rate: u32,
+    planes: &[&[f32]],
+    frames: u32,
+) -> Result<(), EncodeError> {
+    let channels = u16::try_from(planes.len())
+        .map_err(|_| EncodeError::Invalid("more than 65535 audio channels"))?;
+    let samples = frames as usize;
+    if planes.iter().any(|plane| plane.len() < samples) {
+        return Err(EncodeError::Invalid(
+            "an audio plane holds fewer samples than frames",
+        ));
+    }
+    let head = Audio {
+        timestamp_ns,
+        track,
+        sample_rate,
+        channels,
+        frames,
+        data: Vec::new(),
+    };
+    let len = head.expected_len().ok_or(EncodeError::Invalid(
+        "audio data length is not channels * frames * 4",
+    ))?;
+    encode_audio_with(out, &head, len, |out| {
+        for plane in planes {
+            for sample in &plane[..samples] {
+                out.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+    })
+}
+
+/// Appends an `Audio` message with `head`'s fields, its `data` aside, and
+/// the `data_len` bytes of data that `data` writes.
+fn encode_audio_with(
+    out: &mut Vec<u8>,
+    head: &Audio,
+    data_len: usize,
+    data: impl FnOnce(&mut Vec<u8>),
+) -> Result<(), EncodeError> {
+    if head.expected_len() != Some(data_len) {
+        return Err(EncodeError::Invalid(
+            "audio data length is not channels * frames * 4",
+        ));
+    }
+    if head.track >= MAX_AUDIO_TRACKS {
+        return Err(EncodeError::Invalid("audio track over 6"));
+    }
+    let len = AUDIO_PREFIX + data_len;
+    check_size(len, TYPE_AUDIO)?;
+    framed(out, len, |out| {
+        out.extend_from_slice(&head.timestamp_ns.to_le_bytes());
+        out.push(head.track);
+        out.extend_from_slice(&head.sample_rate.to_le_bytes());
+        put_u16(out, head.channels);
+        out.extend_from_slice(&head.frames.to_le_bytes());
+        data(out);
+        Ok(TYPE_AUDIO)
+    })
+}
+
+/// Appends a header and the payload `payload` writes, room made up front
+/// for `len` payload bytes, then fills the header in. On error `out` is
+/// left as it was.
+fn framed(
+    out: &mut Vec<u8>,
+    len: usize,
+    payload: impl FnOnce(&mut Vec<u8>) -> Result<u16, EncodeError>,
+) -> Result<(), EncodeError> {
     let start = out.len();
+    out.reserve(HEADER_LEN + len);
     out.extend_from_slice(&[0; HEADER_LEN]);
-    let result = encode_payload(message, out).and_then(|message_type| {
+    let result = payload(out).and_then(|message_type| {
         let len = out.len() - start - HEADER_LEN;
         let limit = max_payload(message_type);
         match u32::try_from(len) {
@@ -219,8 +380,11 @@ pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>,
             skip(reader, len)?;
             continue;
         }
-        let payload = read_payload(reader, len)?;
-        return decode(message_type, payload)
+        if matches!(message_type, TYPE_VIDEO | TYPE_VIDEO_PART | TYPE_AUDIO) {
+            return read_media(reader, message_type, len as usize).map(Some);
+        }
+        let payload = read_payload(reader, len as usize)?;
+        return decode(message_type, &payload)
             .map(Some)
             .map_err(|reason| ReadError::Malformed {
                 message_type,
@@ -251,7 +415,7 @@ pub fn read_hello<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Hello>, Rea
             limit,
         });
     }
-    match decode(TYPE_HELLO, read_payload(reader, len)?) {
+    match decode(TYPE_HELLO, &read_payload(reader, len as usize)?) {
         Ok(Message::Hello(hello)) => Ok(Some(hello)),
         Ok(_) => unreachable!("decode(TYPE_HELLO) returns a Hello"),
         Err(reason) => Err(ReadError::Malformed {
@@ -281,9 +445,8 @@ fn read_header<R: Read + ?Sized>(reader: &mut R) -> Result<Option<(u16, u32)>, R
 /// Reads a payload whose length already passed its cap. Growth follows the
 /// bytes that actually arrive, so a peer that lies about the length and stops
 /// sending costs at most what it sent.
-fn read_payload<R: Read + ?Sized>(reader: &mut R, len: u32) -> Result<Vec<u8>, ReadError> {
+fn read_payload<R: Read + ?Sized>(reader: &mut R, len: usize) -> Result<Vec<u8>, ReadError> {
     const FIRST_CHUNK: usize = 1024 * 1024;
-    let len = len as usize;
     let mut payload = Vec::with_capacity(len.min(FIRST_CHUNK));
     reader
         .take(len as u64)
@@ -293,6 +456,139 @@ fn read_payload<R: Read + ?Sized>(reader: &mut R, len: u32) -> Result<Vec<u8>, R
         return Err(ReadError::Truncated);
     }
     Ok(payload)
+}
+
+/// Reads a `Video`, `VideoPart` or `Audio` payload of `len` bytes: its fixed
+/// fields onto the stack, checked before anything else is read, then its
+/// data straight into a buffer of its own (a second one for a `Video`'s
+/// alpha), so media bytes never move once they arrive. Rejects the same
+/// payloads `decode` would.
+fn read_media<R: Read + ?Sized>(
+    reader: &mut R,
+    message_type: u16,
+    len: usize,
+) -> Result<Message, ReadError> {
+    let bad = |reason: &'static str| ReadError::Malformed {
+        message_type,
+        reason,
+    };
+    let mut prefix = Prefix {
+        buf: [0; AUDIO_PREFIX],
+        filled: 0,
+        len,
+    };
+    match message_type {
+        TYPE_VIDEO => {
+            let mut cur = prefix.read(reader, VIDEO_PREFIX)?;
+            let timestamp_ns = cur.u64().map_err(bad)?;
+            let flags = cur.u8().map_err(bad)?;
+            if flags & !0b111 != 0 {
+                return Err(bad("unknown video flags"));
+            }
+            let (data, alpha) = if flags & 4 != 0 {
+                let colour_len = prefix
+                    .read(reader, VIDEO_ALPHA_PREFIX)?
+                    .u32()
+                    .map_err(bad)? as usize;
+                if colour_len >= prefix.rest() {
+                    return Err(bad("video alpha is missing or longer than the payload"));
+                }
+                let alpha_len = prefix.rest() - colour_len;
+                (
+                    read_payload(reader, colour_len)?,
+                    read_payload(reader, alpha_len)?,
+                )
+            } else {
+                (read_payload(reader, prefix.rest())?, Vec::new())
+            };
+            Ok(Message::Video(Video {
+                timestamp_ns,
+                keyframe: flags & 1 != 0,
+                catch_up: flags & 2 != 0,
+                data,
+                alpha,
+            }))
+        }
+        TYPE_VIDEO_PART => {
+            let mut cur = prefix.read(reader, VIDEO_PART_PREFIX)?;
+            let timestamp_ns = cur.u64().map_err(bad)?;
+            let index = cur.u16().map_err(bad)?;
+            let flags = cur.u8().map_err(bad)?;
+            if flags & !1 != 0 {
+                return Err(bad("unknown video part flags"));
+            }
+            Ok(Message::VideoPart(VideoPart {
+                timestamp_ns,
+                index,
+                last: flags & 1 != 0,
+                data: read_payload(reader, prefix.rest())?,
+            }))
+        }
+        TYPE_AUDIO => {
+            let mut cur = prefix.read(reader, AUDIO_PREFIX)?;
+            let timestamp_ns = cur.u64().map_err(bad)?;
+            let track = cur.u8().map_err(bad)?;
+            if track >= MAX_AUDIO_TRACKS {
+                return Err(bad("audio track over 6"));
+            }
+            let sample_rate = cur.u32().map_err(bad)?;
+            let channels = cur.u16().map_err(bad)?;
+            let frames = cur.u32().map_err(bad)?;
+            let mut audio = Audio {
+                timestamp_ns,
+                track,
+                sample_rate,
+                channels,
+                frames,
+                data: Vec::new(),
+            };
+            if audio.expected_len() != Some(prefix.rest()) {
+                return Err(bad("audio data length is not channels * frames * 4"));
+            }
+            audio.data = read_payload(reader, prefix.rest())?;
+            Ok(Message::Audio(audio))
+        }
+        _ => unreachable!("read_message sends only media types here"),
+    }
+}
+
+/// The fixed fields of a media payload, read onto the stack.
+struct Prefix {
+    /// Long enough for the longest prefix, `Audio`'s.
+    buf: [u8; AUDIO_PREFIX],
+    filled: usize,
+    /// The whole payload's length.
+    len: usize,
+}
+
+impl Prefix {
+    /// Reads on to byte `end` of the payload, or to its end if that comes
+    /// first, and returns a cursor over what this call read: a field that
+    /// runs past it is "payload too short", as in `decode`.
+    fn read<R: Read + ?Sized>(
+        &mut self,
+        reader: &mut R,
+        end: usize,
+    ) -> Result<Cursor<'_>, ReadError> {
+        let start = self.filled;
+        let end = end.min(self.len);
+        reader
+            .read_exact(&mut self.buf[start..end])
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::UnexpectedEof => ReadError::Truncated,
+                _ => ReadError::Io(err),
+            })?;
+        self.filled = end;
+        Ok(Cursor {
+            buf: &self.buf[start..end],
+            pos: 0,
+        })
+    }
+
+    /// Payload bytes after what was read.
+    fn rest(&self) -> usize {
+        self.len - self.filled
+    }
 }
 
 fn skip<R: Read + ?Sized>(reader: &mut R, len: u32) -> Result<(), ReadError> {
@@ -306,7 +602,8 @@ fn skip<R: Read + ?Sized>(reader: &mut R, len: u32) -> Result<(), ReadError> {
 
 // ---- payload encoding ----
 
-fn encode_payload(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeError> {
+/// A control message's payload; media messages have functions of their own.
+fn encode_control(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeError> {
     match message {
         Message::Hello(hello) => {
             put_u16(out, hello.protocol);
@@ -352,50 +649,6 @@ fn encode_payload(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
             out.push(info.audio_tracks);
             Ok(TYPE_STREAM_INFO)
         }
-        Message::Video(video) => {
-            // Check before copying the frame into `out`.
-            let has_alpha = !video.alpha.is_empty();
-            let alpha_len = if has_alpha { 4 + video.alpha.len() } else { 0 };
-            check_size(9 + video.data.len() + alpha_len, TYPE_VIDEO)?;
-            out.extend_from_slice(&video.timestamp_ns.to_le_bytes());
-            out.push(
-                u8::from(video.keyframe) | u8::from(video.catch_up) << 1 | u8::from(has_alpha) << 2,
-            );
-            if has_alpha {
-                let len = u32::try_from(video.data.len())
-                    .map_err(|_| EncodeError::Invalid("video over 4 GiB"))?;
-                out.extend_from_slice(&len.to_le_bytes());
-            }
-            out.extend_from_slice(&video.data);
-            out.extend_from_slice(&video.alpha);
-            Ok(TYPE_VIDEO)
-        }
-        Message::VideoPart(part) => {
-            check_size(11 + part.data.len(), TYPE_VIDEO_PART)?;
-            out.extend_from_slice(&part.timestamp_ns.to_le_bytes());
-            put_u16(out, part.index);
-            put_bool(out, part.last);
-            out.extend_from_slice(&part.data);
-            Ok(TYPE_VIDEO_PART)
-        }
-        Message::Audio(audio) => {
-            if audio.expected_len() != Some(audio.data.len()) {
-                return Err(EncodeError::Invalid(
-                    "audio data length is not channels * frames * 4",
-                ));
-            }
-            if audio.track >= MAX_AUDIO_TRACKS {
-                return Err(EncodeError::Invalid("audio track over 6"));
-            }
-            check_size(19 + audio.data.len(), TYPE_AUDIO)?;
-            out.extend_from_slice(&audio.timestamp_ns.to_le_bytes());
-            out.push(audio.track);
-            out.extend_from_slice(&audio.sample_rate.to_le_bytes());
-            put_u16(out, audio.channels);
-            out.extend_from_slice(&audio.frames.to_le_bytes());
-            out.extend_from_slice(&audio.data);
-            Ok(TYPE_AUDIO)
-        }
         Message::Bye(bye) => {
             put_u16(out, bye.reason.code());
             Ok(TYPE_BYE)
@@ -430,6 +683,11 @@ fn encode_payload(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
                 out.extend_from_slice(&value.to_le_bytes());
             }
             Ok(TYPE_RECEIVER_REPORT)
+        }
+        Message::Video(_) | Message::VideoPart(_) | Message::Audio(_) => {
+            unreachable!(
+                "encode hands media to encode_video, encode_video_part and encode_audio_with"
+            )
         }
     }
 }
@@ -477,9 +735,10 @@ fn put_str(out: &mut Vec<u8>, value: &str) -> Result<(), EncodeError> {
 
 // ---- payload decoding ----
 
-fn decode(message_type: u16, payload: Vec<u8>) -> Result<Message, &'static str> {
+/// A control message's payload; `read_media` reads media ones.
+fn decode(message_type: u16, payload: &[u8]) -> Result<Message, &'static str> {
     let mut cur = Cursor {
-        buf: &payload,
+        buf: payload,
         pos: 0,
     };
     match message_type {
@@ -552,71 +811,6 @@ fn decode(message_type: u16, payload: Vec<u8>) -> Result<Message, &'static str> 
                 audio_tracks,
             }))
         }
-        TYPE_VIDEO => {
-            let timestamp_ns = cur.u64()?;
-            let flags = cur.u8()?;
-            if flags & !0b111 != 0 {
-                return Err("unknown video flags");
-            }
-            let colour_len = if flags & 4 != 0 {
-                let len = cur.u32()? as usize;
-                if len >= payload.len() - cur.pos {
-                    return Err("video alpha is missing or longer than the payload");
-                }
-                Some(len)
-            } else {
-                None
-            };
-            let prefix = cur.pos;
-            let mut data = without_prefix(payload, prefix);
-            let alpha = colour_len.map_or_else(Vec::new, |len| data.split_off(len));
-            Ok(Message::Video(Video {
-                timestamp_ns,
-                keyframe: flags & 1 != 0,
-                catch_up: flags & 2 != 0,
-                data,
-                alpha,
-            }))
-        }
-        TYPE_VIDEO_PART => {
-            let timestamp_ns = cur.u64()?;
-            let index = cur.u16()?;
-            let flags = cur.u8()?;
-            if flags & !1 != 0 {
-                return Err("unknown video part flags");
-            }
-            let prefix = cur.pos;
-            Ok(Message::VideoPart(VideoPart {
-                timestamp_ns,
-                index,
-                last: flags & 1 != 0,
-                data: without_prefix(payload, prefix),
-            }))
-        }
-        TYPE_AUDIO => {
-            let timestamp_ns = cur.u64()?;
-            let track = cur.u8()?;
-            if track >= MAX_AUDIO_TRACKS {
-                return Err("audio track over 6");
-            }
-            let sample_rate = cur.u32()?;
-            let channels = cur.u16()?;
-            let frames = cur.u32()?;
-            let prefix = cur.pos;
-            let mut audio = Audio {
-                timestamp_ns,
-                track,
-                sample_rate,
-                channels,
-                frames,
-                data: Vec::new(),
-            };
-            if audio.expected_len() != Some(payload.len() - prefix) {
-                return Err("audio data length is not channels * frames * 4");
-            }
-            audio.data = without_prefix(payload, prefix);
-            Ok(Message::Audio(audio))
-        }
         TYPE_BYE => {
             let reason = ByeReason::from_code(cur.u16()?);
             cur.finish()?;
@@ -668,14 +862,8 @@ fn decode(message_type: u16, payload: Vec<u8>) -> Result<Message, &'static str> 
             cur.finish()?;
             Ok(Message::ReceiverReport(report))
         }
-        _ => unreachable!("read_message skips unknown types"),
+        _ => unreachable!("read_message skips unknown types and reads media itself"),
     }
-}
-
-/// Turns a payload into its media data in place, without a second allocation.
-fn without_prefix(mut payload: Vec<u8>, prefix: usize) -> Vec<u8> {
-    payload.drain(..prefix);
-    payload
 }
 
 struct Cursor<'a> {
