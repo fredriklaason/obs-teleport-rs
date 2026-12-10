@@ -154,12 +154,12 @@ fn parts_wanted() -> usize {
     (strips_wanted() * PARTS_PER_THREAD).min(MAX_PARTS)
 }
 
-/// Runs `code` on each (lane, item) pair, on the crew when there are
+/// Runs `code` on each (index, lane, item), on the crew when there are
 /// several. `lanes` must be at least as many as `work`.
 fn each_lane<L: Send, T: Send>(
     lanes: &mut [L],
     work: Vec<T>,
-    code: impl Fn(&mut L, T) -> Result<(), Error> + Sync,
+    code: impl Fn(usize, &mut L, T) -> Result<(), Error> + Sync,
 ) -> Result<(), Error> {
     match crew() {
         Some(crew) if work.len() > 1 => {
@@ -172,7 +172,7 @@ fn each_lane<L: Send, T: Send>(
             crew.for_each(slots.len(), &|i| {
                 let taken = slots[i].lock().ok().and_then(|mut slot| slot.take());
                 if let Some((lane, item)) = taken
-                    && let Err(e) = code(lane, item)
+                    && let Err(e) = code(i, lane, item)
                     && let Ok(mut failure) = failure.lock()
                 {
                     failure.get_or_insert(e);
@@ -186,7 +186,8 @@ fn each_lane<L: Send, T: Send>(
         _ => lanes
             .iter_mut()
             .zip(work)
-            .try_for_each(|(lane, item)| code(lane, item)),
+            .enumerate()
+            .try_for_each(|(i, (lane, item))| code(i, lane, item)),
     }
 }
 
@@ -195,7 +196,12 @@ fn each_lane<L: Send, T: Send>(
 /// strips that compress in parallel and are joined into one standard JPEG
 /// (see [`strips`]).
 pub struct Encoder {
-    lanes: Vec<Lane>,
+    /// One per strip. Lane k is locked by the thread coding strip k, then
+    /// by the caller to join it: the crew finishes one before the other
+    /// starts, so the lock is never contended.
+    lanes: Vec<Mutex<Lane>>,
+    /// The current frame's strips.
+    strips: Vec<Strip>,
     scratch: Scratch,
     /// Alpha gathered from packed RGBA/BGRA.
     alpha: Vec<u8>,
@@ -207,6 +213,8 @@ struct Lane {
     output: OutputBuf<'static>,
     /// This strip's chroma, split from NV12.
     chroma: Chroma,
+    /// How coding the strip went, until the caller joins it.
+    result: Result<(), Error>,
 }
 
 // SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
@@ -220,6 +228,7 @@ impl Lane {
             compressor: Compressor::new()?,
             output: OutputBuf::new_owned(),
             chroma: Chroma::default(),
+            result: Ok(()),
         })
     }
 }
@@ -276,6 +285,7 @@ impl Source<'_> {
             compressor,
             output,
             chroma,
+            ..
         } = lane;
         compressor.set_quality(i32::from(quality))?;
         match self {
@@ -344,35 +354,39 @@ fn compress_planes(
 /// Compresses `source` into `out`, in strips when the frame has several MCU
 /// rows and the pool runs.
 fn compress(
-    lanes: &mut Vec<Lane>,
+    lanes: &mut Vec<Mutex<Lane>>,
+    strips: &mut Vec<Strip>,
     source: &Source<'_>,
     (width, height): (usize, usize),
     quality: u8,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    let (strips, interval) = strips::plan(width, height, source.mcu(), strips_wanted());
-    add_lanes(lanes, strips.len())?;
-    if strips.len() == 1 {
-        let lane = &mut lanes[0];
-        source.compress(lane, width, strips[0], quality)?;
-        out.clear();
-        out.extend_from_slice(&lane.output);
-        return Ok(());
+    let interval = strips::plan(width, height, source.mcu(), strips_wanted(), strips);
+    let count = strips.len();
+    add_lanes(lanes, count)?;
+    let lanes = &mut lanes[..count];
+    let code = |k: usize, lane: &mut Lane| source.compress(lane, width, strips[k], quality);
+    let work = |k: usize| code_in(&lanes[k], k, &code);
+    match crew() {
+        Some(crew) if count > 1 => crew.for_each(count, &work),
+        _ => (0..count).for_each(work),
     }
-    let lanes = &mut lanes[..strips.len()];
-    each_lane(lanes, strips, |lane, strip| {
-        source.compress(lane, width, strip, quality)
-    })?;
-    let parts: Vec<&[u8]> = lanes.iter().map(|lane| &lane.output[..]).collect();
-    if !strips::stitch(&parts, interval, height, out) {
-        return Err(Error::Codec("could not join JPEG strips".into()));
+    out.clear();
+    for (k, lane) in lanes.iter_mut().enumerate() {
+        let lane = lane.get_mut().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut lane.result, Ok(()))?;
+        if count == 1 {
+            out.extend_from_slice(&lane.output);
+        } else if !strips::append_part(out, &lane.output, k, count, interval, height) {
+            return Err(Error::Codec("could not join JPEG strips".into()));
+        }
     }
     Ok(())
 }
 
-fn add_lanes(lanes: &mut Vec<Lane>, count: usize) -> Result<(), Error> {
+fn add_lanes(lanes: &mut Vec<Mutex<Lane>>, count: usize) -> Result<(), Error> {
     while lanes.len() < count {
-        lanes.push(Lane::new()?);
+        lanes.push(Mutex::new(Lane::new()?));
     }
     Ok(())
 }
@@ -380,41 +394,58 @@ fn add_lanes(lanes: &mut Vec<Lane>, count: usize) -> Result<(), Error> {
 /// Compresses `source` in strips into `out` like [`compress`], handing each
 /// part to `emit` in order as soon as it is in `out`.
 fn compress_parts(
-    lanes: &mut Vec<Lane>,
+    lanes: &mut Vec<Mutex<Lane>>,
+    strips: &mut Vec<Strip>,
     source: &Source<'_>,
     (width, height): (usize, usize),
     quality: u8,
     out: &mut Vec<u8>,
     emit: &mut dyn FnMut(Part<'_>),
 ) -> Result<(), Error> {
-    let (strips, interval) = strips::plan(width, height, source.mcu(), parts_wanted());
-    let count = strips.len();
-    add_lanes(lanes, count)?;
-    // A lane is locked by the thread coding its strip, then by this one to
-    // append it; never by both at once.
-    let lanes: Vec<Mutex<(&mut Lane, Result<(), Error>)>> = lanes[..count]
-        .iter_mut()
-        .map(|lane| Mutex::new((lane, Ok(()))))
-        .collect();
-    let lock = |k: usize| lanes[k].lock().unwrap_or_else(PoisonError::into_inner);
-    let work = |k: usize| {
-        let mut slot = lock(k);
-        let (lane, result) = &mut *slot;
-        *result = source.compress(lane, width, strips[k], quality);
-    };
+    let interval = strips::plan(width, height, source.mcu(), parts_wanted(), strips);
+    add_lanes(lanes, strips.len())?;
+    let code = |k: usize, lane: &mut Lane| source.compress(lane, width, strips[k], quality);
+    code_in_order(&lanes[..strips.len()], interval, height, &code, out, emit)
+}
+
+/// What codes strip k into a lane.
+type Coder<'a> = dyn Fn(usize, &mut Lane) -> Result<(), Error> + Sync + 'a;
+
+/// Codes strip k in `lane` with `code`, leaving the result there.
+fn code_in(lane: &Mutex<Lane>, k: usize, code: &Coder<'_>) {
+    let mut lane = lock(lane);
+    let result = code(k, &mut lane);
+    lane.result = result;
+}
+
+/// Codes strip k into `lanes[k]` for every lane, on the crew, and appends
+/// each strip's part to `out` and hands it to `emit` in order, as soon as
+/// it and every strip before it are coded. Stops at the first error, so the
+/// last part is emitted only when every strip coded.
+fn code_in_order(
+    lanes: &[Mutex<Lane>],
+    interval: u16,
+    height: usize,
+    code: &Coder<'_>,
+    out: &mut Vec<u8>,
+    emit: &mut dyn FnMut(Part<'_>),
+) -> Result<(), Error> {
+    let count = lanes.len();
+    let work = |k: usize| code_in(&lanes[k], k, code);
     out.clear();
     let mut failure = None;
     let mut ready = |k: usize| {
         if failure.is_some() {
             return;
         }
-        let slot = lock(k);
+        let mut lane = lock(&lanes[k]);
         let start = out.len();
-        if let Err(e) = &slot.1 {
-            failure = Some(e.clone());
-        } else if !strips::append_part(out, &slot.0.output, k, count, interval, height) {
+        if let Err(e) = std::mem::replace(&mut lane.result, Ok(())) {
+            failure = Some(e);
+        } else if !strips::append_part(out, &lane.output, k, count, interval, height) {
             failure = Some(Error::Codec("could not join JPEG strips".into()));
         } else {
+            drop(lane);
             emit(Part {
                 index: k as u16,
                 last: k + 1 == count,
@@ -445,7 +476,8 @@ pub struct Part<'a> {
 impl Encoder {
     pub fn new() -> Result<Encoder, Error> {
         Ok(Encoder {
-            lanes: vec![Lane::new()?],
+            lanes: vec![Mutex::new(Lane::new()?)],
+            strips: Vec::new(),
             scratch: Scratch::default(),
             alpha: Vec::new(),
         })
@@ -460,10 +492,15 @@ impl Encoder {
         quality: u8,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let Encoder { lanes, scratch, .. } = self;
+        let Encoder {
+            lanes,
+            strips,
+            scratch,
+            ..
+        } = self;
         let source = source(frame, quality, scratch)?;
         let size = (frame.width() as usize, frame.height() as usize);
-        compress(lanes, &source, size, quality, out)
+        compress(lanes, strips, &source, size, quality, out)
     }
 
     /// Compresses `frame` like [`encode`](Self::encode), in more strips, and
@@ -478,10 +515,15 @@ impl Encoder {
         out: &mut Vec<u8>,
         emit: &mut dyn FnMut(Part<'_>),
     ) -> Result<(), Error> {
-        let Encoder { lanes, scratch, .. } = self;
+        let Encoder {
+            lanes,
+            strips,
+            scratch,
+            ..
+        } = self;
         let source = source(frame, quality, scratch)?;
         let size = (frame.width() as usize, frame.height() as usize);
-        compress_parts(lanes, &source, size, quality, out, emit)
+        compress_parts(lanes, strips, &source, size, quality, out, emit)
     }
 
     /// Compresses `frame`'s alpha as a greyscale JPEG into `out`. Returns
@@ -497,7 +539,12 @@ impl Encoder {
             return Err(Error::InvalidQuality(quality));
         }
         let (width, height) = (frame.width() as usize, frame.height() as usize);
-        let Encoder { lanes, alpha, .. } = self;
+        let Encoder {
+            lanes,
+            strips,
+            alpha,
+            ..
+        } = self;
         let (pixels, pitch) = match frame.format() {
             PixelFormat::Rgba | PixelFormat::Bgra => {
                 let (plane, _, _) = frame.plane(0);
@@ -532,7 +579,7 @@ impl Encoder {
             subsamp: Subsamp::Gray,
             colorspace: Colorspace::Gray,
         };
-        compress(lanes, &source, (width, height), quality, out)?;
+        compress(lanes, strips, &source, (width, height), quality, out)?;
         Ok(true)
     }
 }
@@ -792,26 +839,17 @@ fn piece<'a>(jpeg: &'a [u8], cuts: Option<&Cuts>, k: usize, buffer: &'a mut Vec<
     }
 }
 
-/// Cuts `region` into one run of rows per strip: `rows_of(strip)` rows
-/// `stride` apart, the last strip taking the rest.
-fn cut<'a>(
-    mut region: &'a mut [u8],
-    stride: usize,
-    strips: &[Strip],
-    rows_of: impl Fn(Strip) -> usize,
-) -> Vec<&'a mut [u8]> {
-    let mut runs = Vec::with_capacity(strips.len());
-    for (k, &strip) in strips.iter().enumerate() {
-        let len = if k + 1 == strips.len() {
-            region.len()
-        } else {
-            (rows_of(strip) * stride).min(region.len())
-        };
-        let (run, rest) = std::mem::take(&mut region).split_at_mut(len);
-        runs.push(run);
-        region = rest;
-    }
-    runs
+/// Cuts the next strip's run off the front of `region`: `len` bytes, or all
+/// that is left for the `last` strip.
+fn cut<'a>(region: &mut &'a mut [u8], len: usize, last: bool) -> &'a mut [u8] {
+    let len = if last {
+        region.len()
+    } else {
+        len.min(region.len())
+    };
+    let (run, rest) = std::mem::take(region).split_at_mut(len);
+    *region = rest;
+    run
 }
 
 /// How a decoded image lies in its buffer.
@@ -840,7 +878,9 @@ enum Target<'a> {
         format: turbojpeg::PixelFormat,
     },
     Planes {
-        runs: Vec<&'a mut [u8]>,
+        /// The first `count` hold this strip's rows of each plane.
+        runs: [&'a mut [u8]; 3],
+        count: usize,
         strides: [usize; 3],
         rows: [usize; 3],
     },
@@ -848,52 +888,57 @@ enum Target<'a> {
 
 /// Cuts `pixels`, an image of `shape`, into the rows each strip decodes to.
 fn targets<'a>(shape: &Shape, pixels: &'a mut [u8], strips: &[Strip]) -> Vec<Target<'a>> {
+    let last = |k: usize| k + 1 == strips.len();
     match *shape {
         Shape::Rows {
             width,
             pitch,
             format,
-        } => cut(pixels, pitch, strips, |s| s.rows)
-            .into_iter()
-            .zip(strips)
-            .map(|(run, strip)| Target::Rows {
-                run,
-                width,
-                pitch,
-                rows: strip.rows,
-                format,
-            })
-            .collect(),
+        } => {
+            let mut rest = pixels;
+            strips
+                .iter()
+                .enumerate()
+                .map(|(k, strip)| Target::Rows {
+                    run: cut(&mut rest, strip.rows * pitch, last(k)),
+                    width,
+                    pitch,
+                    rows: strip.rows,
+                    format,
+                })
+                .collect()
+        }
         Shape::Planes { subsamp, layout } => {
-            let (planes, chroma_down) = if subsamp == Subsamp::Gray {
+            let (count, chroma_down) = if subsamp == Subsamp::Gray {
                 (1, 1)
             } else {
                 (3, subsamp.height())
             };
             // Planes lie back to back: cut the buffer at each plane's offset.
-            let mut regions = Vec::with_capacity(planes);
+            let mut regions: [&mut [u8]; 3] = Default::default();
             let mut rest = pixels;
-            for p in 1..planes {
-                let (region, tail) = rest.split_at_mut(layout[p].offset - layout[p - 1].offset);
-                regions.push(region);
-                rest = tail;
-            }
-            regions.push(rest);
-            let mut runs: Vec<Vec<&mut [u8]>> = strips.iter().map(|_| Vec::new()).collect();
-            for (p, region) in regions.into_iter().enumerate() {
-                let down = if p == 0 { 1 } else { chroma_down };
-                let pieces = cut(region, layout[p].linesize, strips, |s| s.rows / down);
-                for (k, piece) in pieces.into_iter().enumerate() {
-                    runs[k].push(piece);
-                }
+            for p in 0..count {
+                regions[p] = if p + 1 == count {
+                    std::mem::take(&mut rest)
+                } else {
+                    cut(&mut rest, layout[p + 1].offset - layout[p].offset, false)
+                };
             }
             let strides = [layout[0].linesize, layout[1].linesize, layout[2].linesize];
-            runs.into_iter()
-                .zip(strips)
-                .map(|(runs, strip)| {
+            strips
+                .iter()
+                .enumerate()
+                .map(|(k, strip)| {
+                    let mut runs: [&mut [u8]; 3] = Default::default();
+                    for p in 0..count {
+                        let down = if p == 0 { 1 } else { chroma_down };
+                        let len = strip.rows / down * strides[p];
+                        runs[p] = cut(&mut regions[p], len, last(k));
+                    }
                     let luma = strip.rows.next_multiple_of(chroma_down);
                     Target::Planes {
                         runs,
+                        count,
                         strides,
                         rows: [luma, luma / chroma_down, luma / chroma_down],
                     }
@@ -931,9 +976,10 @@ impl DecodeLane {
             }
             Target::Planes {
                 mut runs,
+                count,
                 strides,
                 rows,
-            } => planes.decode(jpeg, &mut runs, strides, rows),
+            } => planes.decode(jpeg, &mut runs[..count], strides, rows),
         }
     }
 }
@@ -948,14 +994,11 @@ fn decode_image(
     shape: &Shape,
 ) -> Result<(), Error> {
     let (strips, cuts) = pieces(jpeg, height);
-    let work: Vec<_> = targets(shape, pixels, &strips)
-        .into_iter()
-        .enumerate()
-        .collect();
+    let work = targets(shape, pixels, &strips);
     while lanes.len() < work.len() {
         lanes.push(DecodeLane::new()?);
     }
-    each_lane(lanes, work, |lane, (k, target)| {
+    each_lane(lanes, work, |k, lane, target| {
         let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
         DecodeLane::decode(&mut lane.packed, &mut lane.planes, data, target)
     })
@@ -1409,42 +1452,9 @@ struct Task {
 
 impl Task {
     fn run(self, lane: &mut Option<DecodeLane>) {
-        let Task {
-            frame,
-            k,
-            part,
-            range,
-            target,
-        } = self;
-        let result = if frame.cancelled.load(Ordering::Relaxed) {
-            drop(target);
-            Ok(())
-        } else {
-            let result = match lane {
-                Some(lane) => {
-                    let data = &part.as_deref().unwrap_or(&frame.first)[range];
-                    frame.head.write(&frame.first, k, data, &mut lane.jpeg);
-                    let DecodeLane {
-                        packed,
-                        planes,
-                        jpeg,
-                    } = lane;
-                    catch_unwind(AssertUnwindSafe(|| {
-                        DecodeLane::decode(packed, planes, jpeg, target)
-                    }))
-                    .unwrap_or_else(|_| Err(Error::Codec("strip decoder panicked".into())))
-                }
-                None => {
-                    drop(target);
-                    Err(Error::Codec("no decoder".into()))
-                }
-            };
-            if result.is_err() {
-                // A failed decode can leave a handle mid-header.
-                *lane = DecodeLane::new().ok();
-            }
-            result
-        };
+        let frame = self.frame.clone();
+        // The target ends inside `decode`, before the strip counts down.
+        let result = self.decode(lane);
         if let Err(e) = result {
             {
                 let mut state = lock(&frame.state);
@@ -1453,6 +1463,41 @@ impl Task {
             frame.cancelled.store(true, Ordering::Relaxed);
         }
         frame.finished(1);
+    }
+
+    /// Decodes the strip into its target, unless the frame was given up.
+    fn decode(self, lane: &mut Option<DecodeLane>) -> Result<(), Error> {
+        let Task {
+            frame,
+            k,
+            part,
+            range,
+            target,
+        } = self;
+        if frame.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let result = match lane {
+            Some(lane) => {
+                let data = &part.as_deref().unwrap_or(&frame.first)[range];
+                frame.head.write(&frame.first, k, data, &mut lane.jpeg);
+                let DecodeLane {
+                    packed,
+                    planes,
+                    jpeg,
+                } = lane;
+                catch_unwind(AssertUnwindSafe(|| {
+                    DecodeLane::decode(packed, planes, jpeg, target)
+                }))
+                .unwrap_or_else(|_| Err(Error::Codec("strip decoder panicked".into())))
+            }
+            None => Err(Error::Codec("no decoder".into())),
+        };
+        if result.is_err() {
+            // A failed decode can leave a handle mid-header.
+            *lane = DecodeLane::new().ok();
+        }
+        result
     }
 }
 
@@ -1623,5 +1668,130 @@ mod planes_tests {
                 [48, 24, 24],
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    /// A greyscale image 16 wide and `rows` tall, its strips of 16 rows and
+    /// their restart interval.
+    fn grey(rows: usize) -> (Vec<u8>, Vec<Strip>, u16) {
+        let pixels = (0..16 * rows).map(|i| (i * 7 % 251) as u8).collect();
+        let mut strips = Vec::new();
+        let interval = strips::plan(16, rows, (8, 8), rows / 16, &mut strips);
+        assert!(strips.iter().all(|s| s.rows == 16));
+        (pixels, strips, interval)
+    }
+
+    fn lanes(count: usize) -> Vec<Mutex<Lane>> {
+        let mut lanes = Vec::new();
+        add_lanes(&mut lanes, count).unwrap();
+        lanes
+    }
+
+    /// Codes strip k of `pixels`; later strips finish sooner.
+    fn coder<'a>(
+        pixels: &'a [u8],
+        strips: &'a [Strip],
+    ) -> impl Fn(usize, &mut Lane) -> Result<(), Error> + Sync + 'a {
+        move |k, lane| {
+            let micros = 20 * (strips.len() - k) as u64;
+            std::thread::sleep(Duration::from_micros(micros));
+            let source = Source::Packed {
+                data: pixels,
+                pitch: 16,
+                format: turbojpeg::PixelFormat::GRAY,
+                subsamp: Subsamp::Gray,
+                colorspace: Colorspace::Gray,
+            };
+            source.compress(lane, 16, strips[k], 90)
+        }
+    }
+
+    #[test]
+    fn many_parts_leave_in_order_and_join_to_the_whole_jpeg() {
+        let (pixels, strips, interval) = grey(16 * MAX_PARTS);
+        let lanes = lanes(strips.len());
+        let code = coder(&pixels, &strips);
+        let mut decoder = Decoder::new().unwrap();
+        for _ in 0..20 {
+            let (mut out, mut parts) = (Vec::new(), Vec::new());
+            let mut emit = |part: Part<'_>| parts.push((part.index, part.last, part.data.to_vec()));
+            code_in_order(&lanes, interval, 16 * MAX_PARTS, &code, &mut out, &mut emit).unwrap();
+            let indices: Vec<u16> = parts.iter().map(|p| p.0).collect();
+            assert_eq!(indices, (0..MAX_PARTS as u16).collect::<Vec<_>>());
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| p.1 == (usize::from(p.0) + 1 == MAX_PARTS))
+            );
+            assert_eq!(
+                parts.iter().flat_map(|p| p.2.clone()).collect::<Vec<_>>(),
+                out
+            );
+            let mut frame = OwnedFrame::new();
+            decoder.decode(&out, &mut frame).unwrap();
+            assert_eq!(frame.height() as usize, 16 * MAX_PARTS);
+        }
+    }
+
+    #[test]
+    fn an_error_in_one_strip_stops_the_parts_there_and_is_returned() {
+        let (pixels, strips, interval) = grey(16 * 12);
+        let lanes = lanes(strips.len());
+        let good = coder(&pixels, &strips);
+        let code = |k: usize, lane: &mut Lane| {
+            if k == 5 {
+                Err(Error::Codec("strip 5".into()))
+            } else {
+                good(k, lane)
+            }
+        };
+        for _ in 0..50 {
+            let mut indices = Vec::new();
+            let mut emit = |part: Part<'_>| {
+                assert!(!part.last);
+                indices.push(part.index);
+            };
+            let result =
+                code_in_order(&lanes, interval, 16 * 12, &code, &mut Vec::new(), &mut emit);
+            assert_eq!(result, Err(Error::Codec("strip 5".into())));
+            assert_eq!(indices, [0, 1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn a_panic_in_one_strip_reaches_the_caller_and_leaves_the_lanes_usable() {
+        let (pixels, strips, interval) = grey(16 * 12);
+        let lanes = lanes(strips.len());
+        let good = coder(&pixels, &strips);
+        let code = |k: usize, lane: &mut Lane| {
+            assert_ne!(k, 5, "strip 5 fails");
+            good(k, lane)
+        };
+        let mut decoder = Decoder::new().unwrap();
+        for _ in 0..20 {
+            let mut indices = Vec::new();
+            let mut emit = |part: Part<'_>| {
+                assert!(!part.last);
+                indices.push(part.index);
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                code_in_order(&lanes, interval, 16 * 12, &code, &mut Vec::new(), &mut emit)
+            }));
+            assert!(result.is_err());
+            assert!(indices.len() <= 5 && indices.iter().copied().eq(0..indices.len() as u16));
+            // Strip 5's lane was poisoned; the next frame codes in it anyway.
+            let (mut out, mut count) = (Vec::new(), 0);
+            let mut emit = |part: Part<'_>| {
+                assert_eq!(usize::from(part.index), count);
+                count += 1;
+            };
+            code_in_order(&lanes, interval, 16 * 12, &good, &mut out, &mut emit).unwrap();
+            assert_eq!(count, strips.len());
+            decoder.decode(&out, &mut OwnedFrame::new()).unwrap();
+        }
     }
 }
