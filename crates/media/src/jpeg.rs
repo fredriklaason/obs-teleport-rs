@@ -132,7 +132,7 @@ const MAX_STRIPS: usize = 16;
 /// 10.0 with more CPU.
 const PARTS_PER_THREAD: usize = 4;
 /// Most parts a frame is cut into.
-const MAX_PARTS: usize = 64;
+pub(crate) const MAX_PARTS: usize = 64;
 
 /// The threads that code strips, or None on a one-core machine (frames are
 /// then coded whole).
@@ -655,26 +655,84 @@ impl PlanesDecompressor {
                 linesize: strides[i],
             })?;
         }
+        // SAFETY: the handle is valid and the JPEG is read within its length.
+        if unsafe { turbojpeg::raw::tj3DecompressHeader(self.0, jpeg.as_ptr(), jpeg.len() as _) }
+            != 0
+        {
+            return Err(self.error());
+        }
+        // The header libjpeg-turbo will decode by, not the one the caller
+        // parsed: a crafted JPEG can show the two different sizes, and
+        // libjpeg-turbo writes as many rows and columns as its own says.
+        self.check_fits(planes.len(), strides, rows)?;
         // SAFETY: each pointer addresses `strides[i] * rows[i]` writable
-        // bytes, all the rows libjpeg-turbo writes for this JPEG's height
-        // (the caller checked the header); the JPEG is read within its length.
+        // bytes, and `check_fits` showed that every plane libjpeg-turbo
+        // writes for this header fits in them; the JPEG is read within its
+        // length.
         let failed = unsafe {
-            turbojpeg::raw::tj3DecompressHeader(self.0, jpeg.as_ptr(), jpeg.len() as _) != 0
-                || turbojpeg::raw::tj3DecompressToYUVPlanes8(
-                    self.0,
-                    jpeg.as_ptr(),
-                    jpeg.len() as _,
-                    pointers.as_mut_ptr(),
-                    pitches.as_mut_ptr(),
-                ) != 0
+            turbojpeg::raw::tj3DecompressToYUVPlanes8(
+                self.0,
+                jpeg.as_ptr(),
+                jpeg.len() as _,
+                pointers.as_mut_ptr(),
+                pitches.as_mut_ptr(),
+            ) != 0
         };
         if failed {
-            // SAFETY: the handle is valid; the string lives until its next call.
-            let message =
-                unsafe { std::ffi::CStr::from_ptr(turbojpeg::raw::tj3GetErrorStr(self.0)) };
-            return Err(Error::Codec(message.to_string_lossy().into_owned()));
+            return Err(self.error());
         }
         Ok(())
+    }
+
+    /// Whether the planes libjpeg-turbo writes for the header just read fit
+    /// `count` planes of `rows[i]` rows `strides[i]` bytes apart: as many
+    /// planes (one for greyscale, three otherwise), no plane wider than its
+    /// stride or taller than its rows.
+    fn check_fits(&self, count: usize, strides: [usize; 3], rows: [usize; 3]) -> Result<(), Error> {
+        use turbojpeg::raw;
+        // SAFETY: the handle is valid; these read the parsed header.
+        let (width, height, subsamp) = unsafe {
+            (
+                raw::tj3Get(self.0, raw::TJPARAM_TJPARAM_JPEGWIDTH as c_int),
+                raw::tj3Get(self.0, raw::TJPARAM_TJPARAM_JPEGHEIGHT as c_int),
+                raw::tj3Get(self.0, raw::TJPARAM_TJPARAM_SUBSAMP as c_int),
+            )
+        };
+        let mismatch = || Error::Codec("JPEG header does not match the frame".into());
+        let planes = if subsamp == raw::TJSAMP_TJSAMP_GRAY as c_int {
+            1
+        } else {
+            3
+        };
+        if width <= 0 || height <= 0 || subsamp < 0 || planes != count.min(3) {
+            return Err(mismatch());
+        }
+        for i in 0..planes {
+            let component = i as c_int;
+            // SAFETY: pure functions of their arguments.
+            let (plane_width, plane_height) = unsafe {
+                (
+                    raw::tj3YUVPlaneWidth(component, width, subsamp),
+                    raw::tj3YUVPlaneHeight(component, height, subsamp),
+                )
+            };
+            let (Ok(plane_width), Ok(plane_height)) =
+                (usize::try_from(plane_width), usize::try_from(plane_height))
+            else {
+                return Err(mismatch());
+            };
+            if plane_width > strides[i] || plane_height > rows[i] {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+
+    /// libjpeg-turbo's message for the last failure.
+    fn error(&self) -> Error {
+        // SAFETY: the handle is valid; the string lives until its next call.
+        let message = unsafe { std::ffi::CStr::from_ptr(turbojpeg::raw::tj3GetErrorStr(self.0)) };
+        Error::Codec(message.to_string_lossy().into_owned())
     }
 }
 
@@ -1470,4 +1528,70 @@ fn yuv_layout(width: usize, height: usize, subsamp: Subsamp) -> [PlaneLayout; MA
         linesize: chroma_stride,
     };
     layout
+}
+
+#[cfg(test)]
+mod planes_tests {
+    use super::*;
+    use crate::frame::Plane;
+
+    /// A 64×48 I420 JPEG.
+    fn jpeg_64x48() -> Vec<u8> {
+        let (luma, chroma) = (vec![128u8; 64 * 48], vec![128u8; 32 * 24]);
+        let planes = [
+            Plane {
+                data: &luma,
+                linesize: 64,
+            },
+            Plane {
+                data: &chroma,
+                linesize: 32,
+            },
+            Plane {
+                data: &chroma,
+                linesize: 32,
+            },
+        ];
+        let frame = FrameRef::new(PixelFormat::I420, 64, 48, &planes).unwrap();
+        let mut jpeg = Vec::new();
+        Encoder::new()
+            .unwrap()
+            .encode(&frame, 90, &mut jpeg)
+            .unwrap();
+        jpeg
+    }
+
+    #[test]
+    fn a_jpeg_taller_or_wider_than_its_planes_is_refused_before_decoding() {
+        let jpeg = jpeg_64x48();
+        let mut decompressor = PlanesDecompressor::new().unwrap();
+        // Room for a 16-row strip only: libjpeg-turbo would write 48 rows.
+        let (mut y, mut u, mut v) = (vec![0u8; 64 * 16], vec![0u8; 32 * 8], vec![0u8; 32 * 8]);
+        let result = decompressor.decode(
+            &jpeg,
+            &mut [&mut y, &mut u, &mut v],
+            [64, 32, 32],
+            [16, 8, 8],
+        );
+        assert!(result.is_err());
+        // Too narrow: 32-byte luma rows for a 64-wide image.
+        let (mut y, mut u, mut v) = (vec![0u8; 32 * 48], vec![0u8; 16 * 24], vec![0u8; 16 * 24]);
+        let result = decompressor.decode(
+            &jpeg,
+            &mut [&mut y, &mut u, &mut v],
+            [32, 16, 16],
+            [48, 24, 24],
+        );
+        assert!(result.is_err());
+        // The planes it needs decode.
+        let (mut y, mut u, mut v) = (vec![0u8; 64 * 48], vec![0u8; 32 * 24], vec![0u8; 32 * 24]);
+        decompressor
+            .decode(
+                &jpeg,
+                &mut [&mut y, &mut u, &mut v],
+                [64, 32, 32],
+                [48, 24, 24],
+            )
+            .unwrap();
+    }
 }

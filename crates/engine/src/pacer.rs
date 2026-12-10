@@ -56,6 +56,11 @@ const MARGIN_NS: u64 = 2_000_000;
 /// Delays are whole multiples of this, so connections over the same path
 /// land on the same delay.
 const STEP_NS: u64 = 5_000_000;
+/// Longest delay picked. A LAN delivers in tens of milliseconds; a frame
+/// seconds late while the connection settles is a clock step (a sender's
+/// timestamps restarting), and locking it in would hold every frame and
+/// its sound that long for the whole connection.
+const MAX_DELAY_NS: u64 = 1_000_000_000;
 /// Interval assumed while OBS has no video.
 pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
 /// Frames waiting for their tick, at most; more means the source is not
@@ -67,7 +72,9 @@ const MAX_QUEUED_FRAMES: usize = 8;
 /// most half an interval before its due time, and is handed over
 /// [`LEAD_NS`] before that tick.
 pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
-    let need = late_max + interval / 2 + lead(interval) + MARGIN_NS;
+    let need = late_max
+        .saturating_add(interval / 2 + lead(interval) + MARGIN_NS)
+        .min(MAX_DELAY_NS);
     need.div_ceil(STEP_NS) * STEP_NS
 }
 

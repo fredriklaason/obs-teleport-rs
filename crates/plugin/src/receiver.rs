@@ -408,7 +408,7 @@ impl FrameSink for Sink {
             bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
         } else {
             self.pacer
-                .video(frame, timestamp_ns + delay, color, transfer);
+                .video(frame, timestamp_ns.saturating_add(delay), color, transfer);
         }
         self.showing.store(true, Ordering::Relaxed);
     }
@@ -424,7 +424,7 @@ impl FrameSink for Sink {
                 audio.channels,
                 audio.frames,
                 audio.sample_rate,
-                audio.timestamp_ns + delay,
+                audio.timestamp_ns.saturating_add(delay),
             ),
         }
     }

@@ -88,8 +88,19 @@ fn be16(bytes: &[u8], at: usize) -> Option<usize> {
     ])))
 }
 
+/// Longest header (SOI to the end of SOS) read. Ours are about 600 bytes;
+/// a longer one would be copied into every strip.
+const MAX_HEADER: usize = 64 * 1024;
+
+/// Most strips read from a header: as many parts as a sender cuts a frame
+/// into, so one frame cannot ask for thousands of strip copies.
+const MAX_STRIPS: usize = crate::jpeg::MAX_PARTS;
+
 /// Walks the markers from SOI up to the scan; `jpeg` may end anywhere after
-/// the SOS segment. None for a malformed segment or no scan.
+/// the SOS segment. None for a malformed segment, no scan, a header over
+/// [`MAX_HEADER`], or a marker libjpeg-turbo reads without a length (fill
+/// bytes, TEM, RSTn, SOI): every segment must look the same to this walk
+/// as to the decoder.
 fn header(jpeg: &[u8]) -> Option<Header> {
     if jpeg.get(..2)? != [0xFF, 0xD8] {
         return None;
@@ -102,9 +113,12 @@ fn header(jpeg: &[u8]) -> Option<Header> {
             return None;
         }
         let marker = *jpeg.get(at + 1)?;
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8 | 0xFF) {
+            return None;
+        }
         let len = be16(jpeg, at + 2)?;
         let end = at + 2 + len;
-        if len < 2 || end > jpeg.len() {
+        if len < 2 || end > jpeg.len() || end > MAX_HEADER {
             return None;
         }
         match marker {
@@ -236,7 +250,7 @@ impl Head {
                 interval / per_row * h.mcu.1
             }
         };
-        if h.height == 0 || strip_rows == 0 {
+        if h.height == 0 || strip_rows == 0 || h.height.div_ceil(strip_rows) > MAX_STRIPS {
             return None;
         }
         let strips = (0..h.height)

@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- A malformed JPEG can no longer write past a receiver's frame buffer.
+  The strip decoder sized its buffers from its own reading of the JPEG
+  header and libjpeg-turbo wrote by its own; a JPEG that reads
+  differently to the two could corrupt OBS's memory. Each strip is now
+  checked against libjpeg-turbo's header before it decodes, and a header
+  over 64 KiB or more than 64 strips is decoded whole or refused.
+- H.264/HEVC pictures over 8K (8192×4320 pixels) are refused, as JPEG
+  ones were: a stream announcing a 16K picture made each copy of a frame
+  hundreds of megabytes.
+- A hardware decoder that fails and a software one that then cannot open
+  no longer crash OBS on the next packet.
+- A receiver whose sender hangs with the connection still open reconnects
+  after 5 s of silence instead of showing "Connected" forever.
+- A panic on a receiving connection or decoder ends that connection,
+  which reconnects, instead of leaving the source frozen; the same on the
+  sender's encoder, listener and connections. A source's engine
+  start/stop thread also survives one.
+- A receiver stops promptly while its decoder is busy, so removing a
+  source or closing OBS does not wait on it.
+- The picked delay is at most 1 s: a sender's timestamps stepping while a
+  connection settles could lock in seconds of delay.
+- A sender keeps at most 8 unanswered pings per receiver, and a receiver
+  connected to an older sender no longer grows a statistics list for the
+  whole connection.
+
 ## 1.4.1 (2026-12-10)
 
 - "Delay Microphone to Match" and "Delay Camera to Match" list only

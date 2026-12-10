@@ -105,3 +105,15 @@ pub(crate) fn prologue(receiver: &proto::Hello, sender: &proto::Hello) -> Vec<u8
     }
     bytes
 }
+
+/// Runs a worker loop until it returns, starting it again after a panic
+/// (docs/DESIGN.md D7): the panic costs the item it was on, not the source
+/// or sender. Whatever state the worker keeps (a codec, a reused frame)
+/// starts fresh.
+pub(crate) fn keep_running(what: &str, mut worker: impl FnMut()) {
+    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut worker)).is_err() {
+        log::error!("the {what} stopped after a panic; starting it again");
+        // An item that panics every time costs a pause, not a busy core.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
