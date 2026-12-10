@@ -87,6 +87,24 @@ pub fn rss_bytes() -> Option<u64> {
     None
 }
 
+/// Bytes this process has allocated and not freed, as its allocator counts
+/// them. Resident memory does not fall when memory is freed: the allocator
+/// keeps the pages for the next allocation, so it shows the most a run held
+/// at once. This falls with every free, and what a leak holds stays in it.
+/// Read on macOS.
+pub fn heap_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: with no zone named, malloc_zone_statistics sums every
+        // zone's counts into `stats`, which is plain data.
+        let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &raw mut stats) };
+        Some(stats.size_in_use as u64)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// CPU time this process has used, user and system, in seconds. Child
 /// processes (`--load`) are not counted.
 pub fn cpu_seconds() -> Option<f64> {

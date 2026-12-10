@@ -584,8 +584,9 @@ out darker on the receiver.
 ## 8. Backpressure
 
 - The sender keeps a bounded queue per receiver, measured in **time** (500 ms of
-  media), not packet count. When it is exceeded: JPEG drops video frames and keeps
-  audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
+  video, by video's own timestamps: a source whose clock restarted stamps its
+  video apart from the audio beside it), not packet count. When it is exceeded:
+  JPEG drops video frames and keeps audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
   cache. Logged once per episode, not per packet.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`.
