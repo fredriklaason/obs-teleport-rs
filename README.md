@@ -58,7 +58,7 @@ OBS first.
 |---|---|---|
 | macOS | `…-macos-universal.zip` | Unzip, then right-click `install.command` → Open. It copies the plugin to `~/Library/Application Support/obs-studio/plugins` and clears the download quarantine. `uninstall.command` removes it. |
 | Windows | `…-windows-x64-installer.exe` (or `arm64`) | Run it. It installs for all users to `C:\ProgramData\obs-studio\plugins\obs-teleport-rs` and adds an uninstaller to Apps & features. The `.zip` holds the same folder for copying by hand. |
-| Linux | `…-linux-x86_64.tar.gz` (or `aarch64`) | Unpack, then run `./install.sh`. It copies the plugin to `~/.config/obs-studio/plugins`; `./install.sh --uninstall` removes it. Needs glibc 2.39 (Ubuntu 24.04 or newer). The Flatpak OBS is not supported. |
+| Linux | `…-linux-x86_64.tar.gz` (or `aarch64`) | Unpack, then run `./install.sh`. It copies the plugin to `~/.local/share/obs-studio/plugins` (OBS 33 and newer) and `~/.config/obs-studio/plugins` (OBS 32); `./install.sh --uninstall` removes both. Needs glibc 2.39 (Ubuntu 24.04 or newer). The Flatpak OBS is not supported. |
 
 The packages are not notarized or code-signed by a publisher; see
 [docs/SIGNING.md](docs/SIGNING.md) for what that means on each system.
