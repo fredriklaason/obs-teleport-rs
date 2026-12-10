@@ -7,7 +7,8 @@
 use proto::announce::Auth;
 use proto::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong,
-    SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart, encode,
+    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
+    encode,
 };
 
 /// One representative message per type, named after its fixture file.
@@ -49,6 +50,19 @@ pub fn golden_messages() -> Vec<(&'static str, Message)> {
                 queued_ms: 42,
                 dropped_frames: 7,
                 encode_us: 3_100,
+            }),
+        ),
+        (
+            "receiver_report",
+            Message::ReceiverReport(ReceiverReport {
+                frames: 30,
+                transit_p50_us: 4_200,
+                transit_p90_us: 6_900,
+                transit_floor_us: 3_800,
+                rtt_us: 410,
+                rtt_min_us: 230,
+                dropped: 1,
+                capacity_kbps: 2_350_000,
             }),
         ),
     ]

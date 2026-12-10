@@ -34,6 +34,13 @@
   on OBS 33, which dropped "Monitor Only (mute output)". When a receiving
   source would send its audio back to the PC it comes from, the stream
   hears it twice: the Tools dialog and the source's status line now warn.
+- Receivers tell their sender twice a second how the link looks: how long
+  frames take to arrive, the round trip, frames dropped and an estimate of
+  the link's capacity. The Tools dialog shows the estimate per receiver
+  ("link ~2.4 Gbit/s") and the sender's minute log includes it. It lands
+  within 3 % of a 940 and a 2350 Mbit/s link in the harness, which now
+  prints it per scenario. It is the input for adapting JPEG quality to the
+  network, which comes next. Older peers neither send nor expect reports.
 - OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
   "Teleport RS" instead of "obs-teleport-rs". Packages carry a
   `manifest.json` with the plugin's name, version and links, which OBS

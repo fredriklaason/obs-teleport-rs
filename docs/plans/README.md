@@ -3,7 +3,8 @@
 Implementation plans for four features proposed on 2026-12-10. Each plan
 starts with what the code does today, corrects the proposal where the code
 disagrees with it, and then lays out phases that can ship one at a time.
-The hold-frame and audio buses plans are built; the others are not.
+The hold-frame and audio buses plans are built, and phase 1 of rate
+control; the rest is not.
 
 | Plan | Ships first | Depends on |
 |---|---|---|

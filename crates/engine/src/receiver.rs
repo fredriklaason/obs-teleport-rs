@@ -274,7 +274,7 @@ const BEHIND_QUIET_NS: u64 = 2_000_000_000;
 impl Shared {
     /// Counts a frame dropped for being behind.
     fn dropped_behind(&self) {
-        lock(&self.stats).dropped();
+        lock(&self.stats).dropped_behind();
         self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
         self.behind.hit(&self.config.name);
     }
@@ -374,6 +374,17 @@ impl Shared {
 
     /// A sender timestamp on the local clock. Media is only read once the
     /// first Pong gave an estimate, so this is `None` only between sessions.
+    /// A frame of `bytes` captured at `timestamp_ns` (sender clock)
+    /// arrived whole at `now`.
+    fn arrived(&self, now: u64, timestamp_ns: u64, bytes: usize) {
+        let capture = self.to_local(timestamp_ns);
+        let mut stats = lock(&self.stats);
+        stats.arrived(now, bytes);
+        if let Some(capture) = capture {
+            stats.transit(now, capture);
+        }
+    }
+
     fn to_local(&self, remote: u64) -> Option<u64> {
         let estimate = lock(&self.clock).clone();
         lock(&estimate).to_local(remote, clock::now())
@@ -833,6 +844,7 @@ fn session(
         tracks: shared.config.audio.subscription(),
     };
     let subscribed = sender.codecs.contains(&Codec::Subscribe);
+    let reports = sender.codecs.contains(&Codec::Reports);
     if subscribed && (!subscribe.video || subscribe.tracks != ALL_TRACKS) {
         proto::write_message(&mut writer, &Message::Subscribe(subscribe))?;
     }
@@ -865,13 +877,15 @@ fn session(
     });
 
     let session_done = Arc::new(AtomicBool::new(false));
+    // The report period starts with the media.
+    lock(&shared.stats).report(clock::now());
     let pinger = {
         let done = session_done.clone();
-        let keyframe_wanted = shared.keyframe_wanted.clone();
+        let shared = shared.clone();
         spawn("teleport-ping", move || {
             while !done.load(Ordering::Acquire) {
                 sleep_unless(&done, PING_INTERVAL);
-                if keyframe_wanted.swap(false, Ordering::Relaxed)
+                if shared.keyframe_wanted.swap(false, Ordering::Relaxed)
                     && proto::write_message(&mut writer, &Message::KeyframeRequest).is_err()
                 {
                     return;
@@ -880,6 +894,13 @@ fn session(
                 if done.load(Ordering::Acquire) || proto::write_message(&mut writer, &ping).is_err()
                 {
                     return;
+                }
+                if reports {
+                    let report = lock(&shared.stats).report(clock::now());
+                    if proto::write_message(&mut writer, &Message::ReceiverReport(report)).is_err()
+                    {
+                        return;
+                    }
                 }
             }
         })?
@@ -960,7 +981,10 @@ fn add_exchange(shared: &Shared, exchange: Exchange) {
     own.add(exchange);
     let rtt = own.rtt_ns();
     drop(own);
-    lock(&shared.stats).rtt_ns = rtt;
+    let mut stats = lock(&shared.stats);
+    stats.rtt_ns = rtt;
+    let round_trip = exchange.t4.saturating_sub(exchange.t1);
+    stats.exchange(round_trip.saturating_sub(exchange.t3.saturating_sub(exchange.t2)));
 }
 
 fn read_media(
@@ -1007,7 +1031,7 @@ fn read_messages(
             Message::Video(video) => {
                 let arrived = clock::now();
                 if !video.catch_up {
-                    lock(&shared.stats).arrived(arrived, video.data.len());
+                    shared.arrived(arrived, video.timestamp_ns, video.data.len());
                 }
                 let (codec, extradata) = {
                     let stream = lock(&shared.stream);
@@ -1016,7 +1040,9 @@ fn read_messages(
                 let decoder = match codec {
                     Codec::Jpeg => &decoders.jpeg,
                     Codec::H264 | Codec::Hevc => &decoders.stream,
-                    Codec::JpegStrips | Codec::Subscribe | Codec::Unknown(_) => continue,
+                    Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::Unknown(_) => {
+                        continue;
+                    }
                 };
                 let stream_codec = codec != Codec::Jpeg;
                 if stream_codec && skip_to_keyframe && !video.keyframe {
@@ -1096,7 +1122,8 @@ fn read_messages(
             Message::Hello(_)
             | Message::Ping(_)
             | Message::KeyframeRequest
-            | Message::Subscribe(_) => {}
+            | Message::Subscribe(_)
+            | Message::ReceiverReport(_) => {}
         }
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
@@ -1206,9 +1233,19 @@ struct Parts {
     /// still be decoding: given up if it is late once the next one has
     /// arrived too, as a late whole frame is when a newer one waits.
     previous: Option<(u64, Canceller)>,
-    /// The frame whose bytes are being counted, and its bytes so far.
-    tally: Option<(u64, usize)>,
+    /// The frame whose bytes are being counted.
+    tally: Option<Tally>,
     generation: u64,
+}
+
+/// A frame arriving in parts, for the stats.
+struct Tally {
+    timestamp_ns: u64,
+    /// Bytes of its first part and of every part since.
+    first_bytes: usize,
+    bytes: usize,
+    /// When its first part arrived.
+    first_at: u64,
 }
 
 struct Incoming {
@@ -1245,15 +1282,27 @@ impl Parts {
     fn add(&mut self, shared: &Arc<Shared>, part: VideoPart) {
         let now = clock::now();
         match &mut self.tally {
-            Some((timestamp_ns, bytes)) if *timestamp_ns == part.timestamp_ns => {
-                *bytes += part.data.len();
+            Some(tally) if tally.timestamp_ns == part.timestamp_ns => {
+                tally.bytes += part.data.len();
             }
-            tally => *tally = Some((part.timestamp_ns, part.data.len())),
+            tally => {
+                *tally = Some(Tally {
+                    timestamp_ns: part.timestamp_ns,
+                    first_bytes: part.data.len(),
+                    bytes: part.data.len(),
+                    first_at: now,
+                });
+            }
         }
         if part.last
-            && let Some((_, bytes)) = self.tally.take()
+            && let Some(tally) = self.tally.take()
         {
-            lock(&shared.stats).arrived(now, bytes);
+            shared.arrived(now, tally.timestamp_ns, tally.bytes);
+            lock(&shared.stats).train(
+                now,
+                tally.bytes - tally.first_bytes,
+                now.saturating_sub(tally.first_at),
+            );
         }
         if part.index == 0 {
             self.start(shared, part, now);

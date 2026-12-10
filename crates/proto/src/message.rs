@@ -19,6 +19,10 @@ pub enum Codec {
     /// `Hello`, it honours a receiver's [`Subscribe`]. Receivers before it
     /// read it as `Unknown` and ignore it.
     Subscribe,
+    /// Not a stream codec but a sender capability: listed in a sender's
+    /// `Hello`, it takes a receiver's [`ReceiverReport`]s. Receivers before
+    /// it read it as `Unknown` and ignore it.
+    Reports,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -31,6 +35,7 @@ impl Codec {
             3 => Codec::Hevc,
             4 => Codec::JpegStrips,
             5 => Codec::Subscribe,
+            6 => Codec::Reports,
             other => Codec::Unknown(other),
         }
     }
@@ -42,18 +47,19 @@ impl Codec {
             Codec::Hevc => 3,
             Codec::JpegStrips => 4,
             Codec::Subscribe => 5,
+            Codec::Reports => 6,
             Codec::Unknown(id) => id,
         }
     }
 
     /// Name used in mDNS TXT records; `None` for unknown codecs and
-    /// receiver capabilities.
+    /// capabilities.
     pub(crate) fn name(self) -> Option<&'static str> {
         match self {
             Codec::Jpeg => Some("jpeg"),
             Codec::H264 => Some("h264"),
             Codec::Hevc => Some("hevc"),
-            Codec::JpegStrips | Codec::Subscribe | Codec::Unknown(_) => None,
+            Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::Unknown(_) => None,
         }
     }
 
@@ -245,6 +251,34 @@ pub struct SenderStats {
     pub encode_us: u32,
 }
 
+/// What a receiver sees of the link from its sender, sent about twice a
+/// second to a sender that lists [`Codec::Reports`]. Times are in
+/// microseconds and saturate at `u32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReceiverReport {
+    /// Video frames that arrived since the last report. With none, the
+    /// transit fields are 0 and mean nothing.
+    pub frames: u32,
+    /// Capture on the sender to arrival here, median and 90th percentile
+    /// over the frames since the last report.
+    pub transit_p50_us: u32,
+    pub transit_p90_us: u32,
+    /// Lowest `transit_p50_us` of this connection: transit with the link
+    /// empty, the baseline queueing adds to.
+    pub transit_floor_us: u32,
+    /// Round trip of the latest clock exchange, and the fastest of this
+    /// connection.
+    pub rtt_us: u32,
+    pub rtt_min_us: u32,
+    /// Video frames this receiver dropped for being behind since the last
+    /// report.
+    pub dropped: u32,
+    /// Link capacity from the sender, in kbit/s, or 0 if not known yet. A
+    /// lower bound when the sender produces bytes slower than the link
+    /// carries them.
+    pub capacity_kbps: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Hello(Hello),
@@ -260,4 +294,5 @@ pub enum Message {
     /// pictures. Empty payload.
     KeyframeRequest,
     Subscribe(Subscribe),
+    ReceiverReport(ReceiverReport),
 }

@@ -77,7 +77,11 @@ Ethernet. `--link <Mbit/s>` puts a relay between receiver and sender that
 passes the sender's bytes at that payload rate, as a NIC serialises them;
 gigabit Ethernet carries about 940 Mbit/s of TCP payload, 2.5 GbE about
 2350. Latency then includes wire time and audio waiting behind video. The
-relay spins to keep time, so CPU % is higher than without it.
+relay spins to keep time, so CPU % is higher than without it. Each JPEG
+scenario's line ends with the link capacity the receiver's reports
+estimated ("link estimate 947 Mbit/s", `link_estimate_mbps` in
+report.json); over the relay it should read within a few percent of
+`--link`.
 
 Scenarios show one of two scenes. The test card (bars, gradients, fine
 checkerboards, chroma stripes) makes banding, blocking and chroma loss easy

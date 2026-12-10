@@ -38,6 +38,16 @@ Corrections to the proposal:
 
 ## Phase 1: `ReceiverReport`
 
+**Status (2026-12-10): built.** As planned, with these choices: the report
+also carries `frames` (frames in the period, so a report with none says
+its transit fields mean nothing); `rtt_us` is the latest exchange's round
+trip; a frame counts toward capacity only when its parts after the first
+carry 32 KiB or more; capacity needs frames in parts, so it is 0 for
+H.264/HEVC and alpha. Over the harness relay the estimate read 942–947
+Mbit/s on `--link 940` and 2379–2416 on `--link 2350` (game-1440p60,
+jpeg-1080p60, game-4k60). The harness prints it per scenario and stores it
+in report.json as `link_estimate_mbps`.
+
 Shared infrastructure for this plan and the auto-mode plan.
 
 - Sender capability `Reports` (codec id 6) in its Hello.
