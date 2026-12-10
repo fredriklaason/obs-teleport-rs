@@ -339,4 +339,76 @@ mod tests {
         assert_eq!(done.load(Ordering::Relaxed), 7);
         assert!(seen.len() <= 3 && seen.iter().copied().eq(0..seen.len()));
     }
+
+    #[test]
+    fn in_order_stops_at_a_panic_near_the_end_of_many_indices() {
+        let crew = Crew::get(3).unwrap();
+        for _ in 0..20 {
+            let done = AtomicUsize::new(0);
+            let mut seen = Vec::new();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                crew.for_each_in_order(
+                    64,
+                    &|i| {
+                        std::thread::sleep(std::time::Duration::from_micros(20));
+                        assert_ne!(i, 60, "strip 60 fails");
+                        done.fetch_add(1, Ordering::Relaxed);
+                    },
+                    &mut |i| seen.push(i),
+                );
+            }));
+            assert!(result.is_err());
+            assert_eq!(done.load(Ordering::Relaxed), 63);
+            assert!(seen.len() <= 60 && seen.iter().copied().eq(0..seen.len()));
+        }
+    }
+
+    #[test]
+    fn in_order_finishes_every_index_before_a_panic_in_ready_leaves() {
+        let crew = Crew::get(3).unwrap();
+        let done = AtomicUsize::new(0);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            crew.for_each_in_order(
+                32,
+                &|_| {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    done.fetch_add(1, Ordering::Relaxed);
+                },
+                &mut |i| assert_ne!(i, 2, "ready fails at 2"),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(done.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn in_order_calls_from_several_threads_each_get_their_own_indices_in_order() {
+        let crew = Crew::get(3).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                scope.spawn(move || {
+                    for round in 0..100 {
+                        let worked: Vec<AtomicUsize> =
+                            (0..64).map(|_| AtomicUsize::new(0)).collect();
+                        let mut seen = Vec::new();
+                        crew.for_each_in_order(
+                            worked.len(),
+                            &|i| {
+                                if (i + t + round) % 7 == 0 {
+                                    std::thread::sleep(std::time::Duration::from_micros(30));
+                                }
+                                worked[i].fetch_add(1, Ordering::Relaxed);
+                            },
+                            &mut |i| {
+                                assert_eq!(worked[i].load(Ordering::Relaxed), 1);
+                                seen.push(i);
+                            },
+                        );
+                        assert_eq!(seen, (0..64).collect::<Vec<_>>());
+                        assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
+    }
 }
