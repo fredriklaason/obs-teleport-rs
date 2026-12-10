@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A receiver whose path to the sender goes silent (a cable pulled, an
+  adapter reset) while the sender has another address moves to that
+  address within about 0.6 s instead of waiting out 5 s, and the status
+  line says which path it lost: "Lost the wired path; now on Wi-Fi
+  866 Mbit/s." The picture holds meanwhile. A sender with one address
+  behaves as before.
+
 - A receiving source's properties no longer freeze OBS's UI for up to a
   second while the source restarts its connection: the status line then
   leaves out the track and rates.

@@ -15,8 +15,8 @@ use engine::media::encode::{EncodeConfig, VideoEncoder};
 use engine::media::{FrameRef, PixelFormat};
 use engine::proto::{Codec, ColorInfo, Transfer, VideoInfo};
 use engine::{
-    AudioFrame, Discovery, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig, Status,
-    Target,
+    Announcer, AudioFrame, Discovery, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig,
+    Status, Target,
 };
 
 use crate::audio::{self, Received};
@@ -279,6 +279,14 @@ impl LiveSink {
         self.state.lock().unwrap().connections
     }
 
+    /// The address the receiver is connected to, while it is.
+    pub fn connected_to(&self) -> Option<std::net::SocketAddr> {
+        match &self.state.lock().unwrap().status {
+            Some(Status::Connected { addr, .. }) => Some(*addr),
+            _ => None,
+        }
+    }
+
     /// Waits until the receiver reports Connected.
     fn wait_connected(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
@@ -410,10 +418,14 @@ pub struct Live {
     discovery: Arc<Discovery>,
     pub sink: Arc<LiveSink>,
     pub faults: Option<Arc<Faults>>,
-    // Field order is drop order: the receiver goes first, then the link,
+    // Field order is drop order: the receiver goes first, then the links,
     // then the sender.
     receiver: Option<Receiver>,
     link: Option<Link>,
+    /// In `--chaos`, a second path to the sender through the same faults,
+    /// announced under [`Live::paths_id`] with `link` as the remembered
+    /// address, so the receiver knows both.
+    other_path: Option<(Link, Announcer)>,
     sender: Option<Sender>,
     pub picture: Picture,
     patterns: Vec<(Picture, Pattern)>,
@@ -457,6 +469,7 @@ impl Live {
             faults: None,
             receiver: None,
             link: None,
+            other_path: None,
             sender: None,
             picture: Picture {
                 format: scenario.format,
@@ -482,10 +495,12 @@ impl Live {
         let upstream = ([127, 0, 0, 1], live.sender_port()).into();
         if chaos {
             let faults = Faults::new(upstream);
+            let mbps = link_mbps.unwrap_or(CHAOS_LINK_MBPS);
             live.link = Some(
-                Link::with_faults(faults.clone(), link_mbps.unwrap_or(CHAOS_LINK_MBPS))
+                Link::with_faults(faults.clone(), mbps, "127.0.0.1:0")
                     .map_err(|e| format!("link: {e}"))?,
             );
+            live.other_path = live.announce_other_path(&faults, mbps)?;
             live.faults = Some(faults);
         } else if let Some(mbps) = link_mbps {
             live.link = Some(Link::start(upstream, mbps).map_err(|e| format!("link: {e}"))?);
@@ -527,13 +542,100 @@ impl Live {
         Ok(())
     }
 
+    /// The id the second path is announced under.
+    fn paths_id(&self) -> String {
+        format!("harness-{}-paths", self.scenario.name)
+    }
+
+    /// A second link through `faults`, on every address, announced under
+    /// [`Live::paths_id`]. `None`, and chaos goes without the path faults,
+    /// where discovery does not find it.
+    fn announce_other_path(
+        &self,
+        faults: &Arc<Faults>,
+        mbps: f64,
+    ) -> Result<Option<(Link, Announcer)>, String> {
+        let link =
+            Link::with_faults(faults.clone(), mbps, "[::]:0").map_err(|e| format!("link: {e}"))?;
+        let id = self.paths_id();
+        let announce = engine::proto::announce::Announce {
+            id: id.clone(),
+            name: id.clone(),
+            protocol: engine::proto::PROTOCOL_VERSION,
+            auth: engine::proto::announce::Auth::Open,
+            codecs: vec![self.scenario.encoder.map_or(Codec::Jpeg, |e| e.codec().0)],
+            has_audio: true,
+            has_video: true,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let announcer = self
+            .discovery
+            .announce(&announce, link.port(), None)
+            .map_err(|e| format!("announce: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .discovery
+            .find(&id)
+            .is_none_or(|p| p.addresses.is_empty())
+        {
+            if Instant::now() > deadline {
+                eprintln!("harness: discovery did not find the second path; no path faults");
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(Some((link, announcer)))
+    }
+
+    /// The links the receiver can reach the sender over: the one it starts
+    /// on, and in `--chaos` a second.
+    pub fn paths(&self) -> Vec<&Link> {
+        self.link
+            .iter()
+            .chain(self.other_path.as_ref().map(|(link, _)| link))
+            .collect()
+    }
+
+    /// The path the receiver is connected over, if it is.
+    pub fn path_in_use(&self) -> Option<&Link> {
+        let addr = self.sink.connected_to()?;
+        self.paths().into_iter().find(|l| l.port() == addr.port())
+    }
+
+    /// Silences the path the receiver is connected over, both ways, and
+    /// returns its port; `None` if it is not connected over one.
+    pub fn silence_path_in_use(&self) -> Option<u16> {
+        let path = self.path_in_use()?;
+        path.set_silent(true);
+        Some(path.port())
+    }
+
+    /// Lets every path carry again.
+    pub fn revive_paths(&self) {
+        for path in self.paths() {
+            path.set_silent(false);
+        }
+    }
+
+    /// How many receivers the sender serves.
+    pub fn sender_receivers(&self) -> usize {
+        self.sender.as_ref().map_or(0, Sender::receiver_count)
+    }
+
     fn start_receiver(&mut self) -> Result<(), String> {
         let port = self.link.as_ref().map_or(self.sender_port(), Link::port);
+        let target = match &self.other_path {
+            Some(_) => Target::Discovered {
+                id: self.paths_id(),
+                remembered: Some(([127, 0, 0, 1], port).into()),
+            },
+            None => Target::Manual(format!("127.0.0.1:{port}")),
+        };
         let receiver = Receiver::start(
             ReceiverConfig {
                 id: "harness-receiver".into(),
                 name: "harness receiver".into(),
-                target: Target::Manual(format!("127.0.0.1:{port}")),
+                target,
                 bind: None,
                 pairing: None,
                 video: true,

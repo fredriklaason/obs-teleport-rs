@@ -56,9 +56,10 @@ connected by a network cable instead of a capture card.
   tracks and extra canvases, a vertical one too, or a single scene,
   camera or overlay, with transparency.
 - **Rides out a bad moment.** A dropped connection freezes the last frame
-  instead of flashing black, JPEG can lower its quality instead of
-  dropping frames when the network is busy, and HEVC or H.264 through
-  OBS's hardware encoders suit Wi-Fi.
+  instead of flashing black, a receiver whose cable is pulled moves to
+  the sender's Wi-Fi within a second or two, JPEG can lower its quality
+  instead of dropping frames when the network is busy, and HEVC or H.264
+  through OBS's hardware encoders suit Wi-Fi.
 - **Optional encryption** with a pairing code for shared networks.
 - **Tested hard.** No frame lost in 10 minutes of 1080p60, and an
   hour-long stress test pushed 11 hours of 1080p60 frames through with

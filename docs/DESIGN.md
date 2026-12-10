@@ -230,6 +230,23 @@ for it with a Hello capability, as `VideoPart` is.
   `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
   `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
   reports Wi-Fi as Ethernet otherwise); any of it may be unknown.
+- **Failover.** A watcher thread beside each streaming connection tries
+  the sender's other addresses (discovered and remembered, the current one
+  left out) when the connection goes quiet: its reader has waited 500 ms
+  in a read with nothing arriving and a ping has gone 250 ms unanswered
+  (the sender answers pings ahead of media). A connection that carried
+  media in the last second and has had nothing for 200 ms is pinged at
+  once, so this is known by about 500 ms. Each address is tried through
+  the handshake and first pong on a detached thread; the first to answer,
+  while the connection is still quiet, takes over: the old socket is shut
+  down and the next session starts on the new connection, with no race.
+  A connection that delivers again first cancels the attempt. To the rest
+  of the receiver it is a connection that ended and one that started; the
+  last frame is held meanwhile (§7). With no other address, the 5 s
+  silence timeout below applies as before. The sender serves the new
+  connection at once; the old one ends on its write timeout once the
+  socket buffers fill, or when the path carries the receiver's close. It
+  is not ended by receiver id: duplicated sources share one.
 - **Blocked cable.** A candidate that times out (not refused) at a
   link-local address, over a local wired interface that has only
   link-local addresses, is a direct cable the sender's firewall drops:

@@ -4,13 +4,16 @@
 //! Threads: one connection thread (connect, handshake, read), one JPEG and
 //! one H.264/HEVC decode thread. A JPEG frame that arrives in parts decodes
 //! strip by strip as its parts arrive, on `media::jpeg`'s decode threads, and
-//! is shown from the one that finishes it. All are done when the
+//! is shown from the one that finishes it. While a connection streams, a
+//! pinger and a watcher run beside it; the watcher tries the sender's other
+//! paths when the connection goes quiet. All are done when the
 //! [`Receiver`] drops; the socket is shut down first so no read blocks.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -55,6 +58,26 @@ const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a connected sender may send nothing at all, pongs included.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection is quiet when its reader has waited this long with nothing
+/// arriving while a ping went unanswered for [`PONG_LATE`]: then the
+/// sender's other addresses are tried beside it (docs/DESIGN.md §5). Video
+/// comes every 17 to 33 ms and audio every 21 ms; a connection with neither
+/// still gets a pong within a round trip of each ping.
+const FAILOVER_QUIET: Duration = Duration::from_millis(500);
+/// The sender answers a ping at once, ahead of its media, so a pong this
+/// late on a connection where nothing else arrives either is not coming.
+const PONG_LATE: Duration = Duration::from_millis(250);
+/// A connection that carried media within [`MEDIA_RECENT`] and has had
+/// nothing for this long, with no ping out, is pinged at once rather than
+/// at the next [`PING_INTERVAL`], so whether its sender still answers is
+/// known [`PONG_LATE`] later, before [`FAILOVER_QUIET`].
+const PROBE_AFTER: Duration = Duration::from_millis(200);
+const MEDIA_RECENT: Duration = Duration::from_secs(1);
+/// How often the watcher looks at a streaming connection.
+const WATCH_TICK: Duration = Duration::from_millis(50);
+/// After no other path answered, how long before they are tried again
+/// while the connection stays quiet.
+const FAILOVER_RETRY: Duration = Duration::from_secs(1);
 
 /// Which sender to show.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +197,9 @@ pub enum Status {
         unwanted_video: bool,
         /// The sender may send video: it does not list [`Codec::NoVideo`].
         sends_video: bool,
+        /// This connection took over from one over this link, which went
+        /// quiet while the sender answered here (docs/DESIGN.md §5).
+        failed_over: Option<Link>,
     },
     /// The sender is in Paired mode and this receiver has no code for it, or
     /// (`rejected`) the sender refused the code.
@@ -185,11 +211,17 @@ pub enum Status {
 }
 
 /// Why a session ended, as the status to show until the next attempt.
-struct Ended(Status);
+/// Boxed: a [`Status`] is large, and this is the error of every step of a
+/// session.
+struct Ended(Box<Status>);
+
+fn ended(status: Status) -> Ended {
+    Ended(Box::new(status))
+}
 
 impl From<io::Error> for Ended {
     fn from(e: io::Error) -> Self {
-        Ended(Status::Disconnected(e.to_string()))
+        ended(Status::Disconnected(e.to_string()))
     }
 }
 
@@ -641,47 +673,52 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             normal
         }
     };
+    // A path that answered while the last connection was quiet: the next
+    // session runs over it, with no race of its own.
+    let mut handover: Option<Handover> = None;
     while !shared.stop.load(Ordering::Acquire) {
-        let candidates = resolve(shared);
-        if candidates.is_empty() {
-            report(Status::Searching);
-            shared.idle(retry(quick_until, SEARCH_RETRY));
-            continue;
-        }
-
-        let candidates: Vec<SocketAddr> = candidates
-            .into_iter()
-            .filter(|addr| {
-                shared
-                    .config
-                    .bind
-                    .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
-            })
-            .collect();
-        if let Some(first) = candidates.first() {
-            report(Status::Connecting(*first));
-        }
-        let raced = race(&candidates, shared.config.bind, &shared.stop);
-        if shared.stop.load(Ordering::Acquire) {
-            return;
-        }
-        shared.release_hold();
-        let blocked = blocked_cable(&raced.failed);
-        let Some(path) = raced.best else {
-            let why = match blocked {
-                // The status line adds its own full stop.
-                Some(_) => format!(
-                    "{} {}",
-                    cable_blocked_text(&sender_name(shared)),
-                    BLOCKED_HOW.trim_end_matches('.')
-                ),
-                None => "sender not reachable".into(),
-            };
-            report(Status::Disconnected(why));
-            shared.idle(retry(quick_until, RECONNECT_DELAY));
-            continue;
+        let (opening, route) = match handover.take() {
+            Some(Handover { conn, route }) => (Opening::Handshaken(Box::new(conn)), route),
+            None => {
+                let candidates = reachable(shared, resolve(shared));
+                if candidates.is_empty() {
+                    report(Status::Searching);
+                    shared.idle(retry(quick_until, SEARCH_RETRY));
+                    continue;
+                }
+                if let Some(first) = candidates.first() {
+                    report(Status::Connecting(*first));
+                }
+                let raced = race(&candidates, shared.config.bind, &shared.stop);
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                shared.release_hold();
+                let blocked = blocked_cable(&raced.failed);
+                let Some(path) = raced.best else {
+                    let why = match blocked {
+                        // The status line adds its own full stop.
+                        Some(_) => format!(
+                            "{} {}",
+                            cable_blocked_text(&sender_name(shared)),
+                            BLOCKED_HOW.trim_end_matches('.')
+                        ),
+                        None => "sender not reachable".into(),
+                    };
+                    report(Status::Disconnected(why));
+                    shared.idle(retry(quick_until, RECONNECT_DELAY));
+                    continue;
+                };
+                let route = Route {
+                    addr: path.addr,
+                    link: path.link,
+                    blocked_cable: blocked,
+                    failed_over: None,
+                };
+                (Opening::Connected(path.stream), route)
+            }
         };
-        let (stream, addr) = (path.stream, path.addr);
+        let addr = route.addr;
 
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
@@ -690,15 +727,10 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         *lock(&shared.own_clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
         let mut connected_at = None;
-        let route = Route {
-            addr,
-            link: path.link,
-            blocked_cable: blocked,
-        };
         let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session(
                 shared,
-                stream,
+                opening,
                 route,
                 generation,
                 &decoders,
@@ -711,8 +743,16 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             )
         }));
         let ended = match session {
-            Ok(Ok(())) => Status::Disconnected("sender closed the connection".into()),
-            Ok(Err(Ended(status))) => status,
+            Ok(Ok(None)) => Status::Disconnected("sender closed the connection".into()),
+            Ok(Ok(Some(next))) => {
+                let status = Status::Disconnected(format!(
+                    "nothing from the sender; moved to {}",
+                    next.route.addr
+                ));
+                handover = Some(next);
+                status
+            }
+            Ok(Err(Ended(status))) => *status,
             // A panic costs the connection, not the receiver (docs/DESIGN.md
             // D7). Shutting the socket down ends the session's pinger.
             Err(_) => {
@@ -748,6 +788,13 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             "{}: disconnected from {addr}: {ended:?}",
             shared.config.name
         );
+        if handover.is_some() {
+            // To the rest of the receiver this is a connection that ended
+            // and one that starts: the last frame is held meanwhile. The
+            // status line goes from this connection to the next.
+            quick_until = Some(Instant::now() + QUICK_RETRY_FOR);
+            continue;
+        }
         // A pairing failure repeats until the user changes the code, which
         // restarts the receiver; retry slowly so the sender's log stays quiet.
         // A connection that streamed for a while is retried at once and
@@ -789,6 +836,22 @@ struct Route {
     addr: SocketAddr,
     link: Link,
     blocked_cable: Option<SocketAddr>,
+    /// The link of the path it took over from, which went quiet.
+    failed_over: Option<Link>,
+}
+
+/// How a session's connection starts: connected, or through its
+/// handshake already (a path that answered while the last one was quiet).
+enum Opening {
+    Connected(TcpStream),
+    Handshaken(Box<Handshaken>),
+}
+
+/// A path that answered while the connection in use was quiet, through
+/// its handshake: the session that follows runs over it.
+struct Handover {
+    conn: Handshaken,
+    route: Route,
 }
 
 /// One connected path to the sender.
@@ -977,88 +1040,164 @@ fn resolve(shared: &Shared) -> Vec<SocketAddr> {
     }
 }
 
+/// The addresses of `addrs` this receiver can connect to: with "Connect
+/// From" set, those of its address family.
+fn reachable(shared: &Shared, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs
+        .into_iter()
+        .filter(|addr| {
+            shared
+                .config
+                .bind
+                .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
+        })
+        .collect()
+}
+
 fn session(
     shared: &Arc<Shared>,
-    stream: TcpStream,
+    opening: Opening,
     route: Route,
     generation: u64,
     decoders: &Decoders,
     report: &mut impl FnMut(Status),
-) -> Result<(), Ended> {
-    let addr = route.addr;
+) -> Result<Option<Handover>, Ended> {
+    let conn = match opening {
+        Opening::Connected(stream) => {
+            *lock(&shared.socket) = Some(stream.try_clone()?);
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            handshake(&Asks::of(&shared.config), stream)?
+        }
+        Opening::Handshaken(conn) => {
+            *lock(&shared.socket) = Some(conn.socket.try_clone()?);
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            *conn
+        }
+    };
+    stream(shared, conn, route, generation, decoders, report)
+}
+
+/// What this receiver says and asks for in a handshake: plain data, so a
+/// path can be tried on a thread that holds nothing of the receiver's.
+#[derive(Clone)]
+struct Asks {
+    hello: Hello,
+    pairing: Option<PairingCode>,
+    subscribe: Subscribe,
+}
+
+impl Asks {
+    fn of(config: &ReceiverConfig) -> Asks {
+        Asks {
+            hello: Hello {
+                protocol: PROTOCOL_VERSION,
+                plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
+                id: config.id.clone(),
+                name: config.name.clone(),
+                codecs: if config.video {
+                    decodable()
+                } else {
+                    // Every codec a sender may send, so it admits an
+                    // audio-only receiver whatever it sends; video is never
+                    // decoded.
+                    vec![Codec::Hevc, Codec::H264, Codec::Jpeg]
+                },
+                auth: if config.pairing.is_some() {
+                    Auth::Paired
+                } else {
+                    Auth::Open
+                },
+            },
+            pairing: config.pairing,
+            subscribe: Subscribe {
+                video: config.video,
+                tracks: config.audio.subscription(),
+            },
+        }
+    }
+}
+
+/// A connection through its handshake and first clock exchange, ready to
+/// stream.
+struct Handshaken {
+    socket: TcpStream,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    liveness: Arc<Liveness>,
+    sender: Hello,
+    encrypted: bool,
+    /// The first clock exchange, timed when its Pong was read.
+    first: Exchange,
+    /// The latest StreamInfo read before that Pong.
+    info: Option<StreamInfo>,
+}
+
+/// Hello, pairing, subscription and one clock exchange. It changes nothing
+/// of the receiver's, so a path can be tried this far beside a session
+/// that is streaming.
+fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     crate::util::keepalive(&stream)?;
-    *lock(&shared.socket) = Some(stream.try_clone()?);
-    if shared.stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
     let mut socket = stream;
-    let ours = Hello {
-        protocol: PROTOCOL_VERSION,
-        plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
-        id: shared.config.id.clone(),
-        name: shared.config.name.clone(),
-        codecs: if shared.config.video {
-            decodable()
-        } else {
-            // Every codec a sender may send, so it admits an audio-only
-            // receiver whatever it sends; video is never decoded.
-            vec![Codec::Hevc, Codec::H264, Codec::Jpeg]
-        },
-        auth: if shared.config.pairing.is_some() {
-            Auth::Paired
-        } else {
-            Auth::Open
-        },
-    };
+    let ours = &asks.hello;
     proto::write_message(&mut socket, &Message::Hello(ours.clone()))?;
     let sender = match proto::read_message(&mut socket).map_err(read_error)? {
         Some(Message::Hello(hello)) if hello.protocol == PROTOCOL_VERSION => hello,
         Some(Message::Hello(hello)) => {
-            return Err(Ended(Status::Disconnected(format!(
+            return Err(ended(Status::Disconnected(format!(
                 "sender speaks protocol {} (we speak {PROTOCOL_VERSION})",
                 hello.protocol
             ))));
         }
         Some(Message::Bye(bye)) => {
-            return Err(Ended(Status::Disconnected(format!(
+            return Err(ended(Status::Disconnected(format!(
                 "sender refused: {:?}",
                 bye.reason
             ))));
         }
         _ => {
-            return Err(Ended(Status::Disconnected(
+            return Err(ended(Status::Disconnected(
                 "sender did not answer with Hello".into(),
             )));
         }
     };
-    *lock(&shared.clock) = sender_clock(&sender.id);
     let encrypted = sender.auth == Auth::Paired;
+    let liveness = Arc::new(Liveness::default());
+    let watched = |socket: &TcpStream| -> io::Result<Watched<TcpStream>> {
+        Ok(Watched {
+            inner: socket.try_clone()?,
+            liveness: liveness.clone(),
+        })
+    };
     let (mut reader, mut writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match (
-        &shared.config.pairing,
+        &asks.pairing,
         encrypted,
     ) {
         (None, true) => {
-            return Err(Ended(Status::PairingRequired {
+            return Err(ended(Status::PairingRequired {
                 sender: sender.name,
                 rejected: false,
             }));
         }
         (Some(_), false) => {
-            return Err(Ended(Status::Disconnected(
+            return Err(ended(Status::Disconnected(
                     "the sender is unencrypted (Open mode) but this source has a pairing code. Clear the code to accept it"
                         .into(),
                 )));
         }
-        (None, false) => (Box::new(socket.try_clone()?), Box::new(socket.try_clone()?)),
+        (None, false) => (Box::new(watched(&socket)?), Box::new(socket.try_clone()?)),
         (Some(code), true) => {
-            let prologue = crate::util::prologue(&ours, &sender);
+            let prologue = crate::util::prologue(ours, &sender);
             let session = match Session::initiate(&mut socket, code, &prologue) {
                 Ok(session) => session,
                 Err(HandshakeError::Rejected) => {
-                    return Err(Ended(Status::PairingRequired {
+                    return Err(ended(Status::PairingRequired {
                         sender: sender.name,
                         rejected: true,
                     }));
@@ -1066,7 +1205,7 @@ fn session(
                 Err(HandshakeError::Io(e)) => return Err(e.into()),
             };
             (
-                Box::new(session.reader(socket.try_clone()?)),
+                Box::new(session.reader(watched(&socket)?)),
                 Box::new(session.writer(socket.try_clone()?)),
             )
         }
@@ -1074,29 +1213,68 @@ fn session(
     // What this receiver wants, before the Ping that registers it with the
     // sender, so nothing else is ever queued for it. Only when it wants less
     // than everything, and only to a sender that understands.
-    let subscribe = Subscribe {
-        video: shared.config.video,
-        tracks: shared.config.audio.subscription(),
-    };
-    let subscribed = sender.codecs.contains(&Codec::Subscribe);
-    let reports = sender.codecs.contains(&Codec::Reports);
-    if subscribed && (!subscribe.video || subscribe.tracks != ALL_TRACKS) {
+    let subscribe = asks.subscribe;
+    if sender.codecs.contains(&Codec::Subscribe)
+        && (!subscribe.video || subscribe.tracks != ALL_TRACKS)
+    {
         proto::write_message(&mut writer, &Message::Subscribe(subscribe))?;
     }
     // One clock exchange before any media, so every timestamp handed to
     // OBS is mapped (docs/DESIGN.md §7). Media read meanwhile is dropped.
     proto::write_message(&mut writer, &Message::Ping(Ping { t1: clock::now() }))?;
-    loop {
+    let mut info = None;
+    let first = loop {
         match proto::read_message(&mut reader).map_err(read_error)? {
-            Some(Message::Pong(pong)) => {
-                record_first_pong(shared, pong);
-                break;
-            }
-            Some(Message::StreamInfo(info)) => shared.set_stream_info(info),
+            Some(Message::Pong(pong)) => break exchange(pong),
+            Some(Message::StreamInfo(latest)) => info = Some(latest),
             Some(_) => {}
-            None => return Ok(()),
+            None => {
+                return Err(ended(Status::Disconnected(
+                    "sender closed the connection".into(),
+                )));
+            }
         }
+    };
+    Ok(Handshaken {
+        socket,
+        reader,
+        writer,
+        liveness,
+        sender,
+        encrypted,
+        first,
+        info,
+    })
+}
+
+/// Streams over a connection until it ends. Returns the path to go on
+/// over if its watcher found one that answered while this one was quiet.
+fn stream(
+    shared: &Arc<Shared>,
+    conn: Handshaken,
+    route: Route,
+    generation: u64,
+    decoders: &Decoders,
+    report: &mut impl FnMut(Status),
+) -> Result<Option<Handover>, Ended> {
+    let Handshaken {
+        socket,
+        mut reader,
+        mut writer,
+        liveness,
+        sender,
+        encrypted,
+        first,
+        info,
+    } = conn;
+    let addr = route.addr;
+    *lock(&shared.clock) = sender_clock(&sender.id);
+    if let Some(info) = info {
+        shared.set_stream_info(info);
     }
+    record_first_exchange(shared, first);
+    let subscribed = sender.codecs.contains(&Codec::Subscribe);
+    let reports = sender.codecs.contains(&Codec::Reports);
     // The sender answers a ping every PING_INTERVAL ahead of its media, so
     // silence this long means it hung with the connection still open:
     // end it and reconnect rather than show "Connected" forever.
@@ -1118,6 +1296,7 @@ fn session(
         // Senders before the capability may lack video too; they are
         // waited for.
         sends_video: !sender.codecs.contains(&Codec::NoVideo),
+        failed_over: route.failed_over,
     });
 
     let session_done = Arc::new(AtomicBool::new(false));
@@ -1126,20 +1305,24 @@ fn session(
     let pinger = {
         let done = session_done.clone();
         let shared = shared.clone();
+        let liveness = liveness.clone();
         spawn("teleport-ping", move || {
             while !done.load(Ordering::Acquire) {
-                sleep_unless(&done, PING_INTERVAL);
+                // A probe for the watcher is a ping alone.
+                let probe = liveness.wait_to_ping(&done, PING_INTERVAL);
                 if shared.keyframe_wanted.swap(false, Ordering::Relaxed)
                     && proto::write_message(&mut writer, &Message::KeyframeRequest).is_err()
                 {
                     return;
                 }
-                let ping = Message::Ping(Ping { t1: clock::now() });
+                let t1 = clock::now();
+                liveness.ping_sent(t1);
+                let ping = Message::Ping(Ping { t1 });
                 if done.load(Ordering::Acquire) || proto::write_message(&mut writer, &ping).is_err()
                 {
                     return;
                 }
-                if reports {
+                if reports && !probe {
                     let report = lock(&shared.stats).report(clock::now());
                     if proto::write_message(&mut writer, &Message::ReceiverReport(report)).is_err()
                     {
@@ -1149,11 +1332,379 @@ fn session(
             }
         })?
     };
-    let result = read_media(shared, &mut reader, generation, decoders);
+    let moved = Arc::new(Mutex::new(None));
+    let watcher = match socket.try_clone() {
+        Ok(clone) => {
+            let watch = Watch {
+                shared: shared.clone(),
+                liveness: liveness.clone(),
+                done: session_done.clone(),
+                addr,
+                link: route.link,
+                socket: clone,
+                moved: moved.clone(),
+            };
+            spawn("teleport-watch", move || {
+                // A panic costs the failover of this connection, not the
+                // connection (docs/DESIGN.md D7).
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_path(&watch)))
+                    .is_err()
+                {
+                    log::error!(
+                        "{}: the path watcher stopped after a panic",
+                        watch.shared.config.name
+                    );
+                }
+            })
+            .inspect_err(|e| log::warn!("{}: cannot watch the path: {e}", shared.config.name))
+            .ok()
+        }
+        Err(_) => None,
+    };
+    let result = read_media(shared, &mut reader, generation, decoders, &liveness);
     session_done.store(true, Ordering::Release);
     let _ = socket.shutdown(Shutdown::Both);
     let _ = pinger.join();
-    Ok(result?)
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+    if let Some(next) = lock(&moved).take() {
+        return Ok(Some(next));
+    }
+    result?;
+    Ok(None)
+}
+
+/// Whether a streaming connection has gone quiet, from what its reader and
+/// pinger note, for its watcher.
+#[derive(Default)]
+struct Liveness {
+    /// Since when (local clock) the reader waits in a read that has not
+    /// returned; 0 while it is not waiting.
+    waiting_since: AtomicU64,
+    /// When video or audio last arrived (local clock).
+    media_ns: AtomicU64,
+    /// When the pings not answered yet were sent, oldest first.
+    pings: Mutex<VecDeque<u64>>,
+    /// The watcher wants a ping now; the pinger waits on `probed`.
+    probe: Mutex<bool>,
+    probed: Condvar,
+}
+
+/// Unanswered pings kept: the oldest is the one that counts.
+const MAX_UNANSWERED: usize = 32;
+
+impl Liveness {
+    fn media(&self, now: u64) {
+        self.media_ns.store(now, Ordering::Relaxed);
+    }
+
+    fn ping_sent(&self, t1: u64) {
+        let mut pings = lock(&self.pings);
+        if pings.len() < MAX_UNANSWERED {
+            pings.push_back(t1);
+        }
+    }
+
+    /// The pong for the ping sent at `t1` arrived; it answers every ping
+    /// before it too.
+    fn ponged(&self, t1: u64) {
+        lock(&self.pings).retain(|&sent| sent > t1);
+    }
+
+    /// Waits until the next ping is due: `interval` from now, or sooner if
+    /// the watcher asks for one. Returns early once `done`. Whether it was
+    /// asked.
+    fn wait_to_ping(&self, done: &AtomicBool, interval: Duration) -> bool {
+        let deadline = Instant::now() + interval;
+        let mut asked = lock(&self.probe);
+        loop {
+            if std::mem::take(&mut *asked) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline || done.load(Ordering::Acquire) {
+                return false;
+            }
+            // `done` is not signalled here: look again every 50 ms.
+            asked = self
+                .probed
+                .wait_timeout(asked, (deadline - now).min(Duration::from_millis(50)))
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+        }
+    }
+
+    /// Asks for a ping now if the connection has carried media lately, has
+    /// had nothing for [`PROBE_AFTER`], and has no ping out: so a path that
+    /// died is known to have before [`FAILOVER_QUIET`], whenever the
+    /// regular ping falls.
+    fn probe_if_quiet(&self, now: u64) {
+        let since = self.waiting_since.load(Ordering::Acquire);
+        let media = self.media_ns.load(Ordering::Relaxed);
+        if since == 0
+            || now.saturating_sub(since) < PROBE_AFTER.as_nanos() as u64
+            || now.saturating_sub(media) > MEDIA_RECENT.as_nanos() as u64
+            || !lock(&self.pings).is_empty()
+        {
+            return;
+        }
+        *lock(&self.probe) = true;
+        self.probed.notify_all();
+    }
+
+    /// How long the connection has been quiet at `now`: how long its
+    /// reader has waited with nothing arriving, once a ping has gone
+    /// unanswered for [`PONG_LATE`]; zero before. Time the reader spends
+    /// elsewhere (waiting for a decoder) is not quiet: whatever arrived
+    /// meanwhile is read at once when it reads again.
+    fn quiet(&self, now: u64) -> Duration {
+        let since = self.waiting_since.load(Ordering::Acquire);
+        let overdue = lock(&self.pings)
+            .front()
+            .is_some_and(|&sent| now.saturating_sub(sent) >= PONG_LATE.as_nanos() as u64);
+        if since == 0 || !overdue {
+            return Duration::ZERO;
+        }
+        Duration::from_nanos(now.saturating_sub(since))
+    }
+}
+
+/// The socket as a session reads it, noting in its [`Liveness`] while a
+/// read waits. Below any decryption, so every byte counts.
+struct Watched<R> {
+    inner: R,
+    liveness: Arc<Liveness>,
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.liveness
+            .waiting_since
+            .store(clock::now().max(1), Ordering::Release);
+        let read = self.inner.read(buf);
+        self.liveness.waiting_since.store(0, Ordering::Release);
+        read
+    }
+}
+
+/// What the watcher of a streaming connection works with.
+struct Watch {
+    shared: Arc<Shared>,
+    liveness: Arc<Liveness>,
+    /// Set when the session ends.
+    done: Arc<AtomicBool>,
+    addr: SocketAddr,
+    link: Link,
+    /// The connection's socket, shut down to end the session when another
+    /// path takes over.
+    socket: TcpStream,
+    /// Where the path that takes over goes.
+    moved: Arc<Mutex<Option<Handover>>>,
+}
+
+/// Watches a streaming connection (docs/DESIGN.md §5). Once it has been
+/// quiet for [`FAILOVER_QUIET`], tries the sender's other addresses beside
+/// it, each through its handshake. The first through while this
+/// connection is still quiet takes over: it goes to `moved` and this
+/// connection is shut down, which ends its session. If this connection
+/// delivers again first, the tries are dropped with whatever they
+/// connected. A sender with no other address is left to
+/// [`SILENCE_TIMEOUT`], as before.
+fn watch_path(w: &Watch) {
+    let name = &w.shared.config.name;
+    let mut trying: Option<Attempt> = None;
+    let mut next_try = Instant::now();
+    // Whether this quiet spell was logged.
+    let mut told = false;
+    let mut asks = None;
+    while !w.done.load(Ordering::Acquire) {
+        let tried = match &trying {
+            Some(attempt) => attempt.next(WATCH_TICK),
+            None => {
+                sleep_unless(&w.done, WATCH_TICK);
+                Tried::Waiting
+            }
+        };
+        let now = clock::now();
+        w.liveness.probe_if_quiet(now);
+        let quiet = w.liveness.quiet(now);
+        if quiet < FAILOVER_QUIET {
+            if trying.take().is_some() {
+                log::info!(
+                    "{name}: {} delivers again; stopped trying other paths",
+                    w.addr
+                );
+            }
+            told = false;
+            continue;
+        }
+        match tried {
+            Tried::Waiting => {}
+            Tried::Failed => {
+                trying = None;
+                log::info!("{name}: no other path to the sender answered");
+            }
+            Tried::Answered(answer) => {
+                if w.done.load(Ordering::Acquire) {
+                    return;
+                }
+                log::info!(
+                    "{name}: nothing from {} ({}) for {} ms; moving to {} ({})",
+                    w.addr,
+                    describe_link(w.link),
+                    quiet.as_millis(),
+                    answer.addr,
+                    describe_link(answer.link)
+                );
+                *lock(&w.moved) = Some(Handover {
+                    conn: answer.conn,
+                    route: Route {
+                        addr: answer.addr,
+                        link: answer.link,
+                        blocked_cable: None,
+                        failed_over: Some(w.link),
+                    },
+                });
+                let _ = w.socket.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+        if trying.is_none() && Instant::now() >= next_try {
+            next_try = Instant::now() + FAILOVER_RETRY;
+            let others: Vec<SocketAddr> = reachable(&w.shared, resolve(&w.shared))
+                .into_iter()
+                .filter(|addr| *addr != w.addr)
+                .collect();
+            if others.is_empty() {
+                continue;
+            }
+            if !told {
+                told = true;
+                log::info!(
+                    "{name}: nothing from {} for {} ms; trying the sender's other {} address(es)",
+                    w.addr,
+                    quiet.as_millis(),
+                    others.len()
+                );
+            }
+            let asks = asks.get_or_insert_with(|| Asks::of(&w.shared.config));
+            trying = Some(Attempt::start(asks, &others, w.shared.config.bind));
+        }
+    }
+}
+
+/// The sender's other addresses being tried beside a quiet connection:
+/// each connects and runs the handshake on a thread of its own, and the
+/// first through is taken (any path beats a dead one, so there is no
+/// [`RACE_GRACE`]). Dropping it ends the tries: the sockets that connected
+/// are shut down, so a handshake waiting on one returns at once.
+struct Attempt {
+    answers: Rx<Answer>,
+    cancel: Arc<AtomicBool>,
+    /// Each try's socket once connected, by candidate.
+    sockets: Arc<Mutex<Vec<Option<TcpStream>>>>,
+}
+
+/// A path that answered, through its handshake.
+struct Answer {
+    index: usize,
+    addr: SocketAddr,
+    link: Link,
+    conn: Handshaken,
+}
+
+enum Tried {
+    Waiting,
+    /// Every path failed.
+    Failed,
+    Answered(Box<Answer>),
+}
+
+impl Attempt {
+    fn start(asks: &Asks, candidates: &[SocketAddr], bind: Option<IpAddr>) -> Attempt {
+        let (tx, answers) = bounded(candidates.len().max(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(Mutex::new(
+            (0..candidates.len()).map(|_| None).collect::<Vec<_>>(),
+        ));
+        for (index, &addr) in candidates.iter().enumerate() {
+            let (tx, cancel, sockets, asks) =
+                (tx.clone(), cancel.clone(), sockets.clone(), asks.clone());
+            // As in `race`, a try holds nothing of the receiver's and ends
+            // within CONNECT_TIMEOUT of being dropped, so it is not joined.
+            // It does not log: it may outlive the receiver by that much.
+            let spawned = spawn("teleport-try", move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(answer) = try_path(index, addr, bind, &asks, &cancel, &sockets) {
+                        let _ = tx.send(answer);
+                    }
+                }));
+            });
+            if let Err(e) = spawned {
+                log::warn!("cannot try {addr}: {e}");
+            }
+        }
+        Attempt {
+            answers,
+            cancel,
+            sockets,
+        }
+    }
+
+    /// Waits up to `wait` for a path to answer.
+    fn next(&self, wait: Duration) -> Tried {
+        match self.answers.recv_timeout(wait) {
+            Ok(answer) => {
+                // Taken: no longer this attempt's to shut down.
+                if let Some(socket) = lock(&self.sockets).get_mut(answer.index) {
+                    socket.take();
+                }
+                Tried::Answered(Box::new(answer))
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Tried::Waiting,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Tried::Failed,
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        for socket in lock(&self.sockets).iter().flatten() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Connects to `addr` and runs the handshake, unless cancelled meanwhile.
+fn try_path(
+    index: usize,
+    addr: SocketAddr,
+    bind: Option<IpAddr>,
+    asks: &Asks,
+    cancel: &AtomicBool,
+    sockets: &Mutex<Vec<Option<TcpStream>>>,
+) -> Option<Answer> {
+    let stream = connect(addr, bind).ok()?;
+    let link = stream
+        .local_addr()
+        .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
+    {
+        // Under the lock the canceller shuts sockets down with: either this
+        // one is shut down with them, or it sees the cancel.
+        let mut sockets = lock(sockets);
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        *sockets.get_mut(index)? = Some(stream.try_clone().ok()?);
+    }
+    let conn = handshake(asks, stream).ok()?;
+    Some(Answer {
+        index,
+        addr,
+        link,
+        conn,
+    })
 }
 
 /// One clock estimate per sender id in this process, shared by every
@@ -1198,8 +1749,7 @@ fn exchange(pong: Pong) -> Exchange {
 /// The session's first exchange: if it puts the sender's clock elsewhere
 /// than the shared estimate does, that estimate is of an older clock and
 /// starts over.
-fn record_first_pong(shared: &Shared, pong: Pong) {
-    let exchange = exchange(pong);
+fn record_first_exchange(shared: &Shared, exchange: Exchange) {
     {
         let estimate = lock(&shared.clock).clone();
         let mut estimate = lock(&estimate);
@@ -1236,9 +1786,10 @@ fn read_media(
     stream: &mut dyn Read,
     generation: u64,
     decoders: &Decoders,
+    liveness: &Liveness,
 ) -> io::Result<()> {
     let mut parts = Parts::new(shared, generation);
-    let result = read_messages(shared, stream, generation, decoders, &mut parts);
+    let result = read_messages(shared, stream, generation, decoders, &mut parts, liveness);
     parts.finish(shared);
     result
 }
@@ -1249,6 +1800,7 @@ fn read_messages(
     generation: u64,
     decoders: &Decoders,
     parts: &mut Parts,
+    liveness: &Liveness,
 ) -> io::Result<()> {
     let mut last_log = clock::now();
     // H.264/HEVC after a drop: later frames reference the dropped one, so
@@ -1263,6 +1815,12 @@ fn read_messages(
             Some(message) => message,
             None => return Ok(()),
         };
+        if matches!(
+            message,
+            Message::Video(_) | Message::VideoPart(_) | Message::Audio(_)
+        ) {
+            liveness.media(clock::now());
+        }
         match message {
             Message::StreamInfo(info) => {
                 shared.set_stream_info(info);
@@ -1360,7 +1918,10 @@ fn read_messages(
                     });
                 }
             }
-            Message::Pong(pong) => record_pong(shared, pong),
+            Message::Pong(pong) => {
+                liveness.ponged(pong.t1);
+                record_pong(shared, pong);
+            }
             Message::SenderStats(stats) => lock(&shared.stats).sender = Some(stats),
             Message::Bye(bye) => {
                 return Err(io::Error::other(format!("sender left: {:?}", bye.reason)));

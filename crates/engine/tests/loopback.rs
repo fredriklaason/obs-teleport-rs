@@ -1,8 +1,10 @@
 //! Sender → TCP on localhost → receiver, with a recording sink in place of OBS.
 
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use engine::media::{FrameRef, PixelFormat, Plane};
@@ -2026,4 +2028,321 @@ fn only_plays_its_track_or_nothing_while_track_falls_back() {
     assert_eq!(Track(2).playing(0b011), Some(0));
     assert_eq!(NoAudio.playing(0b011), None);
     assert_eq!(Only(7).playing(0xff), None);
+}
+
+// ---- another path when the one in use goes silent (docs/plans/lossy-links.md, phase 1) ----
+
+/// A TCP relay that can go silent in both directions without closing
+/// anything, as a path does when its cable is pulled: one path to a sender.
+struct Path {
+    addr: SocketAddr,
+    silent: Arc<AtomicBool>,
+    accepted: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+    threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl Path {
+    fn to(upstream: SocketAddr) -> Path {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let silent = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let accept = {
+            let (silent, accepted, stop, sockets, threads) = (
+                silent.clone(),
+                accepted.clone(),
+                stop.clone(),
+                sockets.clone(),
+                threads.clone(),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((client, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    client.set_nonblocking(false).unwrap();
+                    let Ok(server) = TcpStream::connect(upstream) else {
+                        continue;
+                    };
+                    accepted.fetch_add(1, Ordering::AcqRel);
+                    let mut list = sockets.lock().unwrap();
+                    list.push(client.try_clone().unwrap());
+                    list.push(server.try_clone().unwrap());
+                    for (from, to) in [
+                        (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server.try_clone().unwrap(), client.try_clone().unwrap()),
+                    ] {
+                        let (silent, stop) = (silent.clone(), stop.clone());
+                        threads
+                            .lock()
+                            .unwrap()
+                            .push(std::thread::spawn(move || relay(from, to, &silent, &stop)));
+                    }
+                }
+            })
+        };
+        Path {
+            addr,
+            silent,
+            accepted,
+            stop,
+            sockets,
+            threads,
+            accept: Some(accept),
+        }
+    }
+
+    fn set_silent(&self, silent: bool) {
+        self.silent.store(silent, Ordering::Release);
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Acquire)
+    }
+}
+
+/// Copies `from` to `to`, holding what it read while the path is silent.
+fn relay(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, stop: &AtomicBool) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        while silent.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        for socket in self.sockets.lock().unwrap().iter() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        for thread in self.threads.lock().unwrap().drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A receiver of the sender announced as `id`, which it last reached at
+/// `remembered`.
+fn path_receiver(
+    discovery: &Arc<Discovery>,
+    id: &str,
+    remembered: SocketAddr,
+    sink: Arc<Recorder>,
+) -> Receiver {
+    Receiver::start(
+        ReceiverConfig {
+            id: format!("receiver-{id}"),
+            name: format!("receiver {id}"),
+            target: Target::Discovered {
+                id: id.into(),
+                remembered: Some(remembered),
+            },
+            bind: None,
+            pairing: None,
+            video: true,
+            audio: engine::AudioWanted::Track(AUDIO_TRACK),
+            hold: HOLD,
+        },
+        sink,
+        discovery.clone(),
+    )
+    .expect("receiver starts")
+}
+
+/// Announces the sender at `port` under `id` on every interface and waits
+/// until discovery has it: the sender's other addresses.
+fn announce_other_paths(discovery: &Discovery, id: &str, port: u16) -> engine::Announcer {
+    let announcer = discovery
+        .announce(
+            &proto::announce::Announce {
+                id: id.into(),
+                name: id.into(),
+                protocol: proto::PROTOCOL_VERSION,
+                auth: proto::announce::Auth::Open,
+                codecs: vec![Codec::Jpeg],
+                has_audio: true,
+                has_video: true,
+                version: "test".into(),
+            },
+            port,
+            None,
+        )
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while discovery.find(id).is_none_or(|p| p.addresses.is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "discovery never found the announcement"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    announcer
+}
+
+fn connections(events: &[Event]) -> Vec<Status> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Status(status @ Status::Connected { .. }) => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Pushes a frame every 16 ms, stamped with the time, until `stop`.
+fn push_frames(sender: &Sender, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        push_frame(sender, 100, engine::clock::now());
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// Waits until a frame captured at or after `since_ns` is shown.
+fn wait_for_frame_since(sink: &Recorder, since_ns: u64) -> Vec<Event> {
+    sink.wait_for("a frame captured since", |e| {
+        Recorder::videos(e).iter().any(|&(t, _)| t >= since_ns)
+    })
+}
+
+#[test]
+fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "failover");
+    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    // Discovery does not know the sender's other addresses yet, so the
+    // receiver connects over the remembered one, which can go silent.
+    let id = "failover-paths";
+    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| push_frames(&sender, &stop));
+        wait_for_frame_since(&sink, engine::clock::now());
+
+        let silent_at = Instant::now();
+        let silent_ns = engine::clock::now();
+        wired.set_silent(true);
+        let events = wait_for_frame_since(&sink, silent_ns);
+        let frozen = silent_at.elapsed();
+        eprintln!("frames again {frozen:?} after the path went silent");
+        // Quiet for 500 ms, then a handshake on the other path. In OBS the
+        // pacer then waits 1 s more for the new connection: the plan's
+        // bound is 2 s in all.
+        assert!(
+            frozen < Duration::from_millis(1000),
+            "frozen for {frozen:?}"
+        );
+        assert_eq!(clears(&events), 0, "blanked: {events:?}");
+        assert!(!disconnected(&events), "{events:?}");
+        let connected = connections(&events);
+        assert_eq!(connected.len(), 2, "{connected:?}");
+        let Status::Connected {
+            addr, failed_over, ..
+        } = &connected[1]
+        else {
+            unreachable!()
+        };
+        assert_ne!(*addr, wired.addr);
+        assert!(failed_over.is_some(), "{:?}", connected[1]);
+        assert_eq!(wired.accepted(), 1, "the silent path was tried again");
+
+        // The sender served the new connection at once; the old one ends
+        // once its path carries the receiver's close.
+        wired.set_silent(false);
+        let deadline = Instant::now() + WAIT;
+        while sender.receiver_count() != 1 {
+            assert!(Instant::now() < deadline, "the old connection never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    drop(receiver);
+}
+
+#[test]
+fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "one path");
+    let only = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let receiver = path_receiver(&discovery, "one-path-only", only.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| push_frames(&sender, &stop));
+        wait_for_frame_since(&sink, engine::clock::now());
+        // Well past the point where another path would be tried, well
+        // within the 5 s after which the connection is given up.
+        only.set_silent(true);
+        std::thread::sleep(Duration::from_millis(1500));
+        let back_ns = engine::clock::now();
+        only.set_silent(false);
+        let events = wait_for_frame_since(&sink, back_ns);
+        stop.store(true, Ordering::Release);
+        assert_eq!(connections(&events).len(), 1, "{events:?}");
+        assert!(!disconnected(&events), "{events:?}");
+        assert_eq!(only.accepted(), 1);
+    });
+    drop(receiver);
+}
+
+#[test]
+fn a_path_quiet_for_a_moment_is_kept() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "quiet");
+    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let id = "quiet-paths";
+    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+
+    // No video for 1.5 s, as while a sender restarts its encoder: pongs
+    // still arrive.
+    push_frame(&sender, 100, engine::clock::now());
+    sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty());
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| push_frames(&sender, &stop));
+        wait_for_frame_since(&sink, engine::clock::now());
+        // A path that stops for less than the failover wait.
+        wired.set_silent(true);
+        std::thread::sleep(Duration::from_millis(300));
+        let back_ns = engine::clock::now();
+        wired.set_silent(false);
+        let events = wait_for_frame_since(&sink, back_ns);
+        stop.store(true, Ordering::Release);
+        assert_eq!(connections(&events).len(), 1, "{events:?}");
+        assert!(!disconnected(&events), "{events:?}");
+    });
+    assert_eq!(wired.accepted(), 1);
+    assert_eq!(sender.receiver_count(), 1);
+    drop(receiver);
 }
