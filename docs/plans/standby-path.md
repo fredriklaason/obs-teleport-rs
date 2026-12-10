@@ -76,7 +76,11 @@ are in. It differs from the plan here:
   it. The sender now counts a queue that backed up, or video dropped for
   a receiver, only once that receiver is heard from after it (pings come
   every 500 ms); over a dead path nothing comes. Quality stayed at 90 in
-  5 of 5 runs. No wire change. Real congestion still counts, a ping later
+  5 of 5 runs. Only a message counts as heard: at first the read that
+  returns when the connection ends counted too, and when the governor
+  looked between that and the connection's removal it took one step, to
+  86 (once in CI; 3 of 3 runs with the removal held back 200 ms, none
+  of 3 since). No wire change. Real congestion still counts, a ping later
   at most: `cargo harness --rate --check` afterwards dropped nothing in
   the halved step, held 82 to 90 (mean 84.6) with p95 latency 39 ms, and
   was back at 90 3 s after the link recovered, as before.
