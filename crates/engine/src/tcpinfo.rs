@@ -1,7 +1,7 @@
 //! What the OS's TCP stack counts for one connection: segments sent again,
 //! retransmission timeouts and the smoothed round trip
-//! (docs/plans/lossy-links.md, phase 0). Each side's minute log line
-//! carries them, so logs from real Wi-Fi show how often TCP resends.
+//! (docs/DESIGN.md §7, "Field log"). Each side's minute log line carries
+//! them, so a log from a stream over Wi-Fi shows how often TCP resends.
 //!
 //! Every number is optional: each OS reports a different set, and a call
 //! that fails reports none. Only `std` and the OS bindings are used here,
