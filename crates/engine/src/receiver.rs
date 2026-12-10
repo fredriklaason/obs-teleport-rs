@@ -891,6 +891,11 @@ fn describe_link(link: Link) -> String {
 /// link-local address on a wired local interface that has only link-local
 /// addresses: a direct cable, which Windows calls an unidentified, public
 /// network and firewalls. `None` if there is no such candidate.
+///
+/// On a Windows receiver a refusal also reads as a timeout (Windows
+/// retries a refused connect for longer than [`CONNECT_TIMEOUT`]), so a
+/// sender older than 1.3.0, which listens on IPv4 only, can look blocked
+/// at its IPv6 link-local address.
 fn blocked_cable(failed: &[(SocketAddr, io::ErrorKind)]) -> Option<SocketAddr> {
     let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
     failed
@@ -1946,7 +1951,18 @@ mod race_tests {
         let best = raced.best.expect("a path");
         assert_eq!(best.addr, live);
         assert_eq!(best.link.medium, Medium::Virtual);
-        assert_eq!(raced.failed, [(refused, io::ErrorKind::ConnectionRefused)]);
+        // Windows retries a refused connect for about a second, so there
+        // it is still pending when the race is decided.
+        assert_eq!(raced.failed.len(), 1, "{:?}", raced.failed);
+        assert_eq!(raced.failed[0].0, refused);
+        assert!(
+            matches!(
+                raced.failed[0].1,
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+            ),
+            "{:?}",
+            raced.failed
+        );
         assert!(
             started.elapsed() < CONNECT_TIMEOUT,
             "{:?}",
