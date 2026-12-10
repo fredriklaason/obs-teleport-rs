@@ -70,6 +70,13 @@
   so a flood of announcements cannot make a receiver start a thread per
   address at every connection attempt. A panic while reading one
   announcement skips it instead of freezing the Stream list.
+- A sender whose video is stamped apart from the audio beside it (a
+  source whose clock restarted) queues at most 500 ms of video for a
+  receiver that falls behind, as it does for any other. The limit was
+  measured from the oldest queued message, which is an audio packet as
+  often as a frame: video stamped before that packet was never over it.
+  BGRA 1080p60 stamped 16.5 s behind its audio, over a link slowed to
+  30 % for 2.8 s, queued 235 MiB; it now queues 65.
 
 ## 1.4.2 (2026-12-10)
 
