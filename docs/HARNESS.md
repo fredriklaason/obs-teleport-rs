@@ -17,6 +17,7 @@ cargo harness --soak 8h --link 940              # one scenario for hours (see "L
 cargo harness --soak 2h --fast --cpu 50         # hours of frames in less time, half the CPU
 cargo harness --chaos 20m --seed 7              # faults every few seconds (see "Long runs")
 cargo harness --sync 60s --link 250             # audio-only receiver in sync with video (below)
+cargo harness --rate                            # adaptive JPEG quality against a link that halves (below)
 ```
 
 The report goes to `harness-report/` (gitignored):
@@ -316,6 +317,19 @@ more than 1 ms apart by the two, or more than 1 ms from its capture time
 case one clock estimate per connection got 24 ms wrong, and one estimate
 per sender gets right (docs/DESIGN.md §7). Writes `summary.md` and
 `report.json`.
+
+### `--rate`
+
+`cargo harness --rate` streams one JPEG scenario (default
+`game-1440p60`) through the `--link` relay (default 940 Mbit/s) twice:
+at fixed quality, then with the sender's "Lower Quality When the Network
+Is Busy" on. Each run has the full rate for 15 s, half of it for 30 s
+(less than quality 90 needs), then the full rate for 40 s. It fails (with
+`--check`) if the fixed run drops nothing in the step (the step tested
+nothing), if the adapting run drops a frame after the step's first 5 s,
+or if its quality is not back at the ceiling within 30 s of the link
+recovering. `summary.md` has drops, latency and quality per phase;
+`report.json` has every second, with the receiver's link estimate.
 
 Counter wraparound: the engine has no sequence number on the wire.
 Timestamps are u64 nanoseconds (584 years); connection generations, frame

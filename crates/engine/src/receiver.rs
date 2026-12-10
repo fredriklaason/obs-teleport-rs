@@ -372,8 +372,6 @@ impl Shared {
         }
     }
 
-    /// A sender timestamp on the local clock. Media is only read once the
-    /// first Pong gave an estimate, so this is `None` only between sessions.
     /// A frame of `bytes` captured at `timestamp_ns` (sender clock)
     /// arrived whole at `now`.
     fn arrived(&self, now: u64, timestamp_ns: u64, bytes: usize) {
@@ -385,6 +383,18 @@ impl Shared {
         }
     }
 
+    /// The first part of a frame captured at `timestamp_ns` (sender clock)
+    /// arrived at `now`. Its transit is the frame's wait behind earlier
+    /// bytes, whatever the frame's own size: what the sender's quality
+    /// governor watches.
+    fn first_part(&self, now: u64, timestamp_ns: u64) {
+        if let Some(capture) = self.to_local(timestamp_ns) {
+            lock(&self.stats).transit(now, capture);
+        }
+    }
+
+    /// A sender timestamp on the local clock. Media is only read once the
+    /// first Pong gave an estimate, so this is `None` only between sessions.
     fn to_local(&self, remote: u64) -> Option<u64> {
         let estimate = lock(&self.clock).clone();
         lock(&estimate).to_local(remote, clock::now())
@@ -1292,12 +1302,13 @@ impl Parts {
                     bytes: part.data.len(),
                     first_at: now,
                 });
+                shared.first_part(now, part.timestamp_ns);
             }
         }
         if part.last
             && let Some(tally) = self.tally.take()
         {
-            shared.arrived(now, tally.timestamp_ns, tally.bytes);
+            lock(&shared.stats).arrived(now, tally.bytes);
             lock(&shared.stats).train(
                 now,
                 tally.bytes - tally.first_bytes,

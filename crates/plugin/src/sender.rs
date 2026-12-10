@@ -20,6 +20,7 @@ pub const AUDIO_FILTER_ID: &CStr = c"obs-teleport-rs-audio-filter";
 const IDENTIFIER: &CStr = c"identifier";
 pub const QUALITY: &CStr = c"quality";
 const QUALITY_WARNING: &CStr = c"quality-warning";
+pub const ADAPTIVE_QUALITY: &CStr = c"adaptive-quality";
 pub const ADVANCED: &CStr = c"advanced";
 const PORT: &CStr = c"port";
 const INTERFACE: &CStr = c"interface";
@@ -60,6 +61,11 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
         "Quality above 90 costs much more bandwidth for little visible gain.",
         InfoKind::Warning,
     );
+    props
+        .add_bool(ADAPTIVE_QUALITY, "Lower Quality When the Network Is Busy")
+        .long_description(
+            "Off by default. When on, JPEG Quality is the most the sender uses: when the network cannot keep up, it lowers the quality a few steps at a time (to 70 at the lowest) instead of dropping frames, and raises it again once the network has been clear for 5 seconds. Tools → Teleport RS shows the quality in use.",
+        );
     props
         .add_list(SECURITY, "Security")
         .item("Open: no encryption, for your own network", OPEN)
@@ -111,6 +117,7 @@ pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
 pub fn sender_defaults(settings: DataRef<'_>) {
     settings.set_default_string(IDENTIFIER, "");
     settings.set_default_int(QUALITY, QUALITY_WARN_ABOVE);
+    settings.set_default_bool(ADAPTIVE_QUALITY, false);
     settings.set_default_bool(ADVANCED, false);
     settings.set_default_int(PORT, 0);
     settings.set_default_string(INTERFACE, "");
@@ -167,6 +174,7 @@ pub fn sender_config(
         pairing,
         codec,
         quality: settings.int(QUALITY).clamp(1, 100) as u8,
+        adaptive_quality: settings.bool(ADAPTIVE_QUALITY),
         has_video,
         audio_tracks,
     })
@@ -266,6 +274,13 @@ impl Slot {
             if let Some(link) = r.link_text() {
                 text += &format!(", {link}");
             }
+        }
+        let quality = sender.quality();
+        if config.adaptive_quality && config.codec == Codec::Jpeg && quality < config.quality {
+            text += &format!(
+                "\nJPEG quality {quality} of {}: lowered while the network is busy.",
+                config.quality
+            );
         }
         text
     }

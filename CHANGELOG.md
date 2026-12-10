@@ -50,6 +50,17 @@
   within 3 % of a 940 and a 2350 Mbit/s link in the harness, which now
   prints it per scenario. It is the input for adapting JPEG quality to the
   network, which comes next. Older peers neither send nor expect reports.
+- New sender setting "Lower Quality When the Network Is Busy", off by
+  default: JPEG Quality becomes the most the sender uses, and when the
+  network can't keep up it lowers the quality a step at a time (to 70 at
+  the lowest) instead of dropping frames, then raises it again once the
+  network has been clear for 5 s. The Tools dialog shows the quality
+  while it is lowered, and OBS's log says when it lowers and recovers. In
+  the harness, halving a gigabit link under 1440p60 dropped about 200
+  frames at fixed quality 90 and none with the setting on, at 26-41 ms p95
+  latency. Harness: `--rate` measures it.
+- Receivers measure how long a frame waits on the network from its first
+  part, so a bigger frame no longer reads as a busier network.
 - OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
   "Teleport RS" instead of "obs-teleport-rs". Packages carry a
   `manifest.json` with the plugin's name, version and links, which OBS

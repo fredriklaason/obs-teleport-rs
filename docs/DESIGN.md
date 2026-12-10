@@ -164,7 +164,9 @@ decoding. A 1.2.x receiver reads id 5 as `Unknown(5)`.
 after `Subscribe`. A receiver sends such a sender a `ReceiverReport` after
 every `Ping`, twice a second, covering the frames since the last report:
 capture-to-arrival transit (median, 90th percentile, and the lowest median
-of the connection as the empty-link floor), the latest and fastest clock
+of the connection as the empty-link floor; for a frame in parts, to its
+first part, so it measures the wait behind earlier bytes and not the
+frame's own size), the latest and fastest clock
 round trip, frames it dropped as behind, and the link capacity in kbit/s
 (0 until known). Capacity is packet-train dispersion: a frame leaves the
 sender as a burst of parts, so the bytes after its first part divided by
@@ -175,8 +177,7 @@ for codec streams and frames with alpha, and on a link faster than the
 encoder makes parts it reads low (a lower bound). Over the harness relay it
 lands within 3 % of 940 and 2350 Mbit/s. The sender keeps the latest
 report per receiver; the Tools dialog and the minute log show the estimate
-("link ~2.4 Gbit/s"). Rate control (docs/plans/rate-control.md) acts on
-it. A 1.2.x receiver reads id 6 as `Unknown(6)` and sends no reports; a
+("link ~2.4 Gbit/s"). The quality governor (§8) acts on it. A 1.2.x receiver reads id 6 as `Unknown(6)` and sends no reports; a
 1.2.x sender never lists it and gets none.
 
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
@@ -419,6 +420,26 @@ out darker on the receiver.
   over a fast link: socket buffers would otherwise hold seconds of video that
   nothing can skip. When the network is the bottleneck, the sender's queue
   limit above drops instead.
+- **Adaptive JPEG quality** (opt-in: the sender setting "Lower Quality When
+  the Network Is Busy", off by default; `SenderConfig::adaptive_quality`,
+  `engine::governor`). One encode serves every receiver, so one governor
+  per sender follows the busiest video receiver. The network is busy when
+  a receiver's reports show its median transit over its floor by more than
+  max(2 ms, 15 % of the frame interval) twice in a row, when a report says
+  it dropped frames as behind, when the sender dropped video for it, or
+  when more than one frame interval of video waits in its queue (the last
+  two also cover receivers too old to report). While busy, quality drops
+  by 4, at most once a second, to 70 at the lowest (or the user's
+  quality, if lower); after 5 s clear it climbs one point a second back to
+  "JPEG Quality". It logs when it starts lowering and when quality is back,
+  the minute log gives the mean and lowest quality, and the Tools dialog
+  shows the quality while it is lowered. `cargo harness --rate` halves a
+  940 Mbit/s link for 30 s under game-1440p60: at fixed quality 90 that
+  dropped 170 to 241 frames with p50 latency over 300 ms; adapting dropped
+  none, settled at 82 to 88 with p95 latency 26 to 41 ms, and was back at 90
+  within seconds of the link recovering. Stepping down at most every
+  500 ms instead overshot to the floor on a burst: the backlog takes time
+  to drain, and the busy signals last until it has.
 
 ## 9. OBS integration and lifetime rules (`crates/obs`, `crates/plugin`)
 

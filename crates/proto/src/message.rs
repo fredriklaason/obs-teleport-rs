@@ -260,7 +260,9 @@ pub struct ReceiverReport {
     /// transit fields are 0 and mean nothing.
     pub frames: u32,
     /// Capture on the sender to arrival here, median and 90th percentile
-    /// over the frames since the last report.
+    /// over the frames since the last report. For a frame in parts this is
+    /// the arrival of its first part: its wait behind earlier bytes,
+    /// independent of its own size.
     pub transit_p50_us: u32,
     pub transit_p90_us: u32,
     /// Lowest `transit_p50_us` of this connection: transit with the link

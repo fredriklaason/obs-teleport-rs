@@ -4,6 +4,7 @@
 
 pub mod clock;
 pub mod discovery;
+mod governor;
 pub mod receiver;
 pub mod sender;
 pub mod stats;
