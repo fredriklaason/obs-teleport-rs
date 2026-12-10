@@ -1726,21 +1726,26 @@ fn a_frame_whose_first_part_is_framed_wrongly_is_counted_dropped() {
 #[test]
 fn a_restarted_sender_is_listed_once_at_its_new_port() {
     let discovery = Arc::new(Discovery::new().unwrap());
+    // This is the one test that reads what is announced, and announcements
+    // reach every process on the network: under a fixed name, two runs of
+    // these tests at once listed each other's sender. So the name, and
+    // with it the id, is this process's own.
+    let name = format!("restarted-{}", std::process::id());
     // OBS restarts a sender under the same id, on a new port, whenever its
     // codec changes.
     for _ in 0..2 {
-        let old = sender(&discovery, "restarted");
+        let old = sender(&discovery, &name);
         std::thread::sleep(Duration::from_secs(2));
         drop(old);
     }
-    let sender = sender(&discovery, "restarted");
+    let sender = sender(&discovery, &name);
     // Long enough for the announcement to be probed, renamed on a
     // conflict and resolved again.
     std::thread::sleep(Duration::from_secs(5));
     let listed: Vec<u16> = discovery
         .peers()
         .iter()
-        .filter(|p| p.announce.name == "restarted")
+        .filter(|p| p.announce.name == name)
         .map(|p| p.port)
         .collect();
     assert_eq!(listed, [sender.port()]);
