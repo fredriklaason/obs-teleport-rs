@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.2 (2026-12-10)
 
 - A malformed JPEG can no longer write past a receiver's frame buffer.
   The strip decoder sized its buffers from its own reading of the JPEG
