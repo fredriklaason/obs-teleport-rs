@@ -726,7 +726,8 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 Status::Disconnected("internal error".into())
             }
         };
-        if let Some(summary) = lock(&shared.stats).session_summary(clock::now()) {
+        let tcp = lock(&shared.socket).as_ref().and_then(crate::tcpinfo::read);
+        if let Some(summary) = lock(&shared.stats).session_summary(clock::now(), tcp) {
             log::info!("{}: {summary}", shared.config.name);
         }
         // Invalidate frames still in the decoders, then hold the last one
@@ -1380,8 +1381,9 @@ fn read_messages(
         let now = clock::now();
         if now.saturating_sub(last_log) >= STATS_LOG_INTERVAL_NS {
             last_log = now;
-            if let Some(stats) = lock(&shared.stats).minute(now) {
-                log::info!("{}: {}", shared.config.name, stats.summary());
+            let tcp = lock(&shared.socket).as_ref().and_then(crate::tcpinfo::read);
+            if let Some(line) = lock(&shared.stats).minute(now, tcp) {
+                log::info!("{}: {line}", shared.config.name);
             }
         }
     }
