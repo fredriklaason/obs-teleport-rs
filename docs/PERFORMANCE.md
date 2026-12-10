@@ -166,6 +166,19 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   delay. The first frame pushed after the cut showed 1606 and 1635 ms
   after it. Before the cut the longest stretch without a new frame was
   17 to 33 ms.
+- **A shorter settle after a failover** (measured the same way, same
+  day). A connection that took over from a quiet one keeps the
+  receiver's clock estimate and picks its delay from 10 frames from
+  100 ms in, not after 1 s. Over five runs the picture was frozen 833 to
+  917 ms, and the delay picked after the move was the one picked before
+  it every time (25 ms four times, 20 ms once); in the 2 s after the
+  first new frame, 112 to 121 of 121 ticks showed a new frame, as many
+  as in the 2 s before the cut on the same run. The 100 ms matters: the
+  first one or two frames of a connection arrive 18 to 42 ms after
+  capture where the rest take 5 ms, and with every frame counted (three
+  runs, frozen 700 to 750 ms) two of the three moves picked 20 ms more
+  than before. On the path the receiver left, the 1 s settle measured
+  1567 to 1617 ms in four runs.
 - **Audio-only connections beside a video one** (measured 2026-12-10,
   `cargo harness --sync 60s`, 1440p60 JPEG with audio, 2438 packets
   compared after the first 8 s): over a 940 Mbit/s link both receivers

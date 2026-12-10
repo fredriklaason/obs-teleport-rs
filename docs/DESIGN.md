@@ -442,7 +442,11 @@ out darker on the receiver.
   fastest exchange maps a packet to the same local time on both, within
   5 µs (`cargo harness --sync`). A session whose first exchange is over 1 s
   from the shared estimate means the sender's clock changed (a reboot), and
-  the estimate starts over.
+  the estimate starts over. A connection that takes over from a quiet one
+  (§5) keeps the estimate the receiver had: with no other receiver of that
+  sender to hold it, it used to start over from the new path's first
+  exchange, and a path slower one way than the other (40 ms from the
+  sender, none back) moved every timestamp 21 ms.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
@@ -451,7 +455,11 @@ out darker on the receiver.
   nearest capture + the connection's delay. Audio is stamped with the
   same delay and handed to OBS as it arrives, which holds it until then.
   The delay is picked once per connection, 1 s in, from how
-  late frames arrive, in 5 ms steps, and shown in the status line.
+  late frames arrive, in 5 ms steps, and shown in the status line. A
+  connection that took over from a quiet one (§5) picks it from 10 frames
+  from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
+  the one the receiver already had, and the first frame or two of any
+  connection come late, which is what the 100 ms leaves out.
   Audio-track sources play at the delay of the picture source of the same
   sender and follow it when it picks again. A sender that lists
   `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
@@ -513,8 +521,8 @@ out darker on the receiver.
   second or more ends, the receiver retries every 200 ms for 5 s, so a
   sender restarting its output is back within moments. A new connection's
   video still reaches OBS only after it has streamed for a second (§ OBS
-  around Teleport RS in docs/PERFORMANCE.md); meanwhile OBS shows the held
-  frame.
+  around Teleport RS in docs/PERFORMANCE.md), or about a quarter of one
+  after a failover; meanwhile OBS shows the held frame.
 
 ## 8. Backpressure
 

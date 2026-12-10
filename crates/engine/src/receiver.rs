@@ -723,7 +723,15 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
         shared.keyframe_wanted.store(false, Ordering::Relaxed);
-        *lock(&shared.clock) = Arc::new(Mutex::new(ClockEstimator::new()));
+        // A connection that takes over from a quiet one keeps the shared
+        // estimate of the sender's clock alive (docs/DESIGN.md §7): it is
+        // settled, and the next session picks it up by the sender's id.
+        // Otherwise it would be the only holder, and the new connection's
+        // first exchange, over a path whose round trip may be longer, would
+        // start a new one.
+        if route.failed_over.is_none() {
+            *lock(&shared.clock) = Arc::new(Mutex::new(ClockEstimator::new()));
+        }
         *lock(&shared.own_clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
         let mut connected_at = None;

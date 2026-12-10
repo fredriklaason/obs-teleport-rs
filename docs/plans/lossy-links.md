@@ -145,8 +145,9 @@ numbers:
 ## Phase 1: fail over to another path (TCP, no wire change)
 
 **Status (2026-12-10): built.** Failover, the status line, the loopback
-tests and the chaos fault `path-dies` are in; coming back and a shorter
-settle are not. It differs from the plan here:
+tests, the chaos fault `path-dies`, a smoke check of the freeze in OBS
+and the shorter settle are in; coming back is not. It differs from the
+plan here:
 
 - Quiet is not "nothing for 500 ms": an encoder restart, a codec change
   or an audio-only stream can carry nothing that long while the sender is
@@ -169,8 +170,23 @@ settle are not. It differs from the plan here:
   source keeps its settings) close each other.
 - Measured on loopback: frames show again 560 to 610 ms after the path
   goes silent (5 runs), 585 to 742 ms in two chaos runs (seed 11), down
-  from 5 s and more. In OBS the picture waits 1 s more for the new
-  connection's delay; `cargo xtask smoke` has not measured it.
+  from 5 s and more. In OBS (`cargo xtask smoke --release`, which
+  silences the Wi-Fi address of a relay and lets the source move to a
+  loopback one) the picture was frozen 1567 to 1617 ms in four runs with
+  the 1 s settle, and 833 to 917 ms in five with the shorter one below.
+- Shorter settle: a connection that took over picks its delay from 10
+  frames from 100 ms in (`Timing::took_over`), not after 1 s. Counting
+  from the first frame (frozen 700 to 750 ms, three runs) picked a delay
+  20 ms above the one before the move twice: a connection's first one or
+  two frames arrive 18 to 42 ms after capture where the rest take 5 ms.
+  From 100 ms in, all five runs picked the delay of before the move, and
+  as many ticks showed a new frame in the 2 s after as before the cut.
+  The plan assumed the clock estimate was already settled on a
+  reconnect; it was not. The estimate is shared per sender only while a
+  receiver holds it, and the receiver let go of it between sessions, so
+  with one source the new connection started over from its first
+  exchange. It now keeps it across a failover (on a path 40 ms slower
+  from the sender than to it, starting over moved timestamps 21 ms).
 
 - While a connection is streaming video and nothing at all has arrived
   for 500 ms (frames come every 17 ms, pongs every 500 ms), race the

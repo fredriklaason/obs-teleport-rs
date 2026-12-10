@@ -2626,6 +2626,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             }
         };
 
+        let log_from = obslog::len();
         let discovery = engine::Discovery::new().map_err(|e| e.to_string())?;
         let sender = Sender::start(
             SenderConfig {
@@ -2846,21 +2847,61 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .max()
                 .unwrap_or(0)
         };
-        let before = longest(cut.saturating_sub(2_000_000_000)..cut);
+        // Over a stretch of ticks: how many there were, how many showed a
+        // new frame, and push → tick p50 / p95 of those.
+        let stretch = |range: std::ops::Range<u64>| -> String {
+            let ticks = records.iter().filter(|(t, _)| range.contains(t)).count();
+            let mut late: Vec<f64> = fresh
+                .iter()
+                .filter(|(t, _)| range.contains(t))
+                .map(|&(t, i)| ms(t - pushed[i]))
+                .collect();
+            late.sort_by(f64::total_cmp);
+            let at = |q: usize| late.get(late.len() * q / 100).copied().unwrap_or(0.0);
+            format!(
+                "{} of {ticks} ticks showed a new frame, push → tick p50 / p95 {:.0} / {:.0} ms",
+                late.len(),
+                at(50),
+                at(95)
+            )
+        };
+        const TWO_S: u64 = 2_000_000_000;
+        let before = longest(cut.saturating_sub(TWO_S)..cut);
         let frozen = longest(cut..revived);
         let back = fresh
             .iter()
             .find(|&&(_, i)| pushed[i] >= cut)
-            .map(|&(tick, _)| tick - cut);
-        let line = format!(
-            "{NAME}: {}; picture frozen {:.0} ms at the cut (longest stretch without a new frame; {:.0} ms in the 2 s before), first frame pushed after the cut shown {} after it",
-            events.join("; "),
+            .map(|&(tick, _)| tick);
+        // The delay each connection picked, as the source logged it.
+        let delays: Vec<String> = obslog::since(log_from)
+            .into_iter()
+            .filter_map(|(_, l)| {
+                l.split_once("'smoke failover receiver' plays ")
+                    .map(|(_, d)| d.trim_end_matches(" after capture").to_owned())
+            })
+            .collect();
+        let mut line = format!(
+            "{NAME}: picture frozen {:.0} ms at the cut (longest stretch without a new frame; {:.0} ms in the 2 s before); first frame pushed after the cut shown {} after it; delays picked {}",
             ms(frozen),
             ms(before),
-            back.map_or("never".into(), |ns| format!("{:.0} ms", ms(ns))),
+            back.map_or("never".into(), |tick| format!("{:.0} ms", ms(tick - cut))),
+            delays.join(", "),
         );
+        line += &format!(
+            "\n    2 s before the cut: {}",
+            stretch(cut.saturating_sub(TWO_S)..cut)
+        );
+        if let Some(tick) = back {
+            line += &format!(
+                "\n    2 s from the first new frame: {}",
+                stretch(tick..tick + TWO_S)
+            );
+        }
+        for event in &events {
+            line += &format!("\n    {event}");
+        }
         if back.is_none() || Duration::from_nanos(frozen) >= LONGEST {
-            return Err(format!("{line}: frozen for {LONGEST:?} or more"));
+            return Err(format!("{line}\n  frozen for {LONGEST:?} or more"));
         }
         Ok(line)
     }

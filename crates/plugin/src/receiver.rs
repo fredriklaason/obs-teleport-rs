@@ -437,9 +437,19 @@ impl FrameSink for Sink {
     }
 
     fn status(&self, status: &Status) {
-        if let Status::Connected { sends_video, .. } = status {
+        if let Status::Connected {
+            sends_video,
+            failed_over,
+            ..
+        } = status
+        {
             self.sends_video.store(*sends_video, Ordering::Relaxed);
-            lock(&self.timing).reset();
+            let mut timing = lock(&self.timing);
+            if failed_over.is_some() {
+                timing.took_over();
+            } else {
+                timing.reset();
+            }
         }
         *lock(&self.connected) = match status {
             Status::Connected { addr, .. } => Some(*addr),
