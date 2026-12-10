@@ -22,6 +22,11 @@
   with nothing shown twice and the same delay. The status line says
   "Moved from Wi-Fi to wired 1 Gbit/s." A faster path of the same kind is
   still used only on the next connection.
+- With "Lower Quality When the Network Is Busy" on, the connection a
+  receiver left behind when it moved to another path no longer lowers
+  the JPEG quality while it waits out the sender's write timeout (it took
+  quality from 90 to 82 in a test). The sender now counts a receiver's
+  backed-up queue only once that receiver is heard from after it.
 - The once-a-minute log line on each side, and the line logged when a
   connection ends, carry the TCP counters the operating system keeps for
   the connection: segments resent (bytes on Windows) and retransmission

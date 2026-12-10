@@ -2127,8 +2127,10 @@ impl Path {
     }
 }
 
-/// Copies `from` to `to`, each read `delay` after it was read, holding
-/// what it read while the path is silent.
+/// Copies `from` to `to`, each read `delay` after it was read. While the
+/// path is silent it holds what it read and reads nothing more, so what is
+/// sent backs up into the sender's socket, as it does behind a pulled
+/// cable.
 fn relay(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -2136,26 +2138,36 @@ fn relay(
     stop: &AtomicBool,
     delay: Duration,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
-    let reader = std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        while let Ok(n) = from.read(&mut buf) {
-            if n == 0 || tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
-                break;
-            }
-        }
-    });
-    for (read_at, bytes) in rx {
-        std::thread::sleep((read_at + delay).saturating_duration_since(Instant::now()));
+    let hold = || {
         while silent.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        if to.write_all(&bytes).is_err() {
-            break;
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                hold();
+                match from.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        for (read_at, bytes) in rx {
+            std::thread::sleep((read_at + delay).saturating_duration_since(Instant::now()));
+            hold();
+            if to.write_all(&bytes).is_err() {
+                break;
+            }
         }
-    }
-    let _ = to.shutdown(std::net::Shutdown::Write);
-    let _ = reader.join();
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
 }
 
 impl Drop for Path {
@@ -2562,4 +2574,93 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
             gap as f64 / 1e6
         );
     }
+}
+
+#[test]
+fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = Sender::start(
+        SenderConfig {
+            id: "test-sender-left-behind".into(),
+            name: "left behind".into(),
+            port: 0,
+            bind: None,
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            adaptive_quality: true,
+            has_video: true,
+            audio_tracks: 0b11,
+        },
+        &discovery,
+        |_| {},
+    )
+    .expect("sender starts");
+    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let id = "left-behind-paths";
+    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+
+    // Noise, so each frame is some 200 kB and the silent path's socket
+    // buffers fill within a second.
+    let (w, h) = (640usize, 480usize);
+    let mut seed = 1u32;
+    let y: Vec<u8> = (0..w * h)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let stop = AtomicBool::new(false);
+    let lowest = std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                let planes = [
+                    Plane {
+                        data: &y,
+                        linesize: w,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                ];
+                let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+                sender.push_video(&frame, engine::clock::now(), &color());
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        wait_for_frame_since(&sink, engine::clock::now());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(sender.quality(), 90, "lowered before the path went silent");
+
+        // The path stays silent, as a pulled cable does: the connection
+        // over it is left to the sender's write timeout.
+        let silent_ns = engine::clock::now();
+        wired.set_silent(true);
+        let mut lowest = sender.quality();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            lowest = lowest.min(sender.quality());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // It moved, and the sender ended the connection it left behind.
+        wait_for_frame_since(&sink, silent_ns);
+        assert_eq!(sender.receiver_count(), 1);
+        stop.store(true, Ordering::Release);
+        lowest
+    });
+    drop(receiver);
+    assert_eq!(
+        lowest, 90,
+        "the connection over the silent path lowered the quality to {lowest}"
+    );
 }
