@@ -1016,11 +1016,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         const SETTLE: usize = 30;
         type Gettime = unsafe extern "C" fn() -> u64;
         type Interval = unsafe extern "C" fn() -> u64;
+        type Count = unsafe extern "C" fn() -> u32;
         static GETTIME: OnceLock<Gettime> = OnceLock::new();
         // SAFETY: the symbols' signatures in the OBS 32 headers.
-        let interval: Interval = unsafe {
+        let (interval, lagged_frames, total_frames): (Interval, Count, Count) = unsafe {
             let _ = GETTIME.set(func(lib, b"os_gettime_ns")?);
-            func(lib, b"obs_get_frame_interval_ns")?
+            (
+                func(lib, b"obs_get_frame_interval_ns")?,
+                func(lib, b"obs_get_lagged_frames")?,
+                func(lib, b"obs_get_total_frames")?,
+            )
         };
         fn now() -> u64 {
             // SAFETY: os_gettime_ns, set above.
@@ -1051,6 +1056,12 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
 
         let mut lines = Vec::new();
         let mut medians = Vec::new();
+        // Whether OBS rendered nearly every tick while its raw output fed
+        // the sender. A machine that cannot render and encode 1080p60 (a
+        // CI VM without a GPU) lags and drops frames whichever path reads
+        // them, so there only the frames' format and tick stamps are
+        // checked, not how many arrive or how soon.
+        let mut kept_up = true;
         for fast in [false, true] {
             let what = if fast {
                 "faster frame capture"
@@ -1062,6 +1073,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .map_err(|e| format!("no free port: {e}"))?
                 .port();
             let from = obslog::len();
+            // SAFETY: libobs is running.
+            let (lagged_from, total_from) = unsafe { (lagged_frames(), total_frames()) };
             // SAFETY: libobs is running; every pointer passed is one libobs
             // just returned and has not released.
             let (program, settings) = unsafe {
@@ -1115,6 +1128,29 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 (api.source_release)(program);
             }
             received?;
+            // SAFETY: libobs is running.
+            let (lagged, rendered) = unsafe {
+                (
+                    lagged_frames().wrapping_sub(lagged_from),
+                    total_frames().wrapping_sub(total_from),
+                )
+            };
+            // More than one tick in twenty lagged: OBS fell behind. With
+            // OBS's own output that is the machine; if OBS kept up then but
+            // lags with faster frame capture, the readback stalled it.
+            if lagged * 20 > rendered + lagged {
+                if fast && kept_up {
+                    return Err(format!(
+                        "{NAME}: OBS lagged {lagged} of {} frames with it on, none to speak of with OBS's raw output",
+                        rendered + lagged
+                    ));
+                }
+                kept_up = false;
+                lines.push(format!(
+                    "{what}: OBS lagged {lagged} of {} frames, so frame counts and timing are not checked",
+                    rendered + lagged
+                ));
+            }
             let log = obslog::since(from);
             let warnings: Vec<&String> = log
                 .iter()
@@ -1122,7 +1158,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .map(|(_, l)| l)
                 .collect();
             let frames = std::mem::take(&mut *frames.0.lock().unwrap());
-            if frames.len() < FRAMES || !warnings.is_empty() {
+            let enough = if kept_up { FRAMES } else { SETTLE + 10 };
+            if frames.len() < enough || (kept_up && !warnings.is_empty()) {
                 return Err(format!(
                     "{NAME}, {what}: {} frames, warnings {warnings:?}",
                     frames.len()
@@ -1183,7 +1220,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             }
         }
         let gained = medians[0] as f64 - medians[1] as f64;
-        if gained < tick as f64 / 2.0 {
+        if kept_up && gained < tick as f64 / 2.0 {
             return Err(format!(
                 "{NAME}: only {:.1} ms sooner than OBS's raw output; {}",
                 gained / 1e6,
