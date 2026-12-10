@@ -27,7 +27,7 @@ use proto::pairing::PairingCode;
 use proto::secure::{HandshakeError, Session};
 use proto::{
     Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Subscribe,
-    Transfer, VideoPart,
+    Transfer, Video, VideoPart,
 };
 
 use crate::clock;
@@ -78,6 +78,18 @@ const WATCH_TICK: Duration = Duration::from_millis(50);
 /// After no other path answered, how long before they are tried again
 /// while the connection stays quiet.
 const FAILOVER_RETRY: Duration = Duration::from_secs(1);
+/// While a connection streams over a path whose medium ranks below the
+/// best (Wi-Fi, say), the sender's other addresses are tried this often
+/// for a better one to move to (docs/DESIGN.md §5).
+const UPGRADE_EVERY: Duration = Duration::from_secs(10);
+/// A better path streams beside the one in use this long before the
+/// receiver moves to it.
+const STANDBY_SETTLE: Duration = Duration::from_secs(1);
+/// What a path on standby keeps of the media it read, to hand to the
+/// session that moves to it: whatever the path in use had not shown yet.
+const STANDBY_KEEP: Duration = Duration::from_millis(300);
+/// More than this kept (a long group of pictures) and it starts over.
+const STANDBY_MAX_BYTES: usize = 64 << 20;
 
 /// Which sender to show.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +212,11 @@ pub enum Status {
         /// This connection took over from one over this link, which went
         /// quiet while the sender answered here (docs/DESIGN.md §5).
         failed_over: Option<Link>,
+        /// This connection replaced one over this link, which still
+        /// worked, because this path ranks better (docs/DESIGN.md §5). The
+        /// stream went on where that one stopped, so the delay picked for
+        /// it carries over.
+        moved_from: Option<Link>,
     },
     /// The sender is in Paired mode and this receiver has no code for it, or
     /// (`rejected`) the sender refused the code.
@@ -280,6 +297,20 @@ struct Shared {
     /// Since when the sink holds its last frame (local clock), or 0 while
     /// frames are being shown; see [`ReceiverConfig::hold`].
     held_since: AtomicU64,
+    /// The newest video frame and audio packet handed to the sink, by
+    /// their timestamps on the sender's clock.
+    shown_ns: AtomicU64,
+    heard_ns: AtomicU64,
+    /// The generation of a session that replaced a working one
+    /// (docs/DESIGN.md §5), or 0: it neither shows video nor plays audio at
+    /// or before what that one handed to the sink.
+    moved: AtomicU64,
+}
+
+/// Whether `ts` is at or just before `floor`: a timestamp well before it is
+/// a source whose clock restarted, as for [`TIMESTAMP_RESTART_NS`].
+fn at_or_before(ts: u64, floor: u64) -> bool {
+    ts <= floor && floor - ts < TIMESTAMP_RESTART_NS
 }
 
 /// What the latest StreamInfo said, as the decoders and presenter need it.
@@ -350,7 +381,10 @@ impl Shared {
     /// `None` (a failed decode) counts as dropped. Frames from an older
     /// connection and catch-up frames are not shown.
     fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&OwnedFrame>) {
-        if meta.catch_up || meta.generation != self.generation.load(Ordering::Acquire) {
+        if meta.catch_up
+            || meta.generation != self.generation.load(Ordering::Acquire)
+            || self.shown_before(meta.generation, meta.timestamp_ns, false)
+        {
             return;
         }
         let shown = frame.and_then(OwnedFrame::as_frame_ref);
@@ -367,6 +401,7 @@ impl Shared {
         };
         self.held_since.store(0, Ordering::Relaxed);
         self.sink.video(&frame, capture, &color, transfer);
+        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         let now = clock::now();
         lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
         self.caught_up(now);
@@ -389,6 +424,21 @@ impl Shared {
         }
         *newest = (meta.generation, meta.timestamp_ns);
         self.present(meta, decode_ns, Some(frame));
+    }
+
+    /// Whether the session of `generation` replaced one that already
+    /// handed the sink this frame (or, with `audio`, this audio packet), or
+    /// one after it.
+    fn shown_before(&self, generation: u64, timestamp_ns: u64, audio: bool) -> bool {
+        if self.moved.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let newest = if audio {
+            &self.heard_ns
+        } else {
+            &self.shown_ns
+        };
+        at_or_before(timestamp_ns, newest.load(Ordering::Relaxed))
     }
 
     /// Ends the falling-behind episode once drops have stopped for a while.
@@ -579,6 +629,9 @@ impl Receiver {
             // Nothing is shown yet: whatever the sink shows from before
             // this receiver (a restarted source) is held, then cleared.
             held_since: AtomicU64::new(clock::now().max(1)),
+            shown_ns: AtomicU64::new(0),
+            heard_ns: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
         });
 
         let (jobs_tx, jobs_rx) = bounded::<Job>(JPEG_QUEUE);
@@ -714,6 +767,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                     link: path.link,
                     blocked_cable: blocked,
                     failed_over: None,
+                    moved_from: None,
                 };
                 (Opening::Connected(path.stream), route)
             }
@@ -723,7 +777,25 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
         shared.keyframe_wanted.store(false, Ordering::Relaxed);
-        *lock(&shared.clock) = Arc::new(Mutex::new(ClockEstimator::new()));
+        // A connection that takes over from a quiet one, or moves to a
+        // better path, keeps the shared estimate of the sender's clock
+        // alive (docs/DESIGN.md §7): it is settled, and the next session
+        // picks it up by the sender's id.
+        // Otherwise it would be the only holder, and the new connection's
+        // first exchange, over a path whose round trip may be longer, would
+        // start a new one.
+        if route.failed_over.is_none() && route.moved_from.is_none() {
+            *lock(&shared.clock) = Arc::new(Mutex::new(ClockEstimator::new()));
+        }
+        // A session that replaces a working one goes on from what that one
+        // handed the sink; the generation above keeps out anything of the
+        // old one's still being decoded.
+        let moved = if route.moved_from.is_some() {
+            generation
+        } else {
+            0
+        };
+        shared.moved.store(moved, Ordering::Release);
         *lock(&shared.own_clock) = ClockEstimator::new();
         lock(&shared.stats).reset();
         let mut connected_at = None;
@@ -745,10 +817,10 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         let ended = match session {
             Ok(Ok(None)) => Status::Disconnected("sender closed the connection".into()),
             Ok(Ok(Some(next))) => {
-                let status = Status::Disconnected(format!(
-                    "nothing from the sender; moved to {}",
-                    next.route.addr
-                ));
+                let status = Status::Disconnected(match next.route.moved_from {
+                    Some(_) => format!("moved to {}, a better path", next.route.addr),
+                    None => format!("nothing from the sender; moved to {}", next.route.addr),
+                });
                 handover = Some(next);
                 status
             }
@@ -839,6 +911,8 @@ struct Route {
     blocked_cable: Option<SocketAddr>,
     /// The link of the path it took over from, which went quiet.
     failed_over: Option<Link>,
+    /// The link of the working path it replaced, which ranks below.
+    moved_from: Option<Link>,
 }
 
 /// How a session's connection starts: connected, or through its
@@ -955,14 +1029,22 @@ fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> R
 
 /// Sort key of a path: lower is better.
 fn rank(link: Link, took: Duration) -> (u8, std::cmp::Reverse<u64>, Duration) {
-    let medium = match link.medium {
+    (
+        medium_rank(link.medium),
+        std::cmp::Reverse(link.mbps.unwrap_or(0)),
+        took,
+    )
+}
+
+/// Wired, unknown, Wi-Fi, virtual: lower is better.
+fn medium_rank(medium: Medium) -> u8 {
+    match medium {
         Medium::Wired => 0,
         Medium::Unknown => 1,
         Medium::Wireless => 2,
         // A VPN tunnel to a sender also reachable directly.
         Medium::Virtual => 3,
-    };
-    (medium, std::cmp::Reverse(link.mbps.unwrap_or(0)), took)
+    }
 }
 
 fn describe_link(link: Link) -> String {
@@ -1135,6 +1217,9 @@ struct Handshaken {
     first: Exchange,
     /// The latest StreamInfo read before that Pong.
     info: Option<StreamInfo>,
+    /// What a path on standby read before the session over it started, in
+    /// order: read again first, from where the session before stopped.
+    replay: Vec<Message>,
 }
 
 /// Hello, pairing, subscription and one clock exchange. It changes nothing
@@ -1245,6 +1330,7 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
         encrypted,
         first,
         info,
+        replay: Vec::new(),
     })
 }
 
@@ -1267,6 +1353,7 @@ fn stream(
         encrypted,
         first,
         info,
+        replay,
     } = conn;
     let addr = route.addr;
     *lock(&shared.clock) = sender_clock(&sender.id);
@@ -1274,6 +1361,9 @@ fn stream(
         shared.set_stream_info(info);
     }
     record_first_exchange(shared, first);
+    if route.moved_from.is_some() {
+        reader = Box::new(Resume::new(shared.clone(), replay, reader));
+    }
     let subscribed = sender.codecs.contains(&Codec::Subscribe);
     let reports = sender.codecs.contains(&Codec::Reports);
     // The sender answers a ping every PING_INTERVAL ahead of its media, so
@@ -1298,6 +1388,7 @@ fn stream(
         // waited for.
         sends_video: !sender.codecs.contains(&Codec::NoVideo),
         failed_over: route.failed_over,
+        moved_from: route.moved_from,
     });
 
     let session_done = Arc::new(AtomicBool::new(false));
@@ -1518,6 +1609,11 @@ fn watch_path(w: &Watch) {
     // Whether this quiet spell was logged.
     let mut told = false;
     let mut asks = None;
+    let mut better = Upgrade {
+        next: Instant::now() + UPGRADE_EVERY,
+        attempt: None,
+        standby: None,
+    };
     while !w.done.load(Ordering::Acquire) {
         let tried = match &trying {
             Some(attempt) => attempt.next(WATCH_TICK),
@@ -1537,6 +1633,15 @@ fn watch_path(w: &Watch) {
                 );
             }
             told = false;
+            let asks = asks.get_or_insert_with(|| Asks::of(&w.shared.config));
+            if let Some(next) = move_up(w, &mut better, asks) {
+                if w.done.load(Ordering::Acquire) {
+                    return;
+                }
+                *lock(&w.moved) = Some(next);
+                let _ = w.socket.shutdown(Shutdown::Both);
+                return;
+            }
             continue;
         }
         match tried {
@@ -1564,6 +1669,7 @@ fn watch_path(w: &Watch) {
                         link: answer.link,
                         blocked_cable: None,
                         failed_over: Some(w.link),
+                        moved_from: None,
                     },
                 });
                 let _ = w.socket.shutdown(Shutdown::Both);
@@ -1589,7 +1695,509 @@ fn watch_path(w: &Watch) {
                 );
             }
             let asks = asks.get_or_insert_with(|| Asks::of(&w.shared.config));
-            trying = Some(Attempt::start(asks, &others, w.shared.config.bind));
+            trying = Some(Attempt::start(asks, &others, w.shared.config.bind, None));
+        }
+    }
+}
+
+/// A working connection's search for a better path to move to.
+struct Upgrade {
+    /// When the sender's other addresses are next tried.
+    next: Instant,
+    attempt: Option<Attempt>,
+    standby: Option<Standby>,
+}
+
+/// Coming back (docs/DESIGN.md §5): while the connection is on a path whose
+/// medium ranks below wired, tries the sender's other addresses every
+/// [`UPGRADE_EVERY`], going through the handshake only with those over a
+/// better-ranked local link. One that answers streams beside this
+/// connection as a [`Standby`] for [`STANDBY_SETTLE`], then is handed over
+/// with what it read. Returns it then; the caller ends this connection.
+fn move_up(w: &Watch, up: &mut Upgrade, asks: &Asks) -> Option<Handover> {
+    let name = &w.shared.config.name;
+    if let Some(standby) = &mut up.standby {
+        if standby.ready() {
+            // The reader stops at its next message, a frame or so away:
+            // the sooner this connection ends, the less of the stream both
+            // read.
+            standby.hand_over();
+            let deadline = Instant::now() + WATCH_TICK;
+            while !standby.handed() && !standby.dead() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if standby.dead() {
+            log::info!(
+                "{name}: {} ({}) stopped answering; staying on {}",
+                standby.addr,
+                describe_link(standby.link),
+                w.addr
+            );
+            up.standby = None;
+            up.next = Instant::now() + UPGRADE_EVERY;
+            return None;
+        }
+        if standby.handed() {
+            up.next = Instant::now() + UPGRADE_EVERY;
+            let standby = up.standby.take()?;
+            let (addr, link) = (standby.addr, standby.link);
+            let conn = standby.into_handshaken()?;
+            log::info!(
+                "{name}: moving from {} ({}) to {addr} ({}), a better path",
+                w.addr,
+                describe_link(w.link),
+                describe_link(link)
+            );
+            return Some(Handover {
+                conn,
+                route: Route {
+                    addr,
+                    link,
+                    blocked_cable: None,
+                    failed_over: None,
+                    moved_from: Some(w.link),
+                },
+            });
+        }
+        return None;
+    }
+    if let Some(attempt) = &up.attempt {
+        match attempt.next(Duration::ZERO) {
+            Tried::Waiting => {}
+            Tried::Failed => {
+                up.attempt = None;
+                up.next = Instant::now() + UPGRADE_EVERY;
+            }
+            Tried::Answered(answer) => {
+                up.attempt = None;
+                log::info!(
+                    "{name}: {} ({}) answers; streaming over it beside {} ({}) before moving to it",
+                    answer.addr,
+                    describe_link(answer.link),
+                    w.addr,
+                    describe_link(w.link)
+                );
+                match Standby::start(&w.shared, *answer) {
+                    Ok(standby) => up.standby = Some(standby),
+                    Err(e) => {
+                        log::warn!("{name}: cannot stream over the better path: {e}");
+                        up.next = Instant::now() + UPGRADE_EVERY;
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if Instant::now() < up.next || medium_rank(w.link.medium) == 0 {
+        return None;
+    }
+    up.next = Instant::now() + UPGRADE_EVERY;
+    let others: Vec<SocketAddr> = reachable(&w.shared, resolve(&w.shared))
+        .into_iter()
+        .filter(|addr| *addr != w.addr)
+        .collect();
+    if !others.is_empty() {
+        up.attempt = Some(Attempt::start(
+            asks,
+            &others,
+            w.shared.config.bind,
+            Some(w.link),
+        ));
+    }
+    None
+}
+
+/// A better path streaming beside the connection in use, until the
+/// receiver moves to it: a thread reads it and keeps the last
+/// [`STANDBY_KEEP`] of media, another pings it so the sender keeps it and
+/// its pongs feed the clock estimate. Asked to hand over, the reader stops
+/// at the next message. Dropping it closes the connection.
+struct Standby {
+    addr: SocketAddr,
+    link: Link,
+    started: Instant,
+    socket: TcpStream,
+    liveness: Arc<Liveness>,
+    sender: Hello,
+    encrypted: bool,
+    first: Exchange,
+    state: Arc<StandbyState>,
+    reader: Option<JoinHandle<Option<Box<dyn Read + Send>>>>,
+    pinger: Option<JoinHandle<Option<Box<dyn Write + Send>>>>,
+}
+
+#[derive(Default)]
+struct StandbyState {
+    /// The reader stops at the next message and hands itself over.
+    hand_over: AtomicBool,
+    /// Set once it has.
+    handed: AtomicBool,
+    /// The connection ended.
+    dead: AtomicBool,
+    /// The pinger stops.
+    quiet: AtomicBool,
+    kept: Mutex<Kept>,
+}
+
+/// Media a standby path read lately, as [`STANDBY_KEEP`] says.
+#[derive(Default)]
+struct Kept {
+    messages: VecDeque<KeptMessage>,
+    bytes: usize,
+    info: Option<StreamInfo>,
+}
+
+struct KeptMessage {
+    at: Instant,
+    /// A frame that decodes alone begins here: a JPEG frame's first part,
+    /// a whole JPEG, an H.264/HEVC keyframe.
+    start: bool,
+    message: Message,
+}
+
+impl Kept {
+    fn keep(&mut self, message: Message, now: Instant) {
+        let start = match &message {
+            Message::Video(v) => v.keyframe,
+            Message::VideoPart(p) => p.index == 0,
+            _ => false,
+        };
+        self.bytes += kept_bytes(&message);
+        self.messages.push_back(KeptMessage {
+            at: now,
+            start,
+            message,
+        });
+        let Some(cutoff) = now.checked_sub(STANDBY_KEEP) else {
+            return;
+        };
+        // From the latest start old enough on, so what is kept begins
+        // where a frame can be decoded and reaches back that far.
+        let from = self
+            .messages
+            .iter()
+            .rposition(|m| m.start && m.at <= cutoff)
+            .unwrap_or(0);
+        let mut dropped: Vec<KeptMessage> = self.messages.drain(..from).collect();
+        // With no start (audio alone), by age.
+        while self
+            .messages
+            .front()
+            .is_some_and(|m| !m.start && m.at <= cutoff && matches!(m.message, Message::Audio(_)))
+        {
+            dropped.extend(self.messages.pop_front());
+        }
+        for m in dropped {
+            self.bytes -= kept_bytes(&m.message);
+        }
+        if self.bytes > STANDBY_MAX_BYTES {
+            self.messages.clear();
+            self.bytes = 0;
+        }
+    }
+
+    /// Whether what is kept can be handed over now: no video, or a start
+    /// read lately, so the session that goes on from it decodes little
+    /// that the session before showed already.
+    fn ready(&self, now: Instant) -> bool {
+        let mut video = self.messages.iter().filter(|m| is_video(&m.message));
+        video.clone().next().is_none()
+            || video.any(|m| m.start && now.duration_since(m.at) <= STANDBY_KEEP)
+    }
+}
+
+fn kept_bytes(message: &Message) -> usize {
+    match message {
+        Message::Video(v) => v.data.len() + v.alpha.len(),
+        Message::VideoPart(p) => p.data.len(),
+        Message::Audio(a) => a.data.len(),
+        _ => 0,
+    }
+}
+
+fn is_video(message: &Message) -> bool {
+    matches!(message, Message::Video(_) | Message::VideoPart(_))
+}
+
+impl Standby {
+    fn start(shared: &Arc<Shared>, answer: Answer) -> io::Result<Standby> {
+        let Answer {
+            addr, link, conn, ..
+        } = answer;
+        let Handshaken {
+            socket,
+            mut reader,
+            mut writer,
+            liveness,
+            sender,
+            encrypted,
+            first,
+            info,
+            replay: _,
+        } = conn;
+        socket.set_read_timeout(Some(SILENCE_TIMEOUT))?;
+        let state = Arc::new(StandbyState::default());
+        lock(&state.kept).info = info;
+        let reading = {
+            let (shared, state, liveness) = (shared.clone(), state.clone(), liveness.clone());
+            std::thread::Builder::new()
+                .name("teleport-standby".into())
+                .spawn(move || {
+                    // A panic costs the standby path, not the receiver
+                    // (docs/DESIGN.md D7).
+                    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        read_standby(&shared, &mut reader, &state, &liveness)
+                    }));
+                    match read {
+                        Ok(true) => {
+                            state.handed.store(true, Ordering::Release);
+                            Some(reader)
+                        }
+                        _ => {
+                            state.dead.store(true, Ordering::Release);
+                            None
+                        }
+                    }
+                })?
+        };
+        let pinging = {
+            let (state, liveness) = (state.clone(), liveness.clone());
+            std::thread::Builder::new()
+                .name("teleport-standby-ping".into())
+                .spawn(move || {
+                    let pinged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while !state.quiet.load(Ordering::Acquire) {
+                            sleep_unless(&state.quiet, PING_INTERVAL);
+                            if state.quiet.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let t1 = clock::now();
+                            liveness.ping_sent(t1);
+                            proto::write_message(&mut writer, &Message::Ping(Ping { t1 }))?;
+                        }
+                        Ok::<_, io::Error>(())
+                    }));
+                    match pinged {
+                        Ok(Ok(())) => Some(writer),
+                        _ => {
+                            state.dead.store(true, Ordering::Release);
+                            None
+                        }
+                    }
+                })
+        };
+        let pinger = match pinging {
+            Ok(pinger) => pinger,
+            Err(e) => {
+                let _ = socket.shutdown(Shutdown::Both);
+                let _ = reading.join();
+                return Err(e);
+            }
+        };
+        Ok(Standby {
+            addr,
+            link,
+            started: Instant::now(),
+            socket,
+            liveness,
+            sender,
+            encrypted,
+            first,
+            state,
+            reader: Some(reading),
+            pinger: Some(pinger),
+        })
+    }
+
+    fn dead(&self) -> bool {
+        self.state.dead.load(Ordering::Acquire)
+    }
+
+    fn handed(&self) -> bool {
+        self.state.handed.load(Ordering::Acquire)
+    }
+
+    /// Settled, carrying media, and holding a frame to go on from.
+    fn ready(&self) -> bool {
+        let now = clock::now();
+        let media = self.liveness.media_ns.load(Ordering::Relaxed);
+        self.started.elapsed() >= STANDBY_SETTLE
+            && media != 0
+            && now.saturating_sub(media) < STANDBY_KEEP.as_nanos() as u64
+            && lock(&self.state.kept).ready(Instant::now())
+    }
+
+    fn hand_over(&self) {
+        self.state.hand_over.store(true, Ordering::Release);
+    }
+
+    /// The connection, ready for a session to go on over it from what it
+    /// kept, once [`Self::handed`]; `None` if its pinger failed meanwhile.
+    fn into_handshaken(mut self) -> Option<Handshaken> {
+        self.state.quiet.store(true, Ordering::Release);
+        let reader = self.reader.take()?.join().ok()??;
+        let writer = self.pinger.take()?.join().ok()??;
+        let socket = self.socket.try_clone().ok()?;
+        let kept = std::mem::take(&mut *lock(&self.state.kept));
+        Some(Handshaken {
+            socket,
+            reader,
+            writer,
+            liveness: self.liveness.clone(),
+            sender: self.sender.clone(),
+            encrypted: self.encrypted,
+            first: self.first,
+            info: kept.info,
+            replay: kept.messages.into_iter().map(|m| m.message).collect(),
+        })
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        self.state.quiet.store(true, Ordering::Release);
+        if self.reader.is_some() {
+            // Not handed over: close it, which ends the reader.
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(pinger) = self.pinger.take() {
+            let _ = pinger.join();
+        }
+    }
+}
+
+/// Reads a standby path until asked to hand over (true) or it ends.
+fn read_standby(
+    shared: &Shared,
+    reader: &mut Box<dyn Read + Send>,
+    state: &StandbyState,
+    liveness: &Liveness,
+) -> bool {
+    loop {
+        if state.hand_over.load(Ordering::Acquire) {
+            return true;
+        }
+        let message = match proto::read_message(reader) {
+            Ok(Some(message)) => message,
+            Ok(None) | Err(_) => return false,
+        };
+        let now = Instant::now();
+        match message {
+            Message::Pong(pong) => {
+                liveness.ponged(pong.t1);
+                // The same sender's clock: one more path's exchanges.
+                let estimate = lock(&shared.clock).clone();
+                lock(&estimate).add(exchange(pong));
+            }
+            Message::StreamInfo(info) => lock(&state.kept).info = Some(info),
+            Message::Bye(_) => return false,
+            message @ (Message::Video(_) | Message::VideoPart(_) | Message::Audio(_)) => {
+                liveness.media(clock::now());
+                lock(&state.kept).keep(message, now);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The stream of a session that moved to a better path: what the standby
+/// path kept, then the rest as it arrives, without what the session before
+/// handed the sink already, so the decoders spend no time on it. Video at or
+/// before the last frame shown is left out (JPEG) or decoded and not shown
+/// (H.264/HEVC, from the first keyframe on, as later frames need it); so is
+/// audio at or before the last packet played. Once a newer frame passes,
+/// the rest is read as it comes.
+struct Resume<R> {
+    inner: R,
+    shared: Arc<Shared>,
+    codec: Codec,
+    /// One message, re-encoded, being read out.
+    pending: io::Cursor<Vec<u8>>,
+    keyframe_seen: bool,
+    caught_up: bool,
+}
+
+impl<R: Read> Resume<R> {
+    fn new(
+        shared: Arc<Shared>,
+        kept: Vec<Message>,
+        inner: R,
+    ) -> Resume<io::Chain<io::Cursor<Vec<u8>>, R>> {
+        let codec = lock(&shared.stream).codec;
+        let mut bytes = Vec::new();
+        for message in &kept {
+            let _ = proto::encode(message, &mut bytes);
+        }
+        Resume {
+            inner: io::Cursor::new(bytes).chain(inner),
+            shared,
+            codec,
+            pending: io::Cursor::new(Vec::new()),
+            keyframe_seen: false,
+            caught_up: false,
+        }
+    }
+
+    /// The message as the session should read it, or `None` to leave it
+    /// out.
+    fn resume(&mut self, mut message: Message) -> Option<Message> {
+        let shown = self.shared.shown_ns.load(Ordering::Relaxed);
+        let heard = self.shared.heard_ns.load(Ordering::Relaxed);
+        let video = self.shared.config.video;
+        match &mut message {
+            Message::Audio(a) => {
+                if at_or_before(a.timestamp_ns, heard) {
+                    return None;
+                }
+                self.caught_up |= !video;
+            }
+            Message::Video(v) if matches!(self.codec, Codec::H264 | Codec::Hevc) => {
+                self.keyframe_seen |= v.keyframe;
+                if !self.keyframe_seen {
+                    return None;
+                }
+                if at_or_before(v.timestamp_ns, shown) {
+                    v.catch_up = true;
+                } else {
+                    self.caught_up = true;
+                }
+            }
+            Message::Video(Video { timestamp_ns, .. })
+            | Message::VideoPart(VideoPart { timestamp_ns, .. }) => {
+                if at_or_before(*timestamp_ns, shown) {
+                    return None;
+                }
+                self.caught_up = true;
+            }
+            _ => {}
+        }
+        Some(message)
+    }
+}
+
+impl<R: Read> Read for Resume<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.pending.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            if self.caught_up {
+                return self.inner.read(buf);
+            }
+            let Some(message) = proto::read_message(&mut self.inner).map_err(read_error)? else {
+                return Ok(0);
+            };
+            if let Some(message) = self.resume(message) {
+                let mut bytes = Vec::new();
+                proto::encode(&message, &mut bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+                self.pending = io::Cursor::new(bytes);
+            }
         }
     }
 }
@@ -1622,7 +2230,15 @@ enum Tried {
 }
 
 impl Attempt {
-    fn start(asks: &Asks, candidates: &[SocketAddr], bind: Option<IpAddr>) -> Attempt {
+    /// With `better_than`, only paths over a local link whose medium ranks
+    /// better go on to the handshake; the others are closed once connected,
+    /// before the sender hears anything.
+    fn start(
+        asks: &Asks,
+        candidates: &[SocketAddr],
+        bind: Option<IpAddr>,
+        better_than: Option<Link>,
+    ) -> Attempt {
         let (tx, answers) = bounded(candidates.len().max(1));
         let cancel = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Mutex::new(
@@ -1636,7 +2252,9 @@ impl Attempt {
             // It does not log: it may outlive the receiver by that much.
             let spawned = spawn("teleport-try", move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(answer) = try_path(index, addr, bind, &asks, &cancel, &sockets) {
+                    if let Some(answer) =
+                        try_path(index, addr, bind, better_than, &asks, &cancel, &sockets)
+                    {
                         let _ = tx.send(answer);
                     }
                 }));
@@ -1682,6 +2300,7 @@ fn try_path(
     index: usize,
     addr: SocketAddr,
     bind: Option<IpAddr>,
+    better_than: Option<Link>,
     asks: &Asks,
     cancel: &AtomicBool,
     sockets: &Mutex<Vec<Option<TcpStream>>>,
@@ -1690,6 +2309,9 @@ fn try_path(
     let link = stream
         .local_addr()
         .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
+    if better_than.is_some_and(|than| medium_rank(link.medium) >= medium_rank(than.medium)) {
+        return None;
+    }
     {
         // Under the lock the canceller shuts sockets down with: either this
         // one is shut down with them, or it sees the cancel.
@@ -1900,7 +2522,9 @@ fn read_messages(
             Message::VideoPart(part) => parts.add(shared, part),
             Message::Audio(audio) => {
                 let available = lock(&shared.stream).audio_tracks;
-                if shared.config.audio.playing(available) != Some(audio.track) {
+                if shared.config.audio.playing(available) != Some(audio.track)
+                    || shared.shown_before(generation, audio.timestamp_ns, true)
+                {
                     continue;
                 }
                 if let Some(timestamp_ns) = shared.to_local(audio.timestamp_ns) {
@@ -1917,6 +2541,7 @@ fn read_messages(
                         frames: audio.frames,
                         data: &audio.data,
                     });
+                    shared.heard_ns.store(audio.timestamp_ns, Ordering::Relaxed);
                 }
             }
             Message::Pong(pong) => {

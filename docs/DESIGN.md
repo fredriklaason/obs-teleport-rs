@@ -230,8 +230,9 @@ for it with a Hello capability, as `VideoPart` is.
   answers, the others get 250 ms more; then the best that answered is kept
   and the rest closed before any Hello. Best is ranked by the local
   interface the socket uses (`engine::netinfo`): wired, unknown, Wi-Fi,
-  virtual (VPN, VM bridges), then link speed, then connect time. A better
-  path that appears mid-stream is used on the next connection.
+  virtual (VPN, VM bridges), then link speed, then connect time. A path
+  over a better kind of link that appears mid-stream is moved to (coming
+  back, below); one that is only faster is used on the next connection.
   `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
   `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
   reports Wi-Fi as Ethernet otherwise); any of it may be unknown.
@@ -247,11 +248,36 @@ for it with a Hello capability, as `VideoPart` is.
   down and the next session starts on the new connection, with no race.
   A connection that delivers again first cancels the attempt. To the rest
   of the receiver it is a connection that ended and one that started; the
-  last frame is held meanwhile (§7). With no other address, the 5 s
+  last frame is held meanwhile (§7). The other addresses include the
+  sender's other addresses on the same interface (its IPv4 and IPv6
+  addresses on one network), so with a single link an outage that the
+  link recovers from can also end in a switch: whichever answers first
+  while the old connection is still quiet. With no other address, the 5 s
   silence timeout below applies as before. The sender serves the new
   connection at once; the old one ends on its write timeout once the
   socket buffers fill, or when the path carries the receiver's close. It
-  is not ended by receiver id: duplicated sources share one.
+  is not ended by receiver id: duplicated sources share one. Its backed-up
+  queue does not lower the JPEG quality (§8): the sender counts a queue
+  that backed up, or video dropped for a receiver, only once that
+  receiver is heard from after it (it pings every 500 ms), and nothing
+  arrives over the path it left.
+- **Coming back.** While a connection streams over a path whose kind of
+  link ranks below wired (by the ranking above), its watcher tries the
+  sender's other addresses every 10 s, closing before any Hello those
+  whose local link is not a better kind. One that answers runs the
+  handshake and streams beside the connection in use for 1 s: a thread
+  reads it, keeping the last 300 ms of media from a frame that decodes
+  alone, and another pings it, its pongs adding to the shared estimate of
+  the sender's clock (§7). Then, at its next message, its reader stops
+  and the watcher ends the old connection as failover does. The session
+  over the better path starts with the kept media and goes on from where
+  the old one stopped: video at or before the last frame handed to the
+  sink is left out (JPEG) or decoded and not shown (H.264/HEVC, from a
+  keyframe), audio at or before the last packet played is left out, and
+  the picture source keeps the delay it picked. The status line says
+  "Moved from Wi-Fi to wired 1 Gbit/s." A path only faster on the same
+  kind of link is not moved to, so two near-equal paths cannot take
+  turns.
 - **Blocked cable.** A candidate that times out (not refused) at a
   link-local address, over a local wired interface that has only
   link-local addresses, is a direct cable the sender's firewall drops:
@@ -447,7 +473,11 @@ out darker on the receiver.
   fastest exchange maps a packet to the same local time on both, within
   5 µs (`cargo harness --sync`). A session whose first exchange is over 1 s
   from the shared estimate means the sender's clock changed (a reboot), and
-  the estimate starts over.
+  the estimate starts over. A connection that takes over from a quiet one
+  (§5) keeps the estimate the receiver had: with no other receiver of that
+  sender to hold it, it used to start over from the new path's first
+  exchange, and a path slower one way than the other (40 ms from the
+  sender, none back) moved every timestamp 21 ms.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
@@ -456,7 +486,11 @@ out darker on the receiver.
   nearest capture + the connection's delay. Audio is stamped with the
   same delay and handed to OBS as it arrives, which holds it until then.
   The delay is picked once per connection, 1 s in, from how
-  late frames arrive, in 5 ms steps, and shown in the status line.
+  late frames arrive, in 5 ms steps, and shown in the status line. A
+  connection that took over from a quiet one (§5) picks it from 10 frames
+  from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
+  the one the receiver already had, and the first frame or two of any
+  connection come late, which is what the 100 ms leaves out.
   Audio-track sources play at the delay of the picture source of the same
   sender and follow it when it picks again. A sender that lists
   `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
@@ -518,8 +552,8 @@ out darker on the receiver.
   second or more ends, the receiver retries every 200 ms for 5 s, so a
   sender restarting its output is back within moments. A new connection's
   video still reaches OBS only after it has streamed for a second (§ OBS
-  around Teleport RS in docs/PERFORMANCE.md); meanwhile OBS shows the held
-  frame.
+  around Teleport RS in docs/PERFORMANCE.md), or about a quarter of one
+  after a failover; meanwhile OBS shows the held frame.
 
 ## 8. Backpressure
 
@@ -546,9 +580,14 @@ out darker on the receiver.
   max(2 ms, 15 % of the frame interval) twice in a row, when a report says
   it dropped frames as behind, when the sender dropped video for it, or
   when more than one frame interval of video waits in its queue (the last
-  two also cover receivers too old to report). While busy, quality drops
-  by 4, at most once a second, to 70 at the lowest (or the user's
-  quality, if lower); after 5 s clear it climbs one point a second back to
+  two also cover receivers too old to report). Those last two count once
+  the receiver is heard from after them, within 2 s: a receiver pings
+  every 500 ms, and one left behind a dead path by a failover (§5) is
+  heard from no more, so its queue backing up does not lower the quality
+  for the path it moved to (it took two steps, 90 to 82, before). While
+  busy, quality drops by 4, at most once a second, to 70 at the lowest
+  (or the user's quality, if lower); after 5 s clear it climbs one point
+  a second back to
   "JPEG Quality". It logs when it starts lowering and when quality is back,
   the minute log gives the mean and lowest quality, and the Tools dialog
   shows the quality while it is lowered. `cargo harness --rate` halves a

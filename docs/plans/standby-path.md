@@ -44,8 +44,9 @@ Corrections to the proposal:
 ## Phase 1: fail over to another path (TCP, no wire change)
 
 **Status (2026-12-10): built.** Failover, the status line, the loopback
-tests and the chaos fault `path-dies` are in. It differs from the plan
-here:
+tests, the chaos fault `path-dies`, a smoke check of the freeze in OBS
+and a fix for the quality governor following the connection left behind
+are in. It differs from the plan here:
 
 - Quiet is not "nothing for 500 ms": an encoder restart, a codec change
   or an audio-only stream can carry nothing that long while the sender is
@@ -59,17 +60,31 @@ here:
   not only a TCP connect: a connect can succeed on a path whose sender
   side is dead. The first to answer wins and the next session starts on
   it with no race of its own.
-- The sender is unchanged. It already serves a second connection from a
-  receiver at once; the old one ends on its 2 s write timeout once the
-  socket buffers fill, or when the path carries the receiver's close. In
-  the chaos run's silences of 3.4 and 4.0 s it outlived the silence and
-  ended on the close. Ending it early by
+- The sender does not end the old connection. It already serves a second
+  connection from a receiver at once; the old one ends on its 2 s write
+  timeout once the socket buffers fill, or when the path carries the
+  receiver's close. In the chaos run's silences of 3.4 and 4.0 s it
+  outlived the silence and ended on the close. Ending it early by
   receiver id would let two receivers that share an id (a duplicated
   source keeps its settings) close each other.
+- The connection left behind lowered the JPEG quality, which the plan did
+  not expect. With adaptive quality on, its queue backed up behind the
+  silent path and the governor took two steps, 90 to 82 (loopback,
+  640×480 noise at 30 fps, 2 of 2 runs), before the write timeout ended
+  it. The sender now counts a queue that backed up, or video dropped for
+  a receiver, only once that receiver is heard from after it (pings come
+  every 500 ms); over a dead path nothing comes. Quality stayed at 90 in
+  5 of 5 runs. No wire change. Real congestion still counts, a ping later
+  at most: `cargo harness --rate --check` afterwards dropped nothing in
+  the halved step, held 82 to 90 (mean 84.6) with p95 latency 39 ms, and
+  was back at 90 3 s after the link recovered, as before.
 - Measured on loopback: frames show again 560 to 610 ms after the path
   goes silent (5 runs), 585 to 742 ms in two chaos runs (seed 11), down
-  from 5 s and more. In OBS the picture waits 1 s more for the new
-  connection's delay; `cargo xtask smoke` has not measured it.
+  from 5 s and more. In OBS (`cargo xtask smoke --release`, which
+  silences the Wi-Fi address of a relay and lets the source move to a
+  loopback one) the picture was frozen 1567 to 1617 ms in four runs with
+  the 1 s settle, and 800 to 917 ms in ten with the shorter one of
+  phase 2.
 
 - While a connection is streaming video and nothing at all has arrived
   for 500 ms (frames come every 17 ms, pongs every 500 ms), race the
@@ -91,7 +106,48 @@ smoke measurement of the frozen time; README ("Rides out a bad moment").
 
 ## Phase 2: come back, and settle sooner
 
-**Status (2026-12-10):** not built.
+**Status (2026-12-10): built.** It differs from the plan here:
+
+- Shorter settle: a connection that took over picks its delay from 10
+  frames from 100 ms in (`Timing::took_over`), not after 1 s. Counting
+  from the first frame (frozen 700 to 750 ms, three runs) picked a delay
+  20 ms above the one before the move twice: a connection's first one or
+  two frames arrive 18 to 42 ms after capture where the rest take 5 ms.
+  From 100 ms in, all five runs picked the delay of before the move, and
+  as many ticks showed a new frame in the 2 s after as before the cut.
+- The plan assumed the clock estimate was already settled on a
+  reconnect; it was not. The estimate is shared per sender only while a
+  receiver holds it, and the receiver let go of it between sessions, so
+  with one source the new connection started over from its first
+  exchange. It now keeps it across a failover and a move back (on a path
+  40 ms slower from the sender than to it, starting over moved
+  timestamps 21 ms).
+- Coming back is make-before-break as planned, with these choices. Only
+  a better kind of link (wired over unknown over Wi-Fi over virtual) is
+  moved to, not a faster link of the same kind, so two near-equal paths
+  cannot take turns. The other addresses are connected every 10 s and
+  those over a link that is not better are closed before any Hello, so
+  the sender logs nothing for them. The new connection streams beside
+  the old for 1 s on a thread of its own that keeps the last 300 ms of
+  media; at the swap the next session starts with that and leaves out
+  what the old one already handed the sink (H.264/HEVC from a keyframe,
+  decoded and not shown up to there), so the decoders do not spend the
+  swap on frames already shown. The generation counter, hold and prompt
+  destroy are unchanged: to them the swap is one session ending and the
+  next starting. The picture source keeps its delay.
+- Measured on loopback (a receiver moved from 127.0.0.1 to the sender's
+  Wi-Fi address, frames and audio every 16 ms): no frame or audio packet
+  repeated or out of order in 14 runs, and the widest gap between shown
+  frames at the move was the push interval, 20 ms, in 9 of 10 runs and
+  37 ms (one frame skipped) in one; before the session skipped what was
+  already shown, 3 of 4 runs skipped one or two frames. In OBS
+  (`cargo xtask smoke --release`, moving back from the loopback relay to
+  the Wi-Fi one after the failover): no tick showed an older frame in
+  five runs, and the longest stretch without a new frame from the
+  revival on was 17 to 33 ms, one 60 fps tick at most, in four; 50 ms in
+  a full smoke run on a loaded machine whose 2 s before the cut had
+  33 ms too. Coming back on H.264/HEVC is covered by the code path only,
+  not measured.
 
 - Coming back. On a path ranked below another known address (Wi-Fi while
   a wired address exists), race the better addresses every 10 s. When

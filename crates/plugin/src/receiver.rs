@@ -437,9 +437,22 @@ impl FrameSink for Sink {
     }
 
     fn status(&self, status: &Status) {
-        if let Status::Connected { sends_video, .. } = status {
+        if let Status::Connected {
+            sends_video,
+            failed_over,
+            moved_from,
+            ..
+        } = status
+        {
             self.sends_video.store(*sends_video, Ordering::Relaxed);
-            lock(&self.timing).reset();
+            let mut timing = lock(&self.timing);
+            if failed_over.is_some() {
+                timing.took_over();
+            } else if moved_from.is_none() {
+                timing.reset();
+            }
+            // A move to a better path goes on with the same stream from
+            // where the path before stopped: the delay picked stays.
         }
         *lock(&self.connected) = match status {
             Status::Connected { addr, .. } => Some(*addr),
@@ -465,15 +478,18 @@ fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
             encrypted,
             unwanted_video,
             failed_over,
+            moved_from,
             ..
         }) => {
             let mut how = vec![];
             if track.is_none() {
                 how.push(codec_name(codec).to_owned());
             }
-            let moved = failed_over.map_or(String::new(), |lost| {
-                format!(" {}", failover_text(lost, *link))
-            });
+            let moved = match (failed_over, moved_from) {
+                (Some(lost), _) => format!(" {}", failover_text(*lost, *link)),
+                (None, Some(from)) => format!(" {}", moved_up_text(*from, *link)),
+                (None, None) => String::new(),
+            };
             let link = link.to_string();
             if !link.is_empty() {
                 how.push(link);
@@ -541,6 +557,21 @@ fn failover_text(lost: Link, now: Link) -> String {
     match now.to_string() {
         now if now.is_empty() => format!("{lost}; now on another."),
         now => format!("{lost}; now on {now}."),
+    }
+}
+
+/// "Moved from Wi-Fi to wired 1 Gbit/s.": the connection moved to a better
+/// path while the one it was on still worked (docs/DESIGN.md §5).
+fn moved_up_text(from: Link, now: Link) -> String {
+    let from = match from.medium {
+        Medium::Wired => "Moved from another wired path",
+        Medium::Wireless => "Moved from Wi-Fi",
+        Medium::Virtual => "Moved from a virtual path",
+        Medium::Unknown => "Moved from the path it was on",
+    };
+    match now.to_string() {
+        now if now.is_empty() => format!("{from} to a better one."),
+        now => format!("{from} to {now}."),
     }
 }
 
@@ -941,6 +972,7 @@ mod tests {
             unwanted_video: false,
             sends_video: true,
             failed_over: None,
+            moved_from: None,
         }
     }
 
@@ -981,6 +1013,14 @@ mod tests {
         assert_eq!(
             failover_text(Link::UNKNOWN, Link::UNKNOWN),
             "Lost the path it was on; now on another."
+        );
+        let mut status = connected(wired, None);
+        if let Status::Connected { moved_from, .. } = &mut status {
+            *moved_from = Some(wifi);
+        }
+        assert_eq!(
+            describe(Some(&status), None),
+            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 1 Gbit/s, encrypted). Moved from Wi-Fi to wired 1 Gbit/s."
         );
     }
 
