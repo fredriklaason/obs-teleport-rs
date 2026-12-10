@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A receiver that read the sender's first clock answer late no longer
+  reports a transit floor that is too low, down to 0, for the whole
+  connection. A sender with "Lower Quality When the Network Is Busy" on
+  could then read every later report as queueing and keep the quality at
+  its lowest. The floor now leaves out a connection's first reports,
+  while the clock estimate may still be off.
 - A sender on macOS with an automatic port (0, the default) no longer
   takes a port another program already listens on over IPv4. macOS could
   hand it one; receivers reaching the sender over IPv4 then connected to

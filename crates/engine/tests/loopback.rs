@@ -679,12 +679,14 @@ fn the_receiver_reports_latency_and_rates_and_the_sender_lists_it() {
     assert_eq!(receivers.len(), 1);
     assert_eq!(receivers[0].name, "test receiver");
 
-    // Reports go out with every ping, twice a second; the first that
-    // covers frames counts them and their transit.
+    // Reports go out with every ping, twice a second, and count the frames
+    // since the one before and their transit: frames keep coming, so
+    // whichever report is the latest has some.
     let deadline = Instant::now() + WAIT;
     let report = loop {
+        push_frame(&sender, 100, engine::clock::now());
         let report = sender.receivers()[0].report;
-        if let Some(report) = report.filter(|r| r.rtt_min_us > 0 && r.transit_floor_us > 0) {
+        if let Some(report) = report.filter(|r| r.frames > 0 && r.rtt_min_us > 0) {
             break report;
         }
         assert!(
@@ -694,7 +696,13 @@ fn the_receiver_reports_latency_and_rates_and_the_sender_lists_it() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(report.rtt_min_us <= report.rtt_us, "{report:?}");
-    assert!(report.transit_floor_us < 1_000_000, "{report:?}");
+    // Not that the transit is above zero: in one process it is less than
+    // the clock estimate may be off by, and then reads as 0.
+    assert!(report.transit_p90_us < 1_000_000, "{report:?}");
+    assert!(
+        report.transit_floor_us <= report.transit_p50_us,
+        "{report:?}"
+    );
     assert_eq!(report.dropped, 0, "{report:?}");
 }
 
@@ -1505,6 +1513,18 @@ fn hand_sender_for(
     audio: engine::AudioWanted,
     codecs: Vec<Codec>,
 ) -> (TcpStream, Receiver, Hello, Vec<Message>) {
+    hand_sender_with(sink, video, audio, codecs, Duration::ZERO)
+}
+
+/// [`hand_sender_for`] whose first Pong reaches the receiver `pong_held`
+/// after it was stamped, as when the receiver is slow to read it.
+fn hand_sender_with(
+    sink: &Arc<Recorder>,
+    video: bool,
+    audio: engine::AudioWanted,
+    codecs: Vec<Codec>,
+    pong_held: Duration,
+) -> (TcpStream, Receiver, Hello, Vec<Message>) {
     let discovery = Arc::new(Discovery::new().unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1547,6 +1567,7 @@ fn hand_sender_for(
         }
     };
     let now = engine::clock::now();
+    std::thread::sleep(pong_held);
     proto::write_message(
         &mut stream,
         &Message::Pong(proto::Pong {
@@ -1667,6 +1688,78 @@ fn a_receiver_shows_whole_frames_from_a_sender_that_sends_no_parts() {
     .unwrap();
     let events = sink.wait_for("the frame", |e| !Recorder::videos(e).is_empty());
     assert!(Recorder::videos(&events)[0].1.abs_diff(90) <= 2);
+}
+
+/// The receiver's first clock exchange alone places the sender's clock
+/// until the second, and is off by half of whatever held its Pong up. The
+/// frames of that time then read as arriving before they were captured, a
+/// transit of 0, which became the floor for the whole connection: every
+/// later report read as queueing by its whole transit.
+#[test]
+fn a_late_first_pong_does_not_set_the_transit_floor() {
+    let sink = Arc::new(Recorder::default());
+    // The clock starts 5 ms off, and settles half a second after the
+    // second exchange (10 ms at the 20 ms a second it moves).
+    let (mut stream, _receiver, ..) = hand_sender_with(
+        &sink,
+        true,
+        engine::AudioWanted::Track(AUDIO_TRACK),
+        vec![Codec::Jpeg, Codec::Reports],
+        Duration::from_millis(10),
+    );
+    let jpeg: Vec<u8> = frame_parts(90).into_iter().flat_map(|p| p.2).collect();
+    let writer = Mutex::new(stream.try_clone().unwrap());
+    let done = AtomicBool::new(false);
+    let mut reports = Vec::new();
+    std::thread::scope(|scope| {
+        // A steady 50 frames a second, each 2 ms on its way. Steady,
+        // because a receiver that gets nothing for 200 ms pings at once,
+        // without a report.
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let video = proto::Video {
+                    timestamp_ns: engine::clock::now() - 2 * MS,
+                    keyframe: true,
+                    catch_up: false,
+                    data: jpeg.clone(),
+                    alpha: Vec::new(),
+                };
+                if proto::write_message(&mut *writer.lock().unwrap(), &Message::Video(video))
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // Five reports: the fifth covers the frames from 2.0 s on.
+        let deadline = Instant::now() + WAIT;
+        while reports.len() < 5 && Instant::now() < deadline {
+            match proto::read_message(&mut stream) {
+                Ok(Some(Message::Ping(ping))) => {
+                    let now = engine::clock::now();
+                    let pong = Message::Pong(proto::Pong {
+                        t1: ping.t1,
+                        t2: now,
+                        t3: now,
+                    });
+                    if proto::write_message(&mut *writer.lock().unwrap(), &pong).is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(Message::ReceiverReport(report))) => reports.push(report),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert_eq!(reports.len(), 5, "the connection ended early: {reports:?}");
+    let last = reports[4];
+    assert!(
+        last.frames > 0 && last.transit_floor_us >= 1_000,
+        "the floor is not the frames' 2 ms: {reports:?}"
+    );
 }
 
 #[test]

@@ -2401,7 +2401,10 @@ fn add_exchange(shared: &Shared, exchange: Exchange) {
     let mut stats = lock(&shared.stats);
     stats.rtt_ns = rtt;
     let round_trip = exchange.t4.saturating_sub(exchange.t1);
-    stats.exchange(round_trip.saturating_sub(exchange.t3.saturating_sub(exchange.t2)));
+    stats.exchange(
+        exchange.t4,
+        round_trip.saturating_sub(exchange.t3.saturating_sub(exchange.t2)),
+    );
 }
 
 fn read_media(

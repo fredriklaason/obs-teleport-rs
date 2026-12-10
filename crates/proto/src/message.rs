@@ -276,7 +276,10 @@ pub struct ReceiverReport {
     pub transit_p50_us: u32,
     pub transit_p90_us: u32,
     /// Lowest `transit_p50_us` of this connection: transit with the link
-    /// empty, the baseline queueing adds to.
+    /// empty, the baseline queueing adds to. Reports from the connection's
+    /// first moments, while the receiver's clock estimate may still carry
+    /// its first exchange's error, do not count toward it; until one does
+    /// it is this report's `transit_p50_us`.
     pub transit_floor_us: u32,
     /// Round trip of the latest clock exchange, and the fastest of this
     /// connection.
