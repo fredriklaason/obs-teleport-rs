@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -39,7 +39,7 @@ use crate::clock;
 use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor};
 use crate::tcpinfo::{self, TcpLog};
-use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, lock};
+use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock};
 
 /// How much media a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -429,7 +429,7 @@ impl Drop for Sender {
             conn.close();
         }
         for (_, (socket, _)) in lock(&self.shared.sockets).drain() {
-            let _ = socket.shutdown(Shutdown::Both);
+            hang_up(&socket);
         }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -881,7 +881,7 @@ fn accept(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr) {
                 thread_shared.context()
             );
             if let Some((socket, _)) = socket {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+                hang_up(&socket);
             }
         }
     });
@@ -903,7 +903,7 @@ fn expire_handshakes(shared: &Shared) {
     let now = Instant::now();
     for (socket, deadline) in lock(&shared.sockets).values() {
         if deadline.is_some_and(|d| d <= now) {
-            let _ = socket.shutdown(Shutdown::Both);
+            hang_up(socket);
         }
     }
 }
@@ -1641,7 +1641,7 @@ impl Conn {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         if let Some(socket) = &self.socket {
-            let _ = socket.shutdown(Shutdown::Both);
+            hang_up(socket);
         }
         self.ready.notify_all();
     }

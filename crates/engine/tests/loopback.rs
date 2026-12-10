@@ -2477,6 +2477,41 @@ fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
     drop(receiver);
 }
 
+/// Over a pulled cable nothing arrives to say the other end closed, so each
+/// end has to stop on its own. Shutting a socket down wakes the thread
+/// reading it on Unix and not on Windows, where the receiver then waited
+/// out its 5 s of silence and the sender the keepalive.
+#[test]
+fn both_ends_of_a_silent_path_stop_promptly() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "silent stop");
+    let path = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let receiver = path_receiver(&discovery, "silent-stop", path.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    push_frame(&sender, 100, engine::clock::now());
+    sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty());
+    path.set_silent(true);
+    // Both readers are waiting again.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = Instant::now();
+    drop(receiver);
+    let receiver_took = started.elapsed();
+    let started = Instant::now();
+    drop(sender);
+    let sender_took = started.elapsed();
+    eprintln!("the receiver stopped in {receiver_took:?}, the sender in {sender_took:?}");
+    assert!(
+        receiver_took < Duration::from_secs(2),
+        "receiver drop took {receiver_took:?}"
+    );
+    assert!(
+        sender_took < Duration::from_secs(2),
+        "sender drop took {sender_took:?}"
+    );
+}
+
 #[test]
 fn a_path_quiet_for_a_moment_is_kept() {
     let discovery = Arc::new(Discovery::new().unwrap());

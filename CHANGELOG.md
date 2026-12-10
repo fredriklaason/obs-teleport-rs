@@ -32,6 +32,11 @@
   the JPEG quality while it waits out the sender's write timeout (it took
   quality from 90 to 82 in a test). The sender now counts a receiver's
   backed-up queue only once that receiver is heard from after it.
+- On Windows, a connection over a path that carries nothing (a pulled
+  cable) ends at once when OBS ends it. It used to wait there: removing
+  or changing a receiving source could freeze OBS for up to 5 s, and
+  stopping a sender until Windows gave the connection up. The moves to
+  another path above depend on it too.
 - The once-a-minute log line on each side, and the line logged when a
   connection ends, carry the TCP counters the operating system keeps for
   the connection: segments resent (bytes on Windows) and retransmission

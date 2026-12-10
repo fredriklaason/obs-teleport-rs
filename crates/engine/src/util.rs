@@ -80,6 +80,34 @@ pub(crate) fn keepalive(stream: &std::net::TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
+/// Ends a connection from a thread other than the one reading it: shuts
+/// the socket down both ways, after which the thread in a read on it
+/// returns and every later read or write fails.
+///
+/// On Unix the shutdown alone wakes that read. On Windows it does not: a
+/// read already waiting stays until something arrives or its timeout
+/// passes, and over a path that carries nothing (a pulled cable) nothing
+/// arrives. So the waiting read is cancelled there as well. Shut down
+/// first, the socket then refuses the read that follows, whatever the
+/// cancelled one returned.
+pub(crate) fn hang_up(socket: &std::net::TcpStream) {
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: the handle is this open socket's for as long as `socket`
+        // is borrowed, and a null OVERLAPPED asks for every operation this
+        // process has waiting on it. Nothing is read or written through
+        // the pointers. A clone of the socket is another handle to the
+        // same socket, so this reaches a read made through any of them.
+        unsafe {
+            CancelIoEx(socket.as_raw_socket() as usize as HANDLE, std::ptr::null());
+        }
+    }
+}
+
 /// Cuts `name` to the protocol's string limit at a character boundary.
 pub(crate) fn fit_name(mut name: String) -> String {
     let max = proto::limits::STRING;

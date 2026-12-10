@@ -6,7 +6,7 @@ disagrees with it, and then lays out phases that can ship one at a time.
 The hold-frame and audio buses plans are built, phases 1 and 2 of rate
 control, and part A of auto mode; the rest is not. Two more plans were
 added later the same day, a standby path and measured sync. The standby
-path's failover (its phase 1) is built; measured sync is not started.
+path is built; measured sync is not started.
 
 | Plan | Ships first | Depends on |
 |---|---|---|
@@ -19,9 +19,8 @@ path's failover (its phase 1) is built; measured sync is not started.
 
 Suggested order: hold-frame, audio buses phases 0–1, rate control phase 1,
 auto mode, then strip skipping if its measurements justify it. Of the two
-later plans, the standby path and measured sync's phase 1 can go any
-time; measured sync's phase 0 is a measurement to start early, since the
-rest of that plan waits on it.
+later plans, measured sync's phase 1 can go any time; its phase 0 is a
+measurement to start early, since the rest of that plan waits on it.
 
 ## Wire changes across the plans
 
