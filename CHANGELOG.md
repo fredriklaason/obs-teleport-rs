@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-10)
 
 - Picture and sound play a fixed delay after capture, the same on every
   connection over the same network, so a microphone on the streaming PC
