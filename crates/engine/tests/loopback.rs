@@ -2214,6 +2214,14 @@ impl Drop for Path {
     }
 }
 
+/// The id a path test announces and looks up its sender under: `id`, with
+/// this process's own. Announcements reach every process on the network,
+/// and discovery keeps one entry per id, so under a fixed id two runs of
+/// these tests at once were handed each other's sender.
+fn own(id: &str) -> String {
+    format!("{id}-{}", std::process::id())
+}
+
 /// A receiver of the sender announced as `id`, which it last reached at
 /// `remembered`.
 fn path_receiver(
@@ -2227,7 +2235,7 @@ fn path_receiver(
             id: format!("receiver-{id}"),
             name: format!("receiver {id}"),
             target: Target::Discovered {
-                id: id.into(),
+                id: own(id),
                 remembered: Some(remembered),
             },
             bind: None,
@@ -2245,6 +2253,7 @@ fn path_receiver(
 /// Announces the sender at `port` under `id` on every interface and waits
 /// until discovery has it: the sender's other addresses.
 fn announce_other_paths(discovery: &Discovery, id: &str, port: u16) -> engine::Announcer {
+    let id = &own(id);
     let announcer = discovery
         .announce(
             &proto::announce::Announce {
