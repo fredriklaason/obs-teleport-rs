@@ -16,6 +16,7 @@ pub mod frontend;
 mod guard;
 mod log;
 mod module;
+mod newer;
 mod output;
 mod properties;
 mod signal;
@@ -38,10 +39,10 @@ pub use log::{Level, log};
 pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
 pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
 pub use properties::{InfoKind, Properties, PropertiesView, Property, PropertyView, TextKind};
-pub use signal::GlobalSignal;
+pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{
-    InputSource, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut, register_input,
-    register_settings_source,
+    InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,
+    register_input, register_settings_source,
 };
 pub use view::{CanvasHandle, CanvasInfo, RawVideoTap, VideoRef, View, extra_canvases};
 

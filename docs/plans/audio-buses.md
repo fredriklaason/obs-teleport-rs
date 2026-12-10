@@ -1,7 +1,13 @@
 # Plan: audio buses and return audio
 
-**Status (2026-12-10): phases 0 and 1 built**; phase 2 (the monitoring
-checkbox and the loop warning) is not. Changes from the plan below: the
+**Status (2026-12-10): built.** Phase 2 differs from the plan: OBS 33
+replaced the monitoring type with monitoring on/off, and only unticked
+tracks keep a source out of the output there, so "Play Only on This PC"
+turns monitoring on and unticks the source's tracks (restoring them when
+unticked) rather than setting Monitor Only; the loop warning flags a source
+only when its sender's address also receives this OBS's audio, so a third
+PC's camera with audio is not flagged. Phases 0 and 1 changed from the
+plan below too: the
 source is called "Teleport RS Audio Track", since a filter is already
 called "Teleport RS (Audio)"; `Subscribe` goes right before the first
 `Ping`, not after it, so the sender registers the connection already

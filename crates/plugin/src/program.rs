@@ -28,6 +28,7 @@ pub const SETTINGS_ID: &CStr = c"obs-teleport-rs-settings";
 const ENABLED: &CStr = c"enabled";
 const ENABLED_WARNING: &CStr = c"enabled-warning";
 const RECEIVERS: &CStr = c"receivers";
+const ECHO: &CStr = c"echo";
 const TRACKS: [&CStr; 6] = [
     c"track-1", c"track-2", c"track-3", c"track-4", c"track-5", c"track-6",
 ];
@@ -334,6 +335,32 @@ fn receivers_text() -> String {
     }
 }
 
+/// (receiver address, tracks) of the audio this OBS's output sends.
+pub fn sent_audio() -> Vec<(std::net::IpAddr, u8)> {
+    let routes = lock(&ROUTES).clone();
+    routes
+        .iter()
+        .flat_map(|r| r.sender.audio_receivers())
+        .collect()
+}
+
+/// The echo warning: receiving sources that play on the tracks sent back to
+/// the PC their audio comes from.
+fn echo_text() -> Option<String> {
+    let echoes = crate::receiver::echoes(&sent_audio());
+    if echoes.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "Echo: these sources play audio from a PC this OBS sends its audio back to, so that PC's stream plays it twice:",
+    );
+    for (name, tracks) in echoes {
+        text += &format!("\n'{name}' on {}", crate::receiver::tracks_text(tracks));
+    }
+    text += "\nIn each, tick Play Only on This PC, or untick those tracks in its Advanced Audio Properties.";
+    Some(text)
+}
+
 /// Raw frames for JPEG. Video only: audio comes from the route's taps.
 pub struct RawCanvasOutput {
     output: OutputRef,
@@ -521,6 +548,9 @@ impl SettingsSource for SettingsDialog {
             InfoKind::Warning,
         );
         props.add_info(RECEIVERS, &receivers_text(), InfoKind::Normal);
+        if let Some(echo) = echo_text() {
+            props.add_info(ECHO, &echo, InfoKind::Warning);
+        }
         sender::sender_properties(props);
         encoding::properties(props);
         for (i, key) in TRACKS.iter().enumerate() {

@@ -5,7 +5,7 @@
 
 use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -13,7 +13,10 @@ use std::time::Duration;
 use engine::media::FrameRef;
 use engine::proto::{Codec, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
-use obs::{DataRef, InfoKind, InputSource, Level, Properties, SourceRef, TextKind, sys};
+use obs::{
+    DataRef, InfoKind, InputSource, Level, Monitoring, Properties, SourceRef, SourceSignal,
+    TextKind, sys,
+};
 
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
@@ -28,6 +31,11 @@ const INTERFACE: &CStr = c"interface";
 const PAIRING_CODE: &CStr = c"pairing-code";
 /// OBS audio track to play, 1–6; 0 for none (video only).
 const AUDIO_TRACK: &CStr = c"audio-track";
+/// Play Only on This PC: ticked while the source is in no stream (no track
+/// ticked in Advanced Audio Properties, or OBS 32's Monitor Only).
+const MONITOR_ONLY: &CStr = c"monitor-only";
+/// The tracks to tick again when Play Only on This PC is unticked.
+const RESTORE_TRACKS: &CStr = c"monitor-only-tracks";
 /// What to show while the sender is gone: "0", "5" (seconds) or "forever".
 const HOLD: &CStr = c"hold";
 const HOLD_FOREVER: &str = "forever";
@@ -76,7 +84,128 @@ pub struct Receiver<K: Kind> {
     sink: Arc<Sink>,
     id: String,
     running: Arc<Mutex<Option<Running>>>,
+    /// Keeps [`MONITOR_ONLY`] in step with the source's audio settings.
+    _audio_settings: Vec<SourceSignal>,
     kind: PhantomData<K>,
+}
+
+/// Every receiving source in this OBS, for the echo check. A source leaves
+/// in its `Drop`, before OBS frees it, and the check runs under this lock,
+/// so it never reads a freed source.
+static SINKS: Mutex<Vec<Arc<Sink>>> = Mutex::new(Vec::new());
+
+impl<K: Kind> Drop for Receiver<K> {
+    fn drop(&mut self) {
+        lock(&SINKS).retain(|sink| !Arc::ptr_eq(sink, &self.sink));
+    }
+}
+
+/// The tracks of `sink`'s audio that go back to the PC it receives from:
+/// it plays on this PC's stream mix (not Monitor Only), on tracks that this
+/// OBS's Teleport RS output sends to a receiver at that PC's address.
+/// `sent` holds (receiver address, tracks sent to it).
+fn echo_tracks(sink: &Sink, sent: &[(IpAddr, u8)]) -> u8 {
+    let Some(from) = *lock(&sink.connected) else {
+        return 0;
+    };
+    let sent_back = sent
+        .iter()
+        .filter(|(ip, _)| *ip == from.ip())
+        .fold(0, |bits, (_, tracks)| bits | tracks);
+    let mixers = sink.source.audio_mixers();
+    if sent_back == 0 || out_of_stream(mixers, sink.source.monitoring()) {
+        return 0;
+    }
+    // Only the six tracks Teleport RS sends exist in `sent_back`.
+    (mixers & u32::from(sent_back)) as u8
+}
+
+/// (source name, tracks) of every receiving source whose audio goes back to
+/// the PC it comes from: that PC's stream hears it twice.
+pub fn echoes(sent: &[(IpAddr, u8)]) -> Vec<(String, u8)> {
+    if sent.is_empty() {
+        return Vec::new();
+    }
+    lock(&SINKS)
+        .iter()
+        .filter_map(|sink| {
+            let tracks = echo_tracks(sink, sent);
+            (tracks != 0).then(|| (sink.source.name(), tracks))
+        })
+        .collect()
+}
+
+/// "Track 1" or "Tracks 1 and 3".
+pub fn tracks_text(tracks: u8) -> String {
+    let numbers: Vec<String> = (0..8)
+        .filter(|n| tracks & (1 << n) != 0)
+        .map(|n| (n + 1).to_string())
+        .collect();
+    match numbers.as_slice() {
+        [one] => format!("Track {one}"),
+        [rest @ .., last] => format!("Tracks {} and {last}", rest.join(", ")),
+        [] => "no track".into(),
+    }
+}
+
+/// OBS's six audio tracks, as audio mixer bits.
+const TRACK_MIXERS: u32 = 0x3F;
+
+/// Whether a source with these tracks and monitoring stays out of this
+/// OBS's stream, recordings and Teleport RS output: no track ticked, or
+/// OBS 32's Monitor Only.
+fn out_of_stream(mixers: u32, monitoring: Monitoring) -> bool {
+    mixers & TRACK_MIXERS == 0 || monitoring == Monitoring::MonitorOnly
+}
+
+/// Applies the Play Only on This PC box when it differs from the source:
+/// ticked turns monitoring on and unticks every track, remembering them;
+/// unticked ticks them again and turns monitoring off. They differ only
+/// when the user just changed the box: a change made in Advanced Audio
+/// Properties moves the box through [`follow_audio_settings`].
+fn apply_monitoring(source: SourceRef, settings: DataRef<'_>) {
+    let wanted = settings.bool(MONITOR_ONLY);
+    let mixers = source.audio_mixers();
+    if wanted == out_of_stream(mixers, source.monitoring()) {
+        return;
+    }
+    // Each change moves the box through the signals; the last one leaves
+    // it as wanted.
+    if wanted {
+        settings.set_int(RESTORE_TRACKS, mixers.into());
+        source.set_monitoring(true);
+        source.set_audio_mixers(0);
+    } else {
+        let restore = u32::try_from(settings.int(RESTORE_TRACKS)).unwrap_or(0);
+        source.set_audio_mixers(if restore & TRACK_MIXERS == 0 {
+            TRACK_MIXERS
+        } else {
+            restore
+        });
+        source.set_monitoring(false);
+    }
+}
+
+/// Keeps the box in step with the source's tracks and monitoring, however
+/// they change. OBS emits both signals before storing the new value, so
+/// each reads its own value from the signal and the other from the source.
+fn follow_audio_settings(source: SourceRef) -> Vec<SourceSignal> {
+    let set_box = move |out: bool| source.settings().view().set_bool(MONITOR_ONLY, out);
+    [
+        SourceSignal::connect(source, c"audio_mixers", move |data| {
+            if let Some(mixers) = data.int(c"mixers") {
+                set_box(out_of_stream(mixers as u32, source.monitoring()));
+            }
+        }),
+        SourceSignal::connect(source, c"audio_monitoring", move |data| {
+            if let Some(monitoring) = data.monitoring() {
+                set_box(out_of_stream(source.audio_mixers(), monitoring));
+            }
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 struct Running {
@@ -268,6 +397,13 @@ impl<K: Kind> Receiver<K> {
             .as_ref()
             .and_then(|running| running.receiver.stats());
         drop(running);
+        let echo = echo_tracks(&self.sink, &crate::program::sent_audio());
+        if echo != 0 {
+            text += &format!(
+                "\nEcho: this OBS sends {} back to the PC this audio comes from, so its stream plays it twice. Tick Play Only on This PC.",
+                tracks_text(echo)
+            );
+        }
         if let Some(stats) = stats {
             text += "\n";
             text += &stats.summary();
@@ -373,6 +509,7 @@ impl<K: Kind> InputSource for Receiver<K> {
             id = uuid::Uuid::new_v4().to_string();
             settings.set_string(RECEIVER_ID, &id);
         }
+        let audio_settings = follow_audio_settings(source);
         let receiver = Receiver {
             lifecycle: Lifecycle::new(),
             sink: Arc::new(Sink {
@@ -385,8 +522,12 @@ impl<K: Kind> InputSource for Receiver<K> {
             }),
             id,
             running: Arc::new(Mutex::new(None)),
+            _audio_settings: audio_settings,
             kind: PhantomData,
         };
+        lock(&SINKS).push(receiver.sink.clone());
+        // Not applied here: OBS loads a saved source's tracks and
+        // monitoring after `create`, which move the box through the signals.
         if K::VIDEO {
             source.set_async_unbuffered(settings.bool(UNBUFFERED));
         }
@@ -395,6 +536,7 @@ impl<K: Kind> InputSource for Receiver<K> {
     }
 
     fn update(&self, settings: DataRef<'_>) {
+        apply_monitoring(self.sink.source, settings);
         if K::VIDEO {
             self.sink
                 .source
@@ -421,6 +563,7 @@ impl<K: Kind> InputSource for Receiver<K> {
         settings.set_default_string(INTERFACE, "");
         settings.set_default_string(PAIRING_CODE, "");
         settings.set_default_int(AUDIO_TRACK, 1);
+        settings.set_default_bool(MONITOR_ONLY, false);
         settings.set_default_string(HOLD, DEFAULT_HOLD);
     }
 
@@ -484,6 +627,11 @@ impl<K: Kind> InputSource for Receiver<K> {
                 "The sender's audio track this source plays, on its own mixer fader. Add one source per track. No video is sent to this source; the sender ticks which tracks it sends in its Teleport RS settings.",
             );
         }
+        props
+            .add_bool(MONITOR_ONLY, "Play Only on This PC (Monitoring)")
+            .long_description(
+                "Plays this source on OBS's monitoring device (Settings → Audio → Advanced) and keeps it out of this OBS's stream, recordings and Teleport RS output: turns on its Audio Monitoring and unticks all its tracks in Advanced Audio Properties. Unticking ticks them again. Tick it for alerts sent back from the streaming PC to your headset; otherwise they return to the streaming PC and play twice on stream.",
+            );
         if K::VIDEO {
             let mut list = props.add_list(HOLD, "When the Sender Is Gone");
             for (label, value) in HOLDS {

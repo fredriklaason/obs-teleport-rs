@@ -172,9 +172,17 @@ which the source drops, and its status line says so.
 **Alerts in your headset.** To hear the streaming PC's alerts on the
 gaming PC, add the "Teleport RS (Audio)" filter to the alert source on the
 streaming PC and a "Teleport RS" source on the gaming PC that receives it.
-On the gaming PC, set that source's Audio Monitoring to "Monitor Only (mute
-output)" (Edit → Advanced Audio Properties). Without it the alerts reach a
-track the gaming PC sends, and the stream hears them twice.
+In that source, tick **Play Only on This PC (Monitoring)**: it turns on the
+source's Audio Monitoring and unticks all its tracks in Advanced Audio
+Properties, so you hear the alerts on OBS's monitoring device (Settings →
+Audio → Advanced) and the gaming PC sends them nowhere. Unticking ticks
+the tracks again. Without it the alerts reach a track the gaming PC sends
+back, and the stream hears them twice: the gaming PC's Tools → Teleport RS
+dialog and the source's status line warn about it.
+
+OBS 33 dropped "Monitor Only (mute output)": monitoring no longer keeps a
+source out of the stream, only its unticked tracks do. The box works the
+same on OBS 32 and 33.
 
 ## Which network?
 

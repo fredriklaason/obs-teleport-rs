@@ -208,6 +208,24 @@ video stream on the wire. The video source's Audio Track can be "None
 (video only)". Each is its own connection rather than a tap on the video
 source's, so no source's lifetime depends on another's (§9).
 
+Return audio (alerts from the streaming PC in the gaming PC's headset) is
+a receiving source on the gaming PC that must stay out of what the gaming
+PC sends. "Play Only on This PC" turns its monitoring on and unticks its
+tracks, remembering them for when it is unticked: OBS 33 replaced the
+monitoring type with on/off, so unticked tracks are the only exclusion
+that works on both 32 and 33. The box follows the source's `audio_mixers`
+and `audio_monitoring` signals, so changes in Advanced Audio Properties
+move it. On OBS 33 the plugin calls `obs_source_*_monitoring_enabled`,
+looked up at run time in the libobs image (`crates/obs/src/newer.rs`), so
+it still loads on 32 and never calls the deprecated type functions, which
+log a warning each time there.
+
+The echo check matches addresses: a receiving source echoes when its
+sender's IP is also an IP the program sender sends audio to, and the
+source plays on one of those tracks (not out of the stream). Receiving a
+third PC's camera with its audio is intended and is not flagged. The Tools
+dialog lists echoing sources; each source's status line says so too.
+
 ### JPEG path
 
 - `turbojpeg` crate with bundled static libjpeg-turbo.
