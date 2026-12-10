@@ -883,7 +883,10 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
         id: shared.config.id.clone(),
         name: shared.config.name.clone(),
-        codecs: vec![shared.config.codec, Codec::Subscribe, Codec::Reports],
+        codecs: [shared.config.codec, Codec::Subscribe, Codec::Reports]
+            .into_iter()
+            .chain((!shared.config.has_video).then_some(Codec::NoVideo))
+            .collect(),
         auth: auth(&shared.config),
     };
     if let Err(e) = proto::write_message(&mut socket, &Message::Hello(ours.clone())) {

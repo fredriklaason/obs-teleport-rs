@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Picture and sound play a fixed delay after capture, the same on every
+  connection over the same network, so a microphone on the streaming PC
+  can be lined up with the gameplay once, with its Sync Offset. The
+  source picks the delay in the first second of a connection and shows it
+  in its status line, for example "Picture and sound play 25 ms after
+  capture". Before, OBS set the picture's delay from whichever frame came
+  first, and added a frame interval each time a frame was late: in real
+  libobs it ranged 18 to 46 ms between connections and only ever grew,
+  while the sound kept its own timing. Now the source hands OBS each frame
+  just before the render tick nearest its capture time plus the delay, and
+  stamps the sound with the same delay. Teleport RS Audio Track sources
+  play at the delay of the picture source of the same sender.
+- A source receiving a sender with no video (an audio filter) plays its
+  sound at once; a receiver learns this from a new capability in the
+  sender's greeting. Senders before this version are waited on for 3 s.
+
 ## 1.3.1 (2026-12-10)
 
 - A sender restarted on a new port (as OBS does when its codec changes)

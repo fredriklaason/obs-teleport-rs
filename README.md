@@ -153,10 +153,20 @@ Each sender has these settings:
 
 **Receive.** Add a "Teleport RS" source and pick the sender under Stream. In
 Paired mode, paste the sender's pairing code. The source's properties show
-the codec, whether the link is encrypted, and the measured latency. "Audio
-Track" picks which of the sender's tracks to play. "Show frames as soon as
-they arrive" skips OBS's buffering: a little sooner, but motion can stutter
-and audio can drift, so leave it off for streaming.
+the codec, whether the link is encrypted, the measured latency, and how
+long after capture picture and sound play, for example "Picture and sound
+play 45 ms after capture". "Audio Track" picks which of the sender's
+tracks to play. "Show frames as soon as they arrive" skips that delay: a
+little sooner, but motion can stutter and the delay moves with the
+network, so leave it off for streaming.
+
+**Picture and sound play a fixed delay after capture.** For the first
+second of a connection the source watches how late frames arrive, then
+picks a delay just above that, in 5 ms steps, and keeps it for the whole
+connection. Its sound and every Teleport RS Audio Track source of the same
+sender play at the same delay, so the tracks stay in step with the
+picture. The picture can only change on one of OBS's render ticks, so it
+lands within half a frame of the delay (8 ms at 60 fps).
 
 "When the Sender Is Gone" decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
@@ -188,6 +198,19 @@ the streaming PC, each on its own fader:
 - **By source.** Add the "Teleport RS (Audio)" filter to a source on the
   gaming PC (Discord, music, a microphone) and receive it with a "Teleport
   RS" source on the streaming PC. Each is its own stream.
+
+**A microphone on the streaming PC** is live, while the gameplay it
+reacts to arrives the delay later, so the voice comes slightly early. Set
+the microphone's Sync Offset (Edit → Advanced Audio Properties) to the
+delay the Teleport RS source shows. It counts from the moment the gaming
+PC's OBS rendered the frame, so its own time is included; if the voice
+still leads, add a frame or so for the game's capture and the monitor. The
+delay is the same from one connection to the next over the same network,
+unless the network or either PC is unusually busy while a connection
+starts, so set the offset once and glance at the status line if voice and
+picture drift apart. A webcam
+on the streaming PC can take the same delay with OBS's Video Delay (Async)
+filter, so the face stays in step with the voice.
 
 An audio-track source needs Teleport RS of this version or newer on the
 sending PC to save the bandwidth; an older sender sends its video too,
