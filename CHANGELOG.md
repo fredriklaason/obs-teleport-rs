@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Windows: Teleport RS installs into a portable OBS Studio. Portable OBS
+  (`--portable` or `portable_mode.txt`) never loads plugins from
+  `C:\ProgramData`, so it could not find the plugin. The installer's first
+  page now asks for installed OBS or a portable OBS's folder (picking its
+  `bin\64bit` works too), and silent installs take `/PORTABLE="<folder>"`.
+  A portable install is not added to Apps & features; its uninstaller is
+  `plugins\obs-teleport-rs\uninstall.exe` in the OBS folder. The zip has a
+  `portable-obs` folder to copy into the OBS folder by hand. Both carry the
+  layout OBS 33 loads and the one OBS 32 does.
 - A receiving source keeps the sender's last frame on screen when the
   connection drops, instead of going black. New setting "When the Sender
   Is Gone": keep the last frame for 5 s, then nothing (the default); keep

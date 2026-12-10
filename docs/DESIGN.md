@@ -532,4 +532,10 @@ hardware paths are covered by software decode in CI and by the manual checklist.
 - Packages match upstream's: macOS `.plugin` bundle with an ad-hoc codesign and
   `install.command`, Linux tarball with `install.sh`, Windows NSIS installer to
   `%ProgramData%\obs-studio\plugins`. Flathub after 1.0.
+- Portable OBS on Windows skips `%ProgramData%` (OBS 32 `AddExtraModulePaths`,
+  OBS 33 `PluginModuleLoader_Windows.cpp`) and loads, relative to its folder,
+  `plugins/<plugin>/<plugin>.dll` (OBS 33) and `obs-plugins/64bit` with
+  `data/obs-plugins/<plugin>` (both). The Windows zip carries that layout as
+  `portable-obs/`; the installer writes it into a folder picked on its first
+  page or given as `/PORTABLE=`, and does not register that install.
 - `cargo xtask install` puts a dev build into the local OBS plugin folder.
