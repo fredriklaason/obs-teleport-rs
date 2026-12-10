@@ -399,8 +399,24 @@ out darker on the receiver.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
-- **Low-latency toggle.** Receiver setting that calls
-  `obs_source_set_async_unbuffered`. Default off, matching upstream.
+- **Fixed delay.** A picture source runs unbuffered, and a pacer
+  (`engine::pacer`) hands OBS each frame just before the render tick
+  nearest capture + the connection's delay, and stamps the audio with the
+  same delay. The delay is picked once per connection, 1 s in, from how
+  late frames arrive, in 5 ms steps, and shown in the status line.
+  Audio-track sources play at the delay of the picture source of the same
+  sender. OBS's own buffering anchored on the first frame and grew by a
+  frame interval at each late one, so it differed per connection.
+  "Show frames as soon as they arrive" plays at once instead, with no
+  delay.
+- **Lining up this PC's microphone and camera** (`plugin::lineup`). A
+  picture source can be told one microphone and one camera of its OBS:
+  each picked delay is added to the microphone's Sync Offset and set on a
+  Video Delay (Async) filter named "Teleport RS Delay" on the camera. Only
+  the amount it added is ever changed (the source saves it with its
+  settings), so the user's own offset and any delay they add to the
+  filter are kept, and microphone and camera keep their relation. The
+  changes run as OBS UI tasks; removing the source takes them back.
 - **Latency readout.** At hand-off to OBS: `latency = now - (capture_ts + offset)`.
   This is capture to receiver output, and it excludes only OBS's own compositing on
   the receiver. Break it down into sender queue + encode, network + receive
