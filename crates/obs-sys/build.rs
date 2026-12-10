@@ -51,6 +51,11 @@ fn main() {
         .header(manifest.join("wrapper.h").to_string_lossy())
         .allowlist_function("(obs|os|video|audio|calldata|signal|proc)_.*")
         .allowlist_function("blog|bfree|bmalloc|bzalloc|bstrdup")
+        // Reading the main texture back (obs::readback).
+        .allowlist_function(
+            "gs_(stagesurface_(create|destroy|map|unmap)|stage_texture|get_render_target|texture_get_(width|height|color_format))",
+        )
+        .allowlist_type("gs_color_format")
         .allowlist_type("(obs|video|audio|calldata|signal|proc)_.*")
         .allowlist_var("(LIBOBS|OBS|LOG|MAX_AUDIO|MODULE)_.*")
         .allowlist_var("MAX_AV_PLANES")

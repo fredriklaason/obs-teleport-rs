@@ -101,7 +101,8 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
 }
 
 /// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
-/// and, under Show Advanced, keyframe interval for HEVC and H.264.
+/// and, under Show Advanced, keyframe interval for HEVC and H.264; under Show Advanced,
+/// Faster Frame Capture for JPEG (the program dialog's only).
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
     let advanced = settings.bool(crate::sender::ADVANCED);
@@ -111,6 +112,11 @@ pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>
         (ENCODER, encoded),
         (BITRATE, encoded),
         (KEYFRAME_INTERVAL, encoded && advanced),
+        (crate::program::FAST_CAPTURE, !encoded && advanced),
+        (
+            crate::program::FAST_CAPTURE_AFTER,
+            !encoded && advanced && settings.bool(crate::program::FAST_CAPTURE),
+        ),
     ] {
         if let Some(property) = props.get(name) {
             property.set_visible(visible);

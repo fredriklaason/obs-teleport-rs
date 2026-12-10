@@ -30,6 +30,11 @@ pub enum PixelFormat {
     Bgra,
     /// Packed 8-bit B G R and one unused byte.
     Bgrx,
+    /// [`PixelFormat::Bgrx`] that JPEG codes as YCbCr 4:2:0 (JFIF: BT.601,
+    /// full range), as a camera does, instead of RGB 4:4:4, so it costs no
+    /// more than a YUV frame on the wire. For opaque frames whose colour
+    /// matrix the sender states as JFIF's, such as OBS's canvas read back.
+    BgrxJfif,
     /// Packed 8-bit B G R, three bytes per pixel.
     Bgr3,
     /// One plane of 8-bit luma (greyscale).
@@ -50,7 +55,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every format, in declaration order.
-    pub const ALL: [PixelFormat; 17] = [
+    pub const ALL: [PixelFormat; 18] = [
         PixelFormat::I420,
         PixelFormat::Nv12,
         PixelFormat::I422,
@@ -61,6 +66,7 @@ impl PixelFormat {
         PixelFormat::Rgba,
         PixelFormat::Bgra,
         PixelFormat::Bgrx,
+        PixelFormat::BgrxJfif,
         PixelFormat::Bgr3,
         PixelFormat::Y800,
         PixelFormat::P010,
@@ -116,6 +122,7 @@ pub fn plane_count(format: PixelFormat) -> usize {
         | PixelFormat::Rgba
         | PixelFormat::Bgra
         | PixelFormat::Bgrx
+        | PixelFormat::BgrxJfif
         | PixelFormat::Bgr3
         | PixelFormat::Y800 => 1,
     }
@@ -151,7 +158,9 @@ pub fn row_bytes(format: PixelFormat, width: u32, plane: usize) -> usize {
         (PixelFormat::P010, 1) => half.saturating_mul(4),
         (PixelFormat::I010, 1..) => half.saturating_mul(2),
         (PixelFormat::Yuy2 | PixelFormat::Uyvy | PixelFormat::Yvyu, _) => half.saturating_mul(4),
-        (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Bgrx, _) => width.saturating_mul(4),
+        (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::BgrxJfif, _) => {
+            width.saturating_mul(4)
+        }
         (PixelFormat::Bgr3, _) => width.saturating_mul(3),
         _ => width,
     }

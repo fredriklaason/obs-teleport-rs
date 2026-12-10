@@ -4,7 +4,8 @@
 use std::ffi::CStr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-use engine::proto::Codec;
+use engine::media::{FrameRef, PixelFormat, Plane};
+use engine::proto::{Codec, ColorInfo};
 use engine::{PairingCode, Sender, SenderConfig};
 use obs::{
     AudioFrame, DataRef, Filter, FilterKind, InfoKind, Level, Properties, SourceRef, TextKind,
@@ -365,6 +366,19 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
             frame.timestamp(),
             &bridge::color_info(frame.color()),
         );
+    }
+}
+
+/// Sends one frame read back from the canvas (packed BGRX), whose JPEG is
+/// made with `color`'s matrix (JFIF's).
+pub fn push_readback(sender: &Sender, frame: &obs::ReadbackFrame<'_>, color: &ColorInfo) {
+    let planes = [Plane {
+        data: frame.data,
+        linesize: frame.linesize,
+    }];
+    if let Ok(frame_ref) = FrameRef::new(PixelFormat::BgrxJfif, frame.width, frame.height, &planes)
+    {
+        sender.push_video(&frame_ref, frame.timestamp, color);
     }
 }
 

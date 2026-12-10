@@ -37,6 +37,8 @@ fn video_format(format: PixelFormat) -> VideoFormat {
         PixelFormat::Uyvy => VideoFormat::Uyvy,
         PixelFormat::Yvyu => VideoFormat::Yvyu,
         PixelFormat::Rgba => VideoFormat::Rgba,
+        // Only sent, never decoded to: its JPEGs decode to I420.
+        PixelFormat::BgrxJfif => VideoFormat::Bgrx,
         PixelFormat::Bgra => VideoFormat::Bgra,
         PixelFormat::Bgrx => VideoFormat::Bgrx,
         PixelFormat::Bgr3 => VideoFormat::Bgr3,

@@ -14,12 +14,24 @@
   just before the render tick nearest its capture time plus the delay, and
   stamps the sound with the same delay. Teleport RS Audio Track sources
   play at the delay of the picture source of the same sender.
+- The fixed delay is 5 ms shorter (20 ms instead of 25 over localhost
+  at 1080p60). The sound now goes to OBS as soon as it arrives, so it
+  plays at exactly the delay: handed over only when due, it could end up
+  a mixing window (21 ms) late for the rest of the connection, which OBS
+  does whenever it mixes before a source's audio is all there.
 - A Teleport RS source can delay a microphone and a camera of the
   streaming PC by the same delay ("Delay Microphone to Match" and "Delay
   Camera to Match"), so voice, face and gameplay line up. The microphone's
   Sync Offset gets the delay on top of the user's own offset, and the
   camera a Video Delay (Async) filter named Teleport RS Delay; both follow
   a new delay, and deleting the source or choosing None takes them back.
+- Faster Frame Capture (experimental, Tools → Teleport RS under Show
+  Advanced, JPEG only): the program sender reads each frame straight
+  from the canvas instead of waiting for OBS's raw output, which gets it
+  a tick late. Frames reach a receiver about 14 ms sooner at 1080p60, so
+  its fixed delay is that much shorter. It needs the output resolution
+  equal to the canvas and an 8-bit colour format, falling back to OBS's
+  output otherwise, and logs its timings once a minute.
 - A source receiving a sender with no video (an audio filter) plays its
   sound at once; a receiver learns this from a new capability in the
   sender's greeting. Senders before this version are waited on for 3 s.

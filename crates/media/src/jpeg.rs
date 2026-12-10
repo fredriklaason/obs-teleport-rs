@@ -3,6 +3,9 @@
 //!
 //! Packed RGB frames become RGB-colourspace 4:4:4 JPEGs, so colour survives
 //! without knowing the sender's YUV matrix; they decode to [`PixelFormat::Bgrx`].
+//! The exception is [`PixelFormat::BgrxJfif`], such as OBS's canvas read back:
+//! it becomes a YCbCr 4:2:0 JPEG (JFIF's BT.601 full-range matrix), half the
+//! size, and decodes to I420.
 //! YUV frames keep their samples and subsampling (NV12 → 4:2:0, packed 4:2:2 →
 //! 4:2:2) and decode to planar I420/I422/I444 for OBS to convert on the GPU.
 //! Y800 becomes a greyscale JPEG and decodes to Y800.
@@ -526,6 +529,16 @@ fn source<'a>(
         PixelFormat::Rgba => packed(frame, turbojpeg::PixelFormat::RGBA),
         PixelFormat::Bgra => packed(frame, turbojpeg::PixelFormat::BGRA),
         PixelFormat::Bgrx => packed(frame, turbojpeg::PixelFormat::BGRX),
+        PixelFormat::BgrxJfif => {
+            let (plane, _, _) = frame.plane(0);
+            Source::Packed {
+                data: plane.data,
+                pitch: plane.linesize,
+                format: turbojpeg::PixelFormat::BGRX,
+                subsamp: Subsamp::Sub2x2,
+                colorspace: Colorspace::YCbCr,
+            }
+        }
         PixelFormat::Bgr3 => packed(frame, turbojpeg::PixelFormat::BGR),
         PixelFormat::Y800 => packed(frame, turbojpeg::PixelFormat::GRAY),
         format @ (PixelFormat::P010 | PixelFormat::I010) => {
