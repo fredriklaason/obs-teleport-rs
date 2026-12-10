@@ -343,6 +343,11 @@ impl SourceHandle {
     pub fn source(&self) -> SourceRef {
         SourceRef(self.0.as_ptr())
     }
+
+    /// Takes over one reference OBS returned.
+    pub(crate) fn from_owned(source: NonNull<sys::obs_source_t>) -> Self {
+        Self(source)
+    }
 }
 
 impl Drop for SourceHandle {

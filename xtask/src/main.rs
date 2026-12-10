@@ -1972,6 +1972,228 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         Ok(lines.join("\n"))
     }
 
+    /// A picture source set to delay a microphone and a camera: once its
+    /// connection picks a delay, the microphone's Sync Offset gains it on
+    /// top of the user's own and the camera gets a Teleport RS Delay filter
+    /// of it; deleting the source takes both back, keeping what the user
+    /// changed meanwhile. Stand-ins: an audio-track source as the
+    /// microphone, a picture source as the camera. Needs OBS's obs-filters
+    /// module and video.
+    ///
+    /// # Safety
+    /// libobs is started with the plugin loaded and video set up; the
+    /// functions are libobs's.
+    #[cfg(target_os = "macos")]
+    unsafe fn lineup(
+        api: &Api,
+        lib: &libloading::Library,
+        libobs: &Path,
+        open_module: OpenModule,
+        init_module: InitModule,
+    ) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat, Plane};
+        use engine::proto::{Codec, ColorInfo};
+        use engine::{Sender, SenderConfig};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  microphone and camera delayed to match";
+        let skip = |why: &str| Ok(format!("{NAME}: skipped, {why}"));
+        let Some(contents) = libobs.ancestors().find(|p| p.ends_with("Contents")) else {
+            return skip("libobs is not inside OBS.app");
+        };
+        let bundle = contents.join("PlugIns/obs-filters.plugin/Contents");
+        let binary = bundle.join("MacOS/obs-filters");
+        if !binary.exists() {
+            return skip("OBS has no obs-filters plugin");
+        }
+        type Task = unsafe extern "C" fn(*mut c_void);
+        type TaskHandler = unsafe extern "C" fn(Task, *mut c_void, bool);
+        type SetUiTaskHandler = unsafe extern "C" fn(TaskHandler);
+        type GetString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+        type GetOffset = unsafe extern "C" fn(*mut c_void) -> i64;
+        type SetOffset = unsafe extern "C" fn(*mut c_void, i64);
+        type FilterByName = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+        // SAFETY: each alias is the symbol's signature in the OBS 32 headers.
+        let (set_ui_handler, get_uuid, get_offset, set_offset, filter_by_name, remove): (
+            SetUiTaskHandler,
+            GetString,
+            GetOffset,
+            SetOffset,
+            FilterByName,
+            Release,
+        ) = unsafe {
+            (
+                func(lib, b"obs_set_ui_task_handler")?,
+                func(lib, b"obs_source_get_uuid")?,
+                func(lib, b"obs_source_get_sync_offset")?,
+                func(lib, b"obs_source_set_sync_offset")?,
+                func(lib, b"obs_source_get_filter_by_name")?,
+                func(lib, b"obs_source_remove")?,
+            )
+        };
+        let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("no NUL");
+        let (binary_c, data_c) = (cstr(&binary), cstr(&bundle.join("Resources")));
+        let mut module = std::ptr::null_mut();
+        // SAFETY: OBS's own plugin, loaded as OBS loads it.
+        let opened = unsafe { open_module(&mut module, binary_c.as_ptr(), data_c.as_ptr()) };
+        if opened != 0 || !unsafe { init_module(module) } {
+            return Err(format!("could not load {} ({opened})", binary.display()));
+        }
+        // No frontend here: run UI tasks where they are queued.
+        unsafe extern "C" fn inline(task: Task, param: *mut c_void, _wait: bool) {
+            // SAFETY: libobs hands over a task and its parameter.
+            unsafe { task(param) };
+        }
+        // SAFETY: as above.
+        unsafe { set_ui_handler(inline) };
+
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let sender = Sender::start(
+            SenderConfig {
+                id: "smoke-lineup".into(),
+                name: "smoke lineup".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 90,
+                adaptive_quality: false,
+                has_video: true,
+                audio_tracks: 1,
+            },
+            &discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("lineup sender: {e}"))?;
+        let address = CString::new(format!("127.0.0.1:{}", sender.port())).expect("no NUL");
+        const USER_OFFSET: i64 = 40_000_000;
+        let filter_name = c"Teleport RS Delay";
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let (mic, camera, picture) = unsafe {
+            let mic = (api.create_private)(
+                c"obs-teleport-rs-audio-source".as_ptr(),
+                c"smoke microphone".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            let camera = (api.create_private)(
+                c"obs-teleport-rs-source".as_ptr(),
+                c"smoke camera".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            set_offset(mic, USER_OFFSET);
+            let settings = (api.data_create)();
+            (api.data_set_string)(settings, c"manual-address".as_ptr(), address.as_ptr());
+            (api.data_set_string)(settings, c"sync-mic".as_ptr(), get_uuid(mic));
+            (api.data_set_string)(settings, c"sync-camera".as_ptr(), get_uuid(camera));
+            let picture = (api.create_private)(
+                c"obs-teleport-rs-source".as_ptr(),
+                c"smoke lineup receiver".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            (mic, camera, picture)
+        };
+
+        let (w, h) = (640usize, 360usize);
+        let (luma, uv) = (vec![120u8; w * h], vec![128u8; w * h / 4]);
+        let planes = [
+            Plane {
+                data: &luma,
+                linesize: w,
+            },
+            Plane {
+                data: &uv,
+                linesize: w / 2,
+            },
+            Plane {
+                data: &uv,
+                linesize: w / 2,
+            },
+        ];
+        let frame =
+            FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).expect("valid frame");
+        let color = ColorInfo {
+            matrix: [
+                1.164_384, 0.0, 1.792_741, -0.972_945, 1.164_384, -0.213_249, -0.532_909,
+                0.301_483, 1.164_384, 2.112_402, 0.0, -1.133_402, 0.0, 0.0, 0.0, 1.0,
+            ],
+            range_min: [16.0 / 255.0; 3],
+            range_max: [235.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0],
+            full_range: false,
+        };
+        // SAFETY (all reads below): the sources live until released at the
+        // end; a filter reference is released right after use.
+        let camera_delay = || unsafe {
+            let filter = filter_by_name(camera, filter_name.as_ptr());
+            if filter.is_null() {
+                return None;
+            }
+            let settings = (api.source_settings)(filter);
+            let ms = (api.data_get_int)(settings, c"delay_ms".as_ptr());
+            (api.data_release)(settings);
+            (api.source_release)(filter);
+            Some(ms)
+        };
+        let added = || unsafe { get_offset(mic) } - USER_OFFSET;
+        let start = Instant::now();
+        let interval = Duration::from_nanos(16_666_667);
+        let mut i = 0u32;
+        while start.elapsed() < Duration::from_secs(8) && (added() == 0 || camera_delay().is_none())
+        {
+            std::thread::sleep((start + interval * i).saturating_duration_since(Instant::now()));
+            sender.push_video(&frame, engine::clock::now(), &color);
+            i += 1;
+        }
+        let picked = added();
+        let filter = camera_delay();
+        // The user nudges the microphone, then deletes the picture source.
+        // SAFETY: as above.
+        unsafe {
+            set_offset(mic, get_offset(mic) + 10_000_000);
+            remove(picture);
+        }
+        let after = unsafe { get_offset(mic) };
+        let filter_after = camera_delay();
+        drop(sender);
+        // SAFETY: as above; nothing uses them after.
+        unsafe {
+            (api.source_release)(picture);
+            (api.source_release)(camera);
+            (api.source_release)(mic);
+        }
+        let ms = |ns: i64| ns as f64 / 1e6;
+        if picked <= 0 || picked % 5_000_000 != 0 {
+            return Err(format!(
+                "{NAME}: the microphone's offset gained {} ms, not a delay",
+                ms(picked)
+            ));
+        }
+        if filter != Some(picked / 1_000_000) {
+            return Err(format!(
+                "{NAME}: the camera's filter delays {filter:?} ms, the microphone {} ms",
+                ms(picked)
+            ));
+        }
+        if after != USER_OFFSET + 10_000_000 || filter_after.is_some() {
+            return Err(format!(
+                "{NAME}: after deleting the source the microphone's offset is {} ms (expected {}) and the camera filter is {}",
+                ms(after),
+                ms(USER_OFFSET + 10_000_000),
+                if filter_after.is_some() {
+                    "still there"
+                } else {
+                    "gone"
+                }
+            ));
+        }
+        Ok(format!(
+            "{NAME}: delay {} ms added to a 40 ms Sync Offset and set on the camera's filter; deleting the source left the user's 50 ms and removed the filter",
+            ms(picked)
+        ))
+    }
+
     // SAFETY: the calls follow libobs's required order; strings are valid.
     unsafe {
         if !startup(c"en-US".as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
@@ -2041,6 +2263,22 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     #[cfg(target_os = "macos")]
                     {
                         obs_latency(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  OBS around Teleport RS: macOS only"))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        lineup(&api, &lib, libobs, open_module, init_module)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from(
+                            "  microphone and camera delayed to match: macOS only",
+                        ))
                     }
                     #[cfg(not(target_os = "macos"))]
                     {

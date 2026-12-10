@@ -1,0 +1,304 @@
+//! Lines up a microphone and a camera of this PC with a Teleport RS
+//! picture source: both play the delay it picked (docs/DESIGN.md §7).
+//!
+//! The gameplay arrives that delay after capture, while a live microphone
+//! and camera do not, so the voice and face come early. The microphone gets
+//! the delay added to its Sync Offset, the camera a "Video Delay (Async)"
+//! filter of its own. Both get the same amount, so whatever the user tuned
+//! between microphone and camera stays as it was. Only what this source
+//! added is changed later: the rest of the offset, and any delay the user
+//! sets on our filter, are kept.
+//!
+//! All changes run on OBS's UI thread ([`obs::queue_ui_task`]), where the
+//! Advanced Audio Properties and Filters windows make theirs.
+
+use std::ffi::CStr;
+use std::sync::{Arc, Mutex};
+
+use obs::{Data, DataRef, Properties, SourceHandle, SourceInfo, sys};
+
+use crate::receiver::lock;
+
+pub const MIC: &CStr = c"sync-mic";
+pub const CAMERA: &CStr = c"sync-camera";
+/// What this source added to the microphone's Sync Offset, in ns, and
+/// which microphone (UUID) it is in.
+const MIC_ADDED: &CStr = c"sync-mic-added-ns";
+const MIC_ADDED_TO: &CStr = c"sync-mic-added-to";
+/// The delay this source set on the camera's filter, in ms, and which
+/// camera (UUID) carries the filter.
+const CAMERA_ADDED: &CStr = c"sync-camera-added-ms";
+const CAMERA_ADDED_TO: &CStr = c"sync-camera-added-to";
+
+/// OBS's Video Delay (Async) filter and its setting (obs-filters).
+const DELAY_FILTER: &CStr = c"async_delay_filter";
+const DELAY_MS: &CStr = c"delay_ms";
+/// The name of the filter this source adds to the camera.
+pub const FILTER_NAME: &str = "Teleport RS Delay";
+
+#[derive(Default)]
+struct State {
+    /// The chosen microphone and camera (UUIDs; empty for none).
+    mic: String,
+    camera: String,
+    /// The delay the picture source picked last, in ns. `None` until a
+    /// connection has picked one since OBS started: then nothing changes.
+    delay: Option<u64>,
+    mic_added: i64,
+    mic_added_to: String,
+    camera_added: i64,
+    camera_added_to: String,
+    /// What the last change did, for the status line.
+    note: String,
+    /// Removed with the picture source: take back what it added.
+    removed: bool,
+}
+
+/// One picture source's link to a microphone and camera. Cheap to clone;
+/// the clones share the state.
+#[derive(Clone, Default)]
+pub struct Lineup(Arc<Mutex<State>>);
+
+impl Lineup {
+    /// Reads the choices and what an earlier session added.
+    pub fn load(settings: DataRef<'_>) -> Lineup {
+        let sync = Lineup::default();
+        {
+            let mut state = lock(&sync.0);
+            state.mic_added = settings.int(MIC_ADDED);
+            state.mic_added_to = settings.string(MIC_ADDED_TO);
+            state.camera_added = settings.int(CAMERA_ADDED);
+            state.camera_added_to = settings.string(CAMERA_ADDED_TO);
+        }
+        sync.choose(settings);
+        sync
+    }
+
+    /// Follows the Microphone and Camera lists.
+    pub fn choose(&self, settings: DataRef<'_>) {
+        let (mic, camera) = (settings.string(MIC), settings.string(CAMERA));
+        let mut state = lock(&self.0);
+        if (&state.mic, &state.camera) == (&mic, &camera) {
+            return;
+        }
+        state.mic = mic;
+        state.camera = camera;
+        drop(state);
+        self.queue();
+    }
+
+    /// The picture source picked `delay` for a new connection.
+    pub fn delay_picked(&self, delay: u64) {
+        let mut state = lock(&self.0);
+        if state.delay == Some(delay) {
+            return;
+        }
+        state.delay = Some(delay);
+        drop(state);
+        self.queue();
+    }
+
+    /// The picture source was removed: take back the offset and the filter.
+    ///
+    /// OBS also removes every source when it exits or switches scene
+    /// collection (`ClearSceneData` in its frontend), after saving the
+    /// collection and with saving turned off, so the offset and filter stay
+    /// saved as they were and come back with the collection. Undoing the
+    /// deletion restores the source but not the offset: the microphone is
+    /// then early by the delay until its Sync Offset is set again.
+    pub fn removed(&self) {
+        lock(&self.0).removed = true;
+        self.queue();
+    }
+
+    /// Writes what this source added, so a later session changes only that.
+    pub fn save(&self, settings: DataRef<'_>) {
+        let state = lock(&self.0);
+        settings.set_int(MIC_ADDED, state.mic_added);
+        settings.set_string(MIC_ADDED_TO, &state.mic_added_to);
+        settings.set_int(CAMERA_ADDED, state.camera_added);
+        settings.set_string(CAMERA_ADDED_TO, &state.camera_added_to);
+    }
+
+    /// What the last change did, for the status line; empty for nothing.
+    pub fn note(&self) -> String {
+        lock(&self.0).note.clone()
+    }
+
+    fn queue(&self) {
+        {
+            let state = lock(&self.0);
+            // Nothing chosen and nothing to take back.
+            if [
+                &state.mic,
+                &state.camera,
+                &state.mic_added_to,
+                &state.camera_added_to,
+            ]
+            .iter()
+            .all(|uuid| uuid.is_empty())
+            {
+                return;
+            }
+        }
+        let sync = self.clone();
+        obs::queue_ui_task(move || sync.apply());
+    }
+
+    /// Brings the microphone's offset and the camera's filter to the
+    /// current choice and delay. UI thread.
+    fn apply(&self) {
+        let mut state = lock(&self.0);
+        let state = &mut *state;
+        let (mic, camera) = if state.removed {
+            (String::new(), String::new())
+        } else {
+            (state.mic.clone(), state.camera.clone())
+        };
+        // A camera with its own sound has it delayed by the filter already.
+        let mic = if mic == camera { String::new() } else { mic };
+        let mut notes = Vec::new();
+
+        // The microphone: in nanoseconds, as OBS keeps it.
+        let mic_target = state.delay.map(|d| d as i64);
+        if state.mic_added_to != mic {
+            if let Some(old) = SourceHandle::by_uuid(&state.mic_added_to) {
+                let old = old.source();
+                old.set_sync_offset(old.sync_offset() - state.mic_added);
+            }
+            state.mic_added = 0;
+            state.mic_added_to.clear();
+        }
+        if let Some(found) = SourceHandle::by_uuid(&mic) {
+            let source = found.source();
+            let target = mic_target.unwrap_or(state.mic_added);
+            if target != state.mic_added {
+                source.set_sync_offset(source.sync_offset() - state.mic_added + target);
+            }
+            state.mic_added = target;
+            state.mic_added_to = mic.clone();
+            notes.push(if state.delay.is_none() && target == 0 {
+                format!("'{}' is delayed once a connection starts.", source.name())
+            } else {
+                format!(
+                    "'{}' plays {} ms later: Sync Offset {} ms.",
+                    source.name(),
+                    target / 1_000_000,
+                    source.sync_offset() / 1_000_000
+                )
+            });
+        } else if !mic.is_empty() {
+            notes.push("The chosen microphone is not in this scene collection.".into());
+        }
+
+        // The camera: our own filter, in milliseconds.
+        let camera_target = state.delay.map(|d| (d / 1_000_000) as i64);
+        if state.camera_added_to != camera {
+            if let Some(old) = SourceHandle::by_uuid(&state.camera_added_to)
+                && let Some(filter) = old.source().filter_by_name(FILTER_NAME)
+            {
+                old.source().remove_filter(filter.source());
+            }
+            state.camera_added = 0;
+            state.camera_added_to.clear();
+        }
+        if let Some(found) = SourceHandle::by_uuid(&camera) {
+            let source = found.source();
+            let target = camera_target.unwrap_or(state.camera_added);
+            match source.filter_by_name(FILTER_NAME) {
+                Some(filter) => {
+                    let filter = filter.source();
+                    let current = filter.settings().view().int(DELAY_MS);
+                    // Keeps what the user added to our filter's delay.
+                    let wanted = (current - state.camera_added + target).max(0);
+                    if wanted != current {
+                        set_delay(filter, wanted);
+                    }
+                }
+                None if target > 0 => add_filter(source, target),
+                None => {}
+            }
+            state.camera_added = target;
+            state.camera_added_to = camera.clone();
+            if let Some(filter) = source.filter_by_name(FILTER_NAME) {
+                let ms = filter.source().settings().view().int(DELAY_MS);
+                notes.push(format!(
+                    "'{}' shows {ms} ms later: its {FILTER_NAME} filter.",
+                    source.name()
+                ));
+            } else if state.delay.is_none() {
+                notes.push(format!(
+                    "'{}' is delayed once a connection starts.",
+                    source.name()
+                ));
+            } else if target > 0 {
+                notes.push(format!(
+                    "Could not delay '{}': OBS's Video Delay (Async) filter is missing.",
+                    source.name()
+                ));
+            }
+        } else if !camera.is_empty() {
+            notes.push("The chosen camera is not in this scene collection.".into());
+        }
+        state.note = notes.join(" ");
+    }
+}
+
+fn set_delay(filter: obs::SourceRef, ms: i64) {
+    let settings = Data::new();
+    settings.view().set_int(DELAY_MS, ms);
+    filter.update(&settings);
+}
+
+fn add_filter(camera: obs::SourceRef, ms: i64) {
+    let settings = Data::new();
+    settings.view().set_int(DELAY_MS, ms);
+    match SourceHandle::create(DELAY_FILTER, FILTER_NAME, Some(&settings)) {
+        // The camera keeps its own reference.
+        Some(filter) => camera.add_filter(filter.source()),
+        None => obs::log!(
+            obs::Level::Warning,
+            "no Video Delay (Async) filter in this OBS; '{}' is not delayed",
+            camera.name()
+        ),
+    }
+}
+
+/// Our own receiver types, which a microphone or camera list leaves out.
+fn ours(source: &SourceInfo) -> bool {
+    source.kind.starts_with("obs-teleport-rs")
+}
+
+/// The Microphone and Camera lists, for a picture source's properties.
+pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
+    let sources = obs::input_sources();
+    let mut sorted: Vec<&SourceInfo> = sources.iter().filter(|s| !ours(s)).collect();
+    sorted.sort_by_key(|s| s.name.to_lowercase());
+    let lists = [
+        (
+            MIC,
+            "Delay Microphone to Match",
+            sys::OBS_SOURCE_AUDIO,
+            "A microphone on this PC, delayed as much as this source's picture and sound, so your voice lines up with the gameplay. Teleport RS adds the delay shown in the status line to its Sync Offset (Advanced Audio Properties) and keeps the rest of the offset as you set it.",
+        ),
+        (
+            CAMERA,
+            "Delay Camera to Match",
+            sys::OBS_SOURCE_ASYNC_VIDEO,
+            "A camera on this PC, delayed by the same amount through a Video Delay (Async) filter named Teleport RS Delay, so your face stays in step with your voice and the gameplay. To line the camera up with the microphone, add the difference to the microphone's Sync Offset (camera lags) or to that filter's Delay (camera leads); Teleport RS keeps both.",
+        ),
+    ];
+    for (key, label, flag, help) in lists {
+        let current = settings.string(key);
+        let mut list = props.add_list(key, label).item("None", "");
+        let mut found = false;
+        for source in sorted.iter().filter(|s| s.flags & flag == flag) {
+            found |= source.uuid == current;
+            list = list.item(&source.name, &source.uuid);
+        }
+        if !current.is_empty() && !found {
+            list = list.item("(not found)", &current);
+        }
+        list.long_description(help);
+    }
+}

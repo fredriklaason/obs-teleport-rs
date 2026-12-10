@@ -199,18 +199,26 @@ the streaming PC, each on its own fader:
   gaming PC (Discord, music, a microphone) and receive it with a "Teleport
   RS" source on the streaming PC. Each is its own stream.
 
-**A microphone on the streaming PC** is live, while the gameplay it
-reacts to arrives the delay later, so the voice comes slightly early. Set
-the microphone's Sync Offset (Edit → Advanced Audio Properties) to the
-delay the Teleport RS source shows. It counts from the moment the gaming
-PC's OBS rendered the frame, so its own time is included; if the voice
-still leads, add a frame or so for the game's capture and the monitor. The
-delay is the same from one connection to the next over the same network,
-unless the network or either PC is unusually busy while a connection
-starts, so set the offset once and glance at the status line if voice and
-picture drift apart. A webcam
-on the streaming PC can take the same delay with OBS's Video Delay (Async)
-filter, so the face stays in step with the voice.
+**A microphone and camera on the streaming PC** are live, while the
+gameplay they react to arrives the delay later, so voice and face come
+slightly early. Pick them in the Teleport RS source under "Delay
+Microphone to Match" and "Delay Camera to Match", and each new connection
+delays them by the delay it picked:
+
+- the microphone's Sync Offset (Edit → Advanced Audio Properties) gets the
+  delay added to the offset you set yourself, which is kept;
+- the camera gets a Video Delay (Async) filter named Teleport RS Delay.
+
+Both get the same amount, so however you have lined up microphone and
+camera with each other stays as it is: a camera that lags the microphone
+takes the difference in the microphone's Sync Offset, one that leads it in
+that filter's Delay, and Teleport RS keeps both.
+The delay counts from the moment the gaming PC's OBS rendered the frame;
+if the voice still leads, add a frame or so for the game's capture and
+the monitor to the microphone's Sync Offset and to the filter. Deleting
+the Teleport RS source, or choosing None, takes back what it added. With
+"Show frames as soon as they arrive" on there is no fixed delay, so
+nothing is added.
 
 An audio-track source needs Teleport RS of this version or newer on the
 sending PC to save the bandwidth; an older sender sends its video too,

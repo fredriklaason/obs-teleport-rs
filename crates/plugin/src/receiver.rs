@@ -20,6 +20,7 @@ use obs::{
 
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
+use crate::lineup::{self, Lineup};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -85,8 +86,9 @@ pub struct Receiver<K: Kind> {
     sink: Arc<Sink>,
     id: String,
     running: Arc<Mutex<Option<Running>>>,
-    /// Keeps [`MONITOR_ONLY`] in step with the source's audio settings.
-    _audio_settings: Vec<SourceSignal>,
+    /// Keep [`MONITOR_ONLY`] in step with the source's audio settings, and
+    /// take back what [`Lineup`] added when the user deletes the source.
+    _signals: Vec<SourceSignal>,
     kind: PhantomData<K>,
 }
 
@@ -323,9 +325,12 @@ struct Sink {
     status: Mutex<Option<Status>>,
     /// Address of the current connection, for `save`.
     connected: Mutex<Option<SocketAddr>>,
+    /// The microphone and camera of this PC that play this delay too; a
+    /// picture source's only.
+    sync: Lineup,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -335,7 +340,7 @@ fn render_interval() -> u64 {
 }
 
 impl Sink {
-    fn new(source: SourceRef, video: bool) -> Sink {
+    fn new(source: SourceRef, video: bool, sync: Lineup) -> Sink {
         Sink {
             source,
             video,
@@ -347,6 +352,7 @@ impl Sink {
             showing: AtomicBool::new(false),
             status: Mutex::new(None),
             connected: Mutex::new(None),
+            sync,
         }
     }
 
@@ -380,6 +386,7 @@ impl Sink {
         if picked && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
                 publish_delay(&lock(&self.key), delay);
+                self.sync.delay_picked(delay);
             }
             obs::log!(
                 Level::Info,
@@ -542,6 +549,11 @@ impl<K: Kind> Receiver<K> {
             _ => None,
         });
         let mut text = describe(status.as_ref(), track);
+        let note = self.sink.sync.note();
+        if !note.is_empty() {
+            text += "\n";
+            text += &note;
+        }
         if matches!(status, Some(Status::Connected { .. }))
             && let Some(delay) = self.sink.delay().filter(|&d| d > 0)
         {
@@ -686,13 +698,24 @@ impl<K: Kind> InputSource for Receiver<K> {
             id = uuid::Uuid::new_v4().to_string();
             settings.set_string(RECEIVER_ID, &id);
         }
-        let audio_settings = follow_audio_settings(source);
+        let mut signals = follow_audio_settings(source);
+        let sync = if K::VIDEO {
+            Lineup::load(settings)
+        } else {
+            Lineup::default()
+        };
+        if K::VIDEO {
+            let sync = sync.clone();
+            signals.extend(SourceSignal::connect(source, c"remove", move |_| {
+                sync.removed();
+            }));
+        }
         let receiver = Receiver {
             lifecycle: Lifecycle::new(),
-            sink: Arc::new(Sink::new(source, K::VIDEO)),
+            sink: Arc::new(Sink::new(source, K::VIDEO, sync)),
             id,
             running: Arc::new(Mutex::new(None)),
-            _audio_settings: audio_settings,
+            _signals: signals,
             kind: PhantomData,
         };
         lock(&SINKS).push(receiver.sink.clone());
@@ -710,11 +733,17 @@ impl<K: Kind> InputSource for Receiver<K> {
 
     fn update(&self, settings: DataRef<'_>) {
         apply_monitoring(self.sink.source, settings);
+        if K::VIDEO {
+            self.sink.sync.choose(settings);
+        }
         self.set_immediate(settings);
         self.apply(settings);
     }
 
     fn save(&self, settings: DataRef<'_>) {
+        if K::VIDEO {
+            self.sink.sync.save(settings);
+        }
         let stream = settings.string(STREAM);
         if let Some(addr) = *lock(&self.sink.connected)
             && !stream.is_empty()
@@ -734,6 +763,8 @@ impl<K: Kind> InputSource for Receiver<K> {
         settings.set_default_int(AUDIO_TRACK, 1);
         settings.set_default_bool(MONITOR_ONLY, false);
         settings.set_default_string(HOLD, DEFAULT_HOLD);
+        settings.set_default_string(lineup::MIC, "");
+        settings.set_default_string(lineup::CAMERA, "");
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
@@ -812,8 +843,9 @@ impl<K: Kind> InputSource for Receiver<K> {
             props
                 .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
                 .long_description(
-                    "Off (recommended): picture and sound play a fixed delay after capture, picked as the connection starts and shown in the status line, so motion stays smooth and a Sync Offset on a microphone of this PC stays right. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters and the delay changes with it.",
+                    "Off (recommended): picture and sound play a fixed delay after capture, picked as the connection starts and shown in the status line, so motion stays smooth and a microphone and camera of this PC can be delayed to match. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters and the delay changes with it, so the microphone and camera below are not delayed.",
                 );
+            lineup::properties(props, self.sink.source.settings().view());
         }
         props
             .add_bool(ADVANCED, "Show Advanced")
