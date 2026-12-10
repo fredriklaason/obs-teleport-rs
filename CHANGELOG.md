@@ -8,6 +8,13 @@
   line says which path it lost: "Lost the wired path; now on Wi-Fi
   866 Mbit/s." The picture holds meanwhile. A sender with one address
   behaves as before.
+- After such a move the picture is back about 0.9 s after the path went
+  silent, where it took 1.6 s: the new connection picks its delay from
+  its first quarter second of frames instead of waiting 1 s, and keeps
+  the receiver's estimate of the sender's clock, which it used to start
+  over. Starting over put every timestamp off by half the difference
+  between the new path's two directions, 21 ms on a path 40 ms slower
+  from the sender than to it.
 - The once-a-minute log line on each side, and the line logged when a
   connection ends, carry the TCP counters the operating system keeps for
   the connection: segments resent (bytes on Windows) and retransmission
