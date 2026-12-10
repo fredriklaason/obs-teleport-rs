@@ -130,6 +130,7 @@ pub struct Totals {
     pub repeated: u64,
     pub unreadable: u64,
     pub shown_disconnected: u64,
+    pub cleared: u64,
     pub connections: u64,
     pub audio_packets: u64,
     pub audio_gaps: u64,
@@ -182,6 +183,7 @@ fn add(t: &mut Totals, w: &Window) {
     t.repeated += w.repeated;
     t.unreadable += w.unreadable;
     t.shown_disconnected += w.shown_disconnected;
+    t.cleared += w.cleared;
     t.audio_packets += w.audio_packets;
     t.audio_gaps += w.audio_gaps;
     t.audio_damaged += w.audio_damaged;
@@ -206,6 +208,12 @@ fn violations(w: &Window) -> Vec<String> {
         v.push(format!(
             "{} frame(s) shown after a disconnect, before the reconnect",
             w.shown_disconnected
+        ));
+    }
+    if w.cleared > 0 {
+        v.push(format!(
+            "picture blanked {} time(s): the receiver's hold ran out",
+            w.cleared
         ));
     }
     if w.unreadable > 0 {
@@ -506,6 +514,15 @@ fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {
         format!(
             "{} reordered, {} repeated, {} while disconnected, {} unreadable; {} connections",
             t.reordered, t.repeated, t.shown_disconnected, t.unreadable, t.connections
+        ),
+    );
+    check(
+        "the picture is never blanked: every fault ends within the hold",
+        t.cleared == 0,
+        format!(
+            "{} blank(s) with a {} s hold",
+            t.cleared,
+            crate::live::RECEIVER_HOLD.as_secs()
         ),
     );
     check(

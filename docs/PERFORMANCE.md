@@ -143,6 +143,18 @@ output takes, sees each composited frame. Measured on 2026-12-09:
   stalling OBS's render thread for the copy each frame. Not tried yet.
 - The engine's own share here is 7 ms rather than the harness's 1 ms: the
   smoke's sender runs in a debug build.
+- **A sender that goes away and comes back** (measured 2026-12-10, two
+  runs each): the smoke stops its sender for 0.3, 1.5 or 3 s and restarts
+  it on the same port. Holding the last frame (the default) shows no black
+  tick at all; "Show nothing" shows 150-187 black ticks, 2.5-3.1 s. The
+  new connection's picture replaces the held one 1.2-1.7 s after the
+  sender is back: up to 0.6 s to reconnect, retrying every 200 ms, then
+  the 1 s settle. OBS's pacing after the reconnect is no worse than on a
+  first connection, even after 0.3 s: push → tick p50 falls between 11
+  and 40 ms per connection before and after alike, set by where the first
+  frame lands against OBS's tick. A 400 ms settle instead of 1 s was
+  tried and is worse: several connections anchored at 150-280 ms push →
+  tick, so 1 s stays.
 
 ## Log
 

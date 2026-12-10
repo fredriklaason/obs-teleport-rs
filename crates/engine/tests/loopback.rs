@@ -149,6 +149,9 @@ fn paired_sender(discovery: &Discovery, name: &str, pairing: Option<PairingCode>
 
 /// The audio track test receivers play.
 const AUDIO_TRACK: u8 = 0;
+/// How long test receivers hold their last frame: long enough that no
+/// test sees a clear unless it asks for one.
+const HOLD: Duration = Duration::from_secs(60);
 
 fn receiver(discovery: &Arc<Discovery>, port: u16, sink: Arc<Recorder>) -> Receiver {
     paired_receiver(discovery, port, sink, None)
@@ -168,6 +171,7 @@ fn paired_receiver(
             bind: None,
             pairing,
             audio_track: AUDIO_TRACK,
+            hold: HOLD,
         },
         sink,
         discovery.clone(),
@@ -349,12 +353,73 @@ fn every_receiver_gets_every_frame() {
     }
 }
 
+fn held_receiver(
+    discovery: &Arc<Discovery>,
+    port: u16,
+    sink: Arc<Recorder>,
+    hold: Duration,
+) -> Receiver {
+    Receiver::start(
+        ReceiverConfig {
+            id: "held".into(),
+            name: "held receiver".into(),
+            target: Target::Manual(format!("127.0.0.1:{port}")),
+            bind: None,
+            pairing: None,
+            audio_track: AUDIO_TRACK,
+            hold,
+        },
+        sink,
+        discovery.clone(),
+    )
+    .expect("receiver starts")
+}
+
+/// A sender on a fixed port, so a restarted one is found where the old
+/// one was.
+fn sender_on(discovery: &Discovery, name: &str, port: u16) -> Sender {
+    Sender::start(
+        SenderConfig {
+            id: format!("test-sender-{name}"),
+            name: name.into(),
+            port,
+            bind: None,
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            has_video: true,
+            audio_tracks: 0,
+        },
+        discovery,
+        |_| {},
+    )
+    .expect("sender starts")
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn clears(events: &[Event]) -> usize {
+    events.iter().filter(|e| **e == Event::Clear).count()
+}
+
+fn disconnected(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::Status(Status::Disconnected(_))))
+}
+
 #[test]
-fn stopping_the_sender_blanks_the_receiver_and_both_stop_promptly() {
+fn stopping_the_sender_with_no_hold_blanks_the_receiver_and_both_stop_promptly() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "stop");
     let sink = Arc::new(Recorder::default());
-    let receiver = receiver(&discovery, sender.port(), sink.clone());
+    let receiver = held_receiver(&discovery, sender.port(), sink.clone(), Duration::ZERO);
     wait_connected(&sender, &[&sink]);
     push_frame(&sender, 100, 5_000_000_000);
     sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty());
@@ -368,9 +433,7 @@ fn stopping_the_sender_blanks_the_receiver_and_both_stop_promptly() {
     );
 
     sink.wait_for("clear and disconnected", |e| {
-        e.contains(&Event::Clear)
-            && e.iter()
-                .any(|e| matches!(e, Event::Status(Status::Disconnected(_))))
+        e.contains(&Event::Clear) && disconnected(e)
     });
 
     let started = Instant::now();
@@ -380,6 +443,93 @@ fn stopping_the_sender_blanks_the_receiver_and_both_stop_promptly() {
         "receiver drop took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn a_sender_back_within_the_hold_replaces_the_frame_without_a_blank() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let port = free_port();
+    let sender = sender_on(&discovery, "back", port);
+    let sink = Arc::new(Recorder::default());
+    let _receiver = held_receiver(&discovery, port, sink.clone(), Duration::from_secs(5));
+    wait_connected(&sender, &[&sink]);
+    push_frame(&sender, 100, 5_000_000_000);
+    sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty());
+
+    drop(sender);
+    sink.wait_for("disconnected", disconnected);
+    // A sender restarting for a new setting takes a moment to come back.
+    std::thread::sleep(Duration::from_millis(600));
+    let restarted = Instant::now();
+    let sender = sender_on(&discovery, "back", port);
+    while sender.receiver_count() == 0 {
+        assert!(restarted.elapsed() < WAIT, "never reconnected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reconnected = restarted.elapsed();
+    // Retried every 200 ms after a streamed connection, not every second.
+    assert!(
+        reconnected < Duration::from_millis(800),
+        "reconnected after {reconnected:?}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    push_frame(&sender, 200, 6_000_000_000);
+    let events = sink.wait_for("the new sender's frame", |e| {
+        Recorder::videos(e).iter().any(|&(_, luma)| luma == 200)
+    });
+    assert_eq!(clears(&events), 0, "blanked: {events:?}");
+}
+
+#[test]
+fn a_sender_gone_longer_than_the_hold_is_cleared_once() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "gone");
+    let sink = Arc::new(Recorder::default());
+    let hold = Duration::from_millis(400);
+    let _receiver = held_receiver(&discovery, sender.port(), sink.clone(), hold);
+    wait_connected(&sender, &[&sink]);
+    push_frame(&sender, 100, 5_000_000_000);
+    sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty());
+
+    drop(sender);
+    sink.wait_for("disconnected", disconnected);
+    let gone = Instant::now();
+    assert_eq!(clears(&sink.wait_for("nothing", |_| true)), 0);
+    sink.wait_for("clear", |e| clears(e) > 0);
+    let held = gone.elapsed();
+    assert!(
+        held >= hold - Duration::from_millis(50) && held < hold + Duration::from_millis(400),
+        "cleared after {held:?}"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(clears(&sink.wait_for("nothing", |_| true)), 1);
+}
+
+#[test]
+fn dropping_a_receiver_keeps_its_picture() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "keep");
+    let sink = Arc::new(Recorder::default());
+    let receiver = held_receiver(&discovery, sender.port(), sink.clone(), Duration::ZERO);
+    wait_connected(&sender, &[&sink]);
+    push_frame(&sender, 100, 5_000_000_000);
+    let before = clears(&sink.wait_for("a frame", |e| !Recorder::videos(e).is_empty()));
+    drop(receiver);
+    // Even with no hold, which cleared once before the first frame.
+    assert_eq!(clears(&sink.wait_for("nothing", |_| true)), before);
+}
+
+#[test]
+fn a_receiver_that_never_connects_clears_after_its_hold() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sink = Arc::new(Recorder::default());
+    let _receiver = held_receiver(
+        &discovery,
+        free_port(),
+        sink.clone(),
+        Duration::from_millis(300),
+    );
+    sink.wait_for("clear", |e| clears(e) == 1);
 }
 
 #[test]
@@ -397,6 +547,7 @@ fn a_receiver_with_no_sender_stops_promptly() {
             bind: None,
             pairing: None,
             audio_track: AUDIO_TRACK,
+            hold: HOLD,
         },
         sink.clone(),
         discovery,
@@ -481,6 +632,7 @@ fn a_manual_address_that_is_not_an_ip_is_reported() {
             bind: None,
             pairing: None,
             audio_track: AUDIO_TRACK,
+            hold: HOLD,
         },
         sink.clone(),
         discovery,
@@ -567,6 +719,7 @@ fn a_receiver_connects_from_the_address_it_is_bound_to() {
             bind: Some("127.0.0.1".parse().unwrap()),
             pairing: None,
             audio_track: AUDIO_TRACK,
+            hold: HOLD,
         },
         sink.clone(),
         discovery.clone(),
@@ -905,6 +1058,7 @@ fn track_receiver(
             bind: None,
             pairing: None,
             audio_track,
+            hold: HOLD,
         },
         sink,
         discovery.clone(),

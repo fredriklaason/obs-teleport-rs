@@ -2,6 +2,16 @@
 
 ## 1.2.3 (2026-12-09)
 
+- A receiving source keeps the sender's last frame on screen when the
+  connection drops, instead of going black. New setting "When the Sender
+  Is Gone": keep the last frame for 5 s, then nothing (the default); keep
+  it until the sender returns; or show nothing at once, as before.
+  Changing a source's Audio Track, interface or pairing code no longer
+  blanks its picture either. After a connection that streamed ends, the
+  receiver retries every 200 ms for 5 s instead of every second, so a
+  sender that restarts its output (a new codec or bitrate) is back sooner.
+- Harness: `--chaos` fails a run whose receiver blanks the picture; every
+  fault it fires ends within the 5 s hold.
 - A receiving source's properties lay out properly again while it is
   connected. The status line was the label of a row, which OBS does not
   wrap, so its length pushed every setting into a narrow column on the
