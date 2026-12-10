@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.3 (2026-12-09)
+## Unreleased
 
 - A receiving source keeps the sender's last frame on screen when the
   connection drops, instead of going black. New setting "When the Sender
@@ -12,6 +12,13 @@
   sender that restarts its output (a new codec or bitrate) is back sooner.
 - Harness: `--chaos` fails a run whose receiver blanks the picture; every
   fault it fires ends within the 5 s hold.
+- OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
+  "Teleport RS" instead of "obs-teleport-rs". Packages carry a
+  `manifest.json` with the plugin's name, version and links, which OBS
+  reads from the plugin's data folder.
+
+## 1.2.3 (2026-12-09)
+
 - A receiving source's properties lay out properly again while it is
   connected. The status line was the label of a row, which OBS does not
   wrap, so its length pushed every setting into a narrow column on the
@@ -26,11 +33,6 @@
   longer probe (their names are random UUIDs), and receivers keep one
   entry per sender, from its newest record, so senders on 1.2.2 or
   earlier list once too.
-- OBS's Plugin Manager (Tools → Plugin Manager) lists the plugin as
-  "Teleport RS" instead of "obs-teleport-rs". Packages carry a
-  `manifest.json` with the plugin's name, version and links, which OBS
-  reads from the plugin's data folder.
-
 ## 1.2.2 (2026-12-09)
 
 - Harness: two long-run modes (docs/HARNESS.md, "Long runs").
