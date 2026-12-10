@@ -40,7 +40,7 @@ impl Codec {
             4 => Codec::JpegStrips,
             5 => Codec::Subscribe,
             6 => Codec::Reports,
-            7 => Codec::NoVideo,
+            8 => Codec::NoVideo,
             other => Codec::Unknown(other),
         }
     }
@@ -53,7 +53,7 @@ impl Codec {
             Codec::JpegStrips => 4,
             Codec::Subscribe => 5,
             Codec::Reports => 6,
-            Codec::NoVideo => 7,
+            Codec::NoVideo => 8,
             Codec::Unknown(id) => id,
         }
     }

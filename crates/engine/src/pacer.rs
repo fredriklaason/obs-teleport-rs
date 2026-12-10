@@ -20,9 +20,9 @@
 //! 1024-sample window before the audio for all of it was there (its mixer
 //! then moves the source a window later for good). Sound then trails
 //! capture by exactly the delay, and the picture by the delay to within half
-//! a frame interval: a picture can only change at a tick. [`Timing`] picks
-//! the delay once per connection, from how late frames arrive while it
-//! settles.
+//! a frame interval early or half an interval and 3 ms late: a picture can
+//! only change at a tick. [`Timing`] picks the delay once per connection,
+//! from how late frames arrive while it settles.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -117,7 +117,9 @@ pub enum Basis {
 }
 
 /// One connection's delay: unknown while the connection settles, then
-/// fixed for its life. Media arriving before it is known is dropped.
+/// fixed for its life, except that an audio track alone follows its
+/// picture source's latest delay. Media arriving before it is known is
+/// dropped.
 #[derive(Debug, Default)]
 pub struct Timing {
     /// When the connection's first media arrived.
@@ -169,6 +171,12 @@ impl Timing {
     }
 
     fn decide(&mut self, now: u64, basis: Basis, interval: u64) -> Option<u64> {
+        // A track follows the picture's delay even after taking one: the
+        // picture source picks again when it reconnects or "Show frames as
+        // soon as they arrive" changes, and the track must move with it.
+        if let (Basis::Follow(Some(delay)), Some(_)) = (basis, self.delay) {
+            self.delay = Some(delay);
+        }
         if self.delay.is_some() {
             return self.delay;
         }
@@ -526,9 +534,25 @@ mod tests {
             Some(35 * MS)
         );
 
+        // The picture source picked again: the track moves with it, and
+        // keeps its delay while the picture source has none to share.
+        assert_eq!(
+            track.audio(SETTLE_NS + 2, Basis::Follow(Some(20 * MS)), T),
+            Some(20 * MS)
+        );
+        assert_eq!(
+            track.audio(SETTLE_NS + 3, Basis::Follow(None), T),
+            Some(20 * MS)
+        );
+
         let mut alone = Timing::default();
         assert_eq!(alone.audio(0, Basis::Follow(None), T), None);
         assert_eq!(alone.audio(GIVE_UP_NS, Basis::Follow(None), T), Some(0));
+        // A picture source turns up after the track gave up waiting.
+        assert_eq!(
+            alone.audio(GIVE_UP_NS + 1, Basis::Follow(Some(35 * MS)), T),
+            Some(35 * MS)
+        );
 
         // A picture source whose sender sends no video.
         let mut audio_only = Timing::default();
