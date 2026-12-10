@@ -1538,6 +1538,35 @@ fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
     }
 }
 
+#[test]
+fn a_receiver_that_falls_behind_loses_video_stamped_apart_from_its_audio() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "lagging-apart");
+    // Whole frames, so each is one message with audio queued between them.
+    let _stream = hand_receiver(&sender, released_receiver_codecs());
+
+    // A source whose clock restarted: its video is stamped ten seconds
+    // behind the audio beside it. Not reading, as above: the sender drops
+    // video once 500 ms of it is queued, whatever the audio's timestamps.
+    let start = engine::clock::now();
+    let silence = [0f32; 480];
+    let dropped = || sender.receivers().first().map_or(0, |r| r.dropped_frames);
+    for i in 0..240u32 {
+        let at = start + u64::from(i) * 16_666_667;
+        sender.push_audio(0, &[&silence, &silence], 480, 48_000, at + 10_000 * MS);
+        push_noise(&sender, i, at);
+        std::thread::sleep(Duration::from_millis(6));
+        if dropped() > 0 {
+            break;
+        }
+    }
+    assert!(
+        dropped() > 0,
+        "no video dropped for a receiver that reads none: {:?}",
+        sender.receivers()
+    );
+}
+
 /// A sender written by hand for a real receiver: handshake done, clock
 /// synced, the receiver connected. Returns the receiver's Hello too.
 fn hand_sender(sink: &Arc<Recorder>) -> (TcpStream, Receiver, Hello) {

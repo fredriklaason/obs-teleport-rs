@@ -41,7 +41,7 @@ use crate::governor::{self, Governor};
 use crate::tcpinfo::{self, TcpLog};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock};
 
-/// How much media a receiver may have queued before its video is dropped.
+/// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
 /// Hard cap on queued messages per receiver, whatever their timestamps say.
 /// A frame's parts count as one message.
@@ -1403,7 +1403,7 @@ impl Conn {
     }
 
     /// Queues an item. Video is dropped while the queue spans more than
-    /// [`MAX_QUEUED`] of media; audio and control are always kept up to a
+    /// [`MAX_QUEUED`] of video; audio and control are always kept up to a
     /// hard message cap. A frame in parts is kept or dropped whole, at its
     /// first part, so a receiver never gets half a frame.
     fn push(&self, item: Item, context: &str) {
@@ -1423,14 +1423,23 @@ impl Conn {
             // A new frame: the one before it, if unfinished, is over.
             queue.taking = None;
         }
-        let span = queue
-            .items
-            .iter()
-            .find(|i| i.kind != Kind::Control && !i.catch_up)
-            .map(|oldest| item.timestamp_ns.saturating_sub(oldest.timestamp_ns))
-            .unwrap_or(0);
+        // How far a frame is from the oldest frame queued, by video's own
+        // timestamps: audio's may run ahead of or behind them (a source
+        // whose clock restarted). Against a queued audio packet, a frame
+        // stamped before it would span nothing however much video waits,
+        // and one stamped well after it too much with none waiting.
+        let span = if item.kind == Kind::Video {
+            let mut queued = queue.items.iter();
+            queued
+                .find(|i| i.kind == Kind::Video && !i.catch_up)
+                .map_or(0, |oldest| {
+                    item.timestamp_ns.saturating_sub(oldest.timestamp_ns)
+                })
+        } else {
+            0
+        };
         let lagging = queue.items.len() - queue.continuations >= MAX_QUEUED_MESSAGES
-            || (item.kind == Kind::Video && span > MAX_QUEUED.as_nanos() as u64);
+            || span > MAX_QUEUED.as_nanos() as u64;
         let context = format!("{context} → {}", self.addr);
         if lagging && item.kind != Kind::Control {
             if item.kind == Kind::Video {
