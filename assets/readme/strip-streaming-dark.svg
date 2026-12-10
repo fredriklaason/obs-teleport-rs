@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 302" width="880" height="302" role="img" aria-label="Where a 1440p60 frame's time goes over gigabit Ethernet, p50. Whole frames, as in 1.1: encode 0.8 ms, wire about 9 ms, decode 0.8 ms, 11.0 ms in all. Strip streaming, as in 1.2: about 45 strips, each sent as soon as it is coded and decoded as soon as it lands, so encode and decode overlap the wire: 10.0 ms in all.">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+    .t { fill: #f0f6fc; }
+    .m { fill: #9198a1; }
+    .cap { fill: #9198a1; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; }
+    .box { fill: none; stroke: #3d444d; stroke-width: 1; }
+    .rule { stroke: #3d444d; stroke-width: 1; }
+    .grid { stroke: #3d444d; stroke-width: 1; opacity: 0.6; }
+    .faint { fill: #151b23; }
+    .wire { fill: #2f353d; }
+    .bg { fill: #0d1117; }
+    .a { fill: #8F7BFF; }
+    .as { stroke: #8F7BFF; fill: none; }
+    .b { fill: #16A9C7; }
+    .bs { stroke: #16A9C7; fill: none; }
+    .ts { stroke: #f0f6fc; }
+    .ms { stroke: #9198a1; fill: none; }
+    .hatch-line { stroke: #656c76; stroke-width: 1.5; }
+  </style>
+  <defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="5" class="hatch-line"/></pattern></defs>
+  <line x1="196.0" y1="86" x2="196.0" y2="262" class="grid"/>
+  <text x="196.0" y="280" text-anchor="middle" font-size="11" class="m">0</text>
+  <line x1="306.6666666666667" y1="86" x2="306.6666666666667" y2="262" class="grid"/>
+  <text x="306.6666666666667" y="280" text-anchor="middle" font-size="11" class="m">2</text>
+  <line x1="417.33333333333337" y1="86" x2="417.33333333333337" y2="262" class="grid"/>
+  <text x="417.33333333333337" y="280" text-anchor="middle" font-size="11" class="m">4</text>
+  <line x1="528.0" y1="86" x2="528.0" y2="262" class="grid"/>
+  <text x="528.0" y="280" text-anchor="middle" font-size="11" class="m">6</text>
+  <line x1="638.6666666666667" y1="86" x2="638.6666666666667" y2="262" class="grid"/>
+  <text x="638.6666666666667" y="280" text-anchor="middle" font-size="11" class="m">8</text>
+  <line x1="749.3333333333334" y1="86" x2="749.3333333333334" y2="262" class="grid"/>
+  <text x="749.3333333333334" y="280" text-anchor="middle" font-size="11" class="m">10</text>
+  <line x1="860.0" y1="86" x2="860.0" y2="262" class="grid"/>
+  <text x="860.0" y="280" text-anchor="middle" font-size="11" class="m">12</text>
+  <text x="0" y="18" font-size="15" font-weight="600" class="t">Where a 1440p60 frame’s time goes over gigabit</text>
+  <text x="0" y="38" font-size="12" class="m">Totals are measured medians (p50). The spans inside them are approximate.</text>
+  <rect x="0" y="52" width="12" height="12" rx="2" class="a"/>
+  <text x="18" y="62" font-size="12" class="t">Encode</text>
+  <rect x="82" y="52" width="12" height="12" rx="2" class="wire"/>
+  <text x="100" y="62" font-size="12" class="t">Wire</text>
+  <rect x="150" y="52" width="12" height="12" rx="2" class="b"/>
+  <text x="168" y="62" font-size="12" class="t">Decode</text>
+  <rect x="232" y="52" width="12" height="12" rx="2" fill="url(#hatch)"/>
+  <text x="250" y="62" font-size="12" class="t">Queues and hand-offs</text>
+  <text x="182" y="112" text-anchor="end" font-size="13" font-weight="600" class="t">Whole frames</text>
+  <text x="182" y="129" text-anchor="end" font-size="12" class="m">1.1: code, send, decode</text>
+  <rect x="196.0" y="100" width="44.26666666666668" height="14" rx="2" class="a"/>
+  <rect x="240.26666666666668" y="118" width="498.0000000000001" height="14" rx="2" class="wire"/>
+  <rect x="738.2666666666668" y="136" width="44.26666666666654" height="14" rx="2" class="b"/>
+  <rect x="782.5333333333333" y="100" width="22.133333333333326" height="50" rx="2" fill="url(#hatch)"/>
+  <line x1="804.6666666666666" y1="94" x2="804.6666666666666" y2="156" class="ts" stroke-width="1.5"/>
+  <text x="812.6666666666666" y="129" font-size="15" font-weight="600" class="t">11.0 ms</text>
+  <text x="489.2666666666667" y="128.5" text-anchor="middle" font-size="11" class="t">about 1 MB per frame: 9 ms on gigabit</text>
+  <text x="182" y="208" text-anchor="end" font-size="13" font-weight="600" class="t">Strip streaming</text>
+  <text x="182" y="225" text-anchor="end" font-size="12" class="m">1.2: about 45 strips</text>
+  <rect x="196.0" y="196" width="44.26666666666668" height="14" rx="2" class="a"/>
+  <rect x="201.53333333333333" y="214" width="498.0" height="14" rx="2" class="wire"/>
+  <rect x="212.6" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="223.66666666666666" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="234.73333333333332" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="245.79999999999998" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="256.8666666666667" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="267.93333333333334" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="279.0" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="290.06666666666666" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="301.1333333333333" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="312.2" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="323.26666666666665" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="334.33333333333337" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="345.4" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="356.4666666666667" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="367.5333333333334" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="378.6" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="389.66666666666674" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="400.73333333333335" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="411.80000000000007" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="422.8666666666668" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="433.9333333333334" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="445.0000000000001" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="456.0666666666668" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="467.13333333333344" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="478.2000000000001" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="489.2666666666668" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="500.3333333333335" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="511.40000000000015" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="522.4666666666669" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="533.5333333333335" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="544.6000000000001" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="555.666666666667" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="566.7333333333336" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="577.8000000000002" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="588.8666666666668" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="599.9333333333336" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="611.0000000000002" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="622.0666666666668" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="633.1333333333337" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="644.2000000000003" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="655.2666666666669" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="666.3333333333335" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="677.4000000000001" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="688.4666666666667" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="699.5333333333333" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="710.6" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="713.6333333333333" y="232" width="2.5" height="14" rx="1" class="b"/>
+  <rect x="716.1333333333333" y="196" width="33.200000000000045" height="50" rx="2" fill="url(#hatch)"/>
+  <line x1="749.3333333333334" y1="190" x2="749.3333333333334" y2="252" class="ts" stroke-width="1.5"/>
+  <text x="757.3333333333334" y="225" font-size="15" font-weight="600" class="t">10.0 ms</text>
+  <text x="450.5333333333333" y="224.5" text-anchor="middle" font-size="11" class="t">each strip leaves as soon as it is coded</text>
+  <text x="860" y="296" text-anchor="end" font-size="11" class="m">milliseconds</text>
+</svg>
