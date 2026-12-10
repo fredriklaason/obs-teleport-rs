@@ -498,6 +498,38 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   `cargo harness` (game-1080p60 and game-1440p60, three interleaved runs)
   that is inside the run-to-run spread: p95 1.8-2.0 → 1.6-1.7 ms and
   2.2-2.3 → 2.3 ms. game-4k60 is I420 and does not take this path.
+- **Copies and allocations per message** (2026-12-10). Media bytes are
+  now copied once each way: the receiver reads a message's fixed fields
+  onto the stack and its data straight into its own buffer, through an
+  8 KiB read buffer above the socket's liveness watch, instead of
+  reading the whole payload and moving it down by its prefix; the sender
+  encodes each strip, packet and audio packet into one buffer sized up
+  front from borrowed data. Noise framing reuses its buffers on both
+  sides, and the strip encoder and decoder no longer allocate per frame.
+  Against main, three interleaved rounds (load 1, but the machine also
+  carried other work, load average 6-8): latency, encode and CPU stay
+  within the spread on game-1080p60, game-1440p60, game-4k60 and
+  jpeg-1080p60-paired. Decode at 1440p fell from 0.44-0.49 to
+  0.37-0.38 ms in all three rounds. Waking the strip coder's caller only
+  for the strip it waits for, and having it stop helping once helpers
+  cover the rest, made middle strips leave about 0.02 ms sooner but the
+  last strip no sooner, so the crew is unchanged.
+- **`TCP_NOTSENT_LOWAT`** (2026-12-10): not worth setting. The idea was
+  that a sender's queue of its own drops frames and paces audio only if
+  the kernel is not holding megabytes behind it. Measured over
+  `--link 940` with the option off, 32 KiB and 128 KiB, and with the
+  relay's receive buffer as loopback grows it or capped at 64 KiB, two
+  rounds: game-1440p60 10.0 / 10.2-11.0 ms everywhere; game-4k60, which
+  needs more than the link, 144-149 / 252-261 ms everywhere (one outlier
+  run at 202 / 314); `--rate` the same within one run's noise. On macOS
+  the option only changes when `poll` calls the socket writable; a write
+  still takes as much as before (a loopback probe: 272 KiB unset, 335 KiB
+  at 32 KiB). And the kernel held little: about 300 KiB before the
+  receiver's window filled, 2.5 ms at 940 Mbit/s. The 250 ms at 4K builds
+  in the sender's own queue, which is first in, first out: audio waits
+  as long as video (p95 244 ms). Linux, where the option does hold back
+  a blocking write, and a real network's larger send buffers are not
+  measured.
 - **Hardware encoders at 1440p over gigabit** (`--link 940`, game scene,
   VideoToolbox through FFmpeg on an M5 Pro). Apple's encoder takes 6.7 ms
   (H.264) and 7.4 ms (HEVC) per 1440p frame, and no option moves it:
