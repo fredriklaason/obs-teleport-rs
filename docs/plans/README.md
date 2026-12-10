@@ -5,8 +5,9 @@ starts with what the code did then, before any of it was built, corrects the pro
 disagrees with it, and then lays out phases that can ship one at a time.
 The hold-frame and audio buses plans are built, phases 1 and 2 of rate
 control, and part A of auto mode; the rest is not. Two more plans were
-added later the same day, lossy links and measured sync; neither is
-started.
+added later the same day, lossy links and measured sync. Of lossy links,
+the failover (phase 1, without coming back) and the field log of phase 0
+are built; measured sync is not started.
 
 | Plan | Ships first | Depends on |
 |---|---|---|
