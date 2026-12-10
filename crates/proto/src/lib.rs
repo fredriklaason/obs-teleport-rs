@@ -19,7 +19,10 @@ mod message;
 pub mod pairing;
 pub mod secure;
 
-pub use frame::{EncodeError, ReadError, encode, read_hello, read_message, write_message};
+pub use frame::{
+    EncodeError, ReadError, encode, encode_audio, encode_video, encode_video_part, read_hello,
+    read_message, write_message,
+};
 pub use message::{
     Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, ReceiverReport,
     SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,

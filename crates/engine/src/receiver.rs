@@ -10,7 +10,7 @@
 //! [`Receiver`] drops; the socket is shut down first so no read blocks.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -58,6 +58,8 @@ const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a connected sender may send nothing at all, pongs included.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The buffer between a connection's socket and its reader (see `handshake`).
+const READ_BUFFER: usize = 8 * 1024;
 /// A connection is quiet when its reader has waited this long with nothing
 /// arriving while a ping went unanswered for [`PONG_LATE`]: then the
 /// sender's other addresses are tried beside it (docs/DESIGN.md §5). Video
@@ -1257,11 +1259,8 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
     };
     let encrypted = sender.auth == Auth::Paired;
     let liveness = Arc::new(Liveness::default());
-    let watched = |socket: &TcpStream| -> io::Result<Watched<TcpStream>> {
-        Ok(Watched {
-            inner: socket.try_clone()?,
-            liveness: liveness.clone(),
-        })
+    let watched = |socket: &TcpStream| -> io::Result<BufReader<Watched<TcpStream>>> {
+        Ok(watch(socket.try_clone()?, &liveness))
     };
     let (mut reader, mut writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match (
         &asks.pairing,
@@ -1563,8 +1562,26 @@ impl Liveness {
     }
 }
 
-/// The socket as a session reads it, noting in its [`Liveness`] while a
-/// read waits. Below any decryption, so every byte counts.
+/// The socket as a session reads it, below any decryption: watched, then
+/// buffered above the watch, which so sees only reads that reach the
+/// kernel. A message's header, fixed fields and first data (or a Noise
+/// length and the start of its message), or several small messages, take
+/// one read. The buffer is small because a read at least its size into it
+/// while empty goes past it: the rest of a large payload lands in the
+/// payload's own buffer, copied once.
+fn watch<R: Read>(socket: R, liveness: &Arc<Liveness>) -> BufReader<Watched<R>> {
+    BufReader::with_capacity(
+        READ_BUFFER,
+        Watched {
+            inner: socket,
+            liveness: liveness.clone(),
+        },
+    )
+}
+
+/// A socket that notes in its [`Liveness`] while a read waits. Below any
+/// decryption, so every byte counts, and below the read buffer, so only a
+/// read that reaches the kernel waits.
 struct Watched<R> {
     inner: R,
     liveness: Arc<Liveness>,
@@ -2622,7 +2639,7 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
             {
                 shared
                     .decode_errors
-                    .hit(&format!("{}: alpha: {e}", shared.config.name));
+                    .hit(format_args!("{}: alpha: {e}", shared.config.name));
                 decoder.decode(&job.data, &mut frame)?;
             }
             Ok(())
@@ -2642,7 +2659,7 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
             Err(e) => {
                 shared
                     .decode_errors
-                    .hit(&format!("{}: {e}", shared.config.name));
+                    .hit(format_args!("{}: {e}", shared.config.name));
                 shared.present(job.meta(), decode_ns, None);
             }
         }
@@ -2819,7 +2836,7 @@ impl Parts {
                     Err(e) => {
                         shared
                             .decode_errors
-                            .hit(&format!("{}: {e}", shared.config.name));
+                            .hit(format_args!("{}: {e}", shared.config.name));
                         shared.present(meta, 0, None);
                     }
                     Ok(decode) => {
@@ -2848,9 +2865,10 @@ impl Parts {
     fn abandon(&mut self, shared: &Shared, why: &str) {
         if self.current.take().is_some() {
             lock(&shared.stats).dropped();
-            shared
-                .decode_errors
-                .hit(&format!("{}: incomplete frame: {why}", shared.config.name));
+            shared.decode_errors.hit(format_args!(
+                "{}: incomplete frame: {why}",
+                shared.config.name
+            ));
         }
     }
 
@@ -3061,7 +3079,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                     Ok(Err(e)) => {
                         shared
                             .decode_errors
-                            .hit(&format!("{}: {e}", shared.config.name));
+                            .hit(format_args!("{}: {e}", shared.config.name));
                         o.decoder.flush();
                         awaiting_keyframe = true;
                         if ask.failed(Instant::now()) {
@@ -3110,7 +3128,7 @@ fn open_decoder(shared: &Shared, job: &Job) -> Option<OpenDecoder> {
         Err(e) => {
             shared
                 .decode_errors
-                .hit(&format!("{}: {e}", shared.config.name));
+                .hit(format_args!("{}: {e}", shared.config.name));
             None
         }
     }
@@ -3156,6 +3174,77 @@ mod keyframe_ask_tests {
         assert!(!ask.failed(start + Duration::from_millis(500)));
         ask.decoded();
         assert!(ask.failed(start + Duration::from_millis(600)));
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    /// A socket that holds `bytes` and counts the reads that reach it,
+    /// checking each is noted as waiting.
+    struct Socket {
+        bytes: io::Cursor<Vec<u8>>,
+        liveness: Arc<Liveness>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Read for Socket {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert_ne!(self.liveness.waiting_since.load(Ordering::Acquire), 0);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.bytes.read(buf)
+        }
+    }
+
+    #[test]
+    fn only_reads_that_reach_the_socket_count_as_waiting() {
+        let pong = Message::Pong(Pong {
+            t1: 1,
+            t2: 2,
+            t3: 3,
+        });
+        let audio = Message::Audio(proto::Audio {
+            timestamp_ns: 4,
+            track: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 1024,
+            data: vec![7; 2 * 1024 * 4],
+        });
+        let video = Message::VideoPart(proto::VideoPart {
+            timestamp_ns: 5,
+            index: 0,
+            last: true,
+            data: (0..200_000u32).map(|i| i as u8).collect(),
+        });
+        let mut messages = vec![pong.clone(); 100];
+        messages.extend([audio, video, pong]);
+        let mut bytes = Vec::new();
+        for message in &messages {
+            proto::encode(message, &mut bytes).unwrap();
+        }
+
+        let liveness = Arc::new(Liveness::default());
+        let reads = Arc::new(AtomicU64::new(0));
+        let socket = Socket {
+            bytes: io::Cursor::new(bytes),
+            liveness: liveness.clone(),
+            reads: reads.clone(),
+        };
+        let mut reader = watch(socket, &liveness);
+        for message in &messages {
+            assert_eq!(
+                proto::read_message(&mut reader).unwrap().as_ref(),
+                Some(message)
+            );
+            assert_eq!(liveness.waiting_since.load(Ordering::Acquire), 0);
+        }
+        assert!(proto::read_message(&mut reader).unwrap().is_none());
+        // A hundred small messages share a read or two; the rest is a
+        // handful more.
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads < 20, "{reads} reads for {} messages", messages.len());
     }
 }
 
