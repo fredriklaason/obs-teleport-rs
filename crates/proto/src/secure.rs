@@ -27,6 +27,8 @@ const MAX_MESSAGE: usize = 65_535;
 const TAG: usize = 16;
 /// Plaintext per transport message.
 const MAX_CHUNK: usize = MAX_MESSAGE - TAG;
+/// The `u16` length in front of every Noise message.
+const HEADER: usize = 2;
 
 #[derive(Debug)]
 pub enum HandshakeError {
@@ -116,7 +118,7 @@ impl Session {
             inner,
             keys: self.0.clone(),
             nonce: 0,
-            buf: vec![0u8; MAX_MESSAGE],
+            buf: vec![0u8; HEADER + MAX_MESSAGE],
         }
     }
 
@@ -126,8 +128,10 @@ impl Session {
             inner,
             keys: self.0.clone(),
             nonce: 0,
-            plain: Vec::new(),
+            cipher: vec![0u8; MAX_MESSAGE],
+            plain: vec![0u8; MAX_MESSAGE],
             pos: 0,
+            end: 0,
         }
     }
 }
@@ -151,19 +155,35 @@ fn eof() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed during handshake")
 }
 
+fn header(len: usize) -> io::Result<[u8; HEADER]> {
+    u16::try_from(len)
+        .map(u16::to_le_bytes)
+        .map_err(|_| io::Error::other("noise message too long"))
+}
+
+/// One handshake message. It allocates; the handshake is two messages.
 fn write_frame<W: Write + ?Sized>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    let len = u16::try_from(bytes.len()).map_err(|_| io::Error::other("noise message too long"))?;
-    let mut frame = Vec::with_capacity(2 + bytes.len());
-    frame.extend_from_slice(&len.to_le_bytes());
+    let mut frame = Vec::with_capacity(HEADER + bytes.len());
+    frame.extend_from_slice(&header(bytes.len())?);
     frame.extend_from_slice(bytes);
     writer.write_all(&frame)
 }
 
-/// One length-prefixed Noise message, or `None` on a clean end of stream.
+/// One handshake message, or `None` on a clean end of stream.
 fn read_frame<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 2];
+    let Some(len) = read_header(reader)? else {
+        return Ok(None);
+    };
+    let mut message = vec![0u8; len];
+    reader.read_exact(&mut message)?;
+    Ok(Some(message))
+}
+
+/// The length of the next Noise message, or `None` on a clean end of stream.
+fn read_header<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<usize>> {
+    let mut len = [0u8; HEADER];
     let mut filled = 0;
-    while filled < 2 {
+    while filled < HEADER {
         match reader.read(&mut len[filled..]) {
             Ok(0) if filled == 0 => return Ok(None),
             Ok(0) => return Err(eof()),
@@ -172,9 +192,7 @@ fn read_frame<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
             Err(e) => return Err(e),
         }
     }
-    let mut message = vec![0u8; usize::from(u16::from_le_bytes(len))];
-    reader.read_exact(&mut message)?;
-    Ok(Some(message))
+    Ok(Some(usize::from(u16::from_le_bytes(len))))
 }
 
 /// Encrypts everything written to it. Each `write` sends at most one Noise
@@ -183,6 +201,8 @@ pub struct SecureWriter<W> {
     inner: W,
     keys: Arc<StatelessTransportState>,
     nonce: u64,
+    /// One framed message: the length, then the ciphertext encrypted in
+    /// place after it, so it goes out in one `write_all`.
     buf: Vec<u8>,
 }
 
@@ -191,10 +211,11 @@ impl<W: Write> Write for SecureWriter<W> {
         let chunk = &plain[..plain.len().min(MAX_CHUNK)];
         let len = self
             .keys
-            .write_message(self.nonce, chunk, &mut self.buf)
+            .write_message(self.nonce, chunk, &mut self.buf[HEADER..])
             .map_err(|e| io::Error::other(format!("encrypt: {e}")))?;
         self.nonce += 1;
-        write_frame(&mut self.inner, &self.buf[..len])?;
+        self.buf[..HEADER].copy_from_slice(&header(len)?);
+        self.inner.write_all(&self.buf[..HEADER + len])?;
         Ok(chunk.len())
     }
 
@@ -209,8 +230,14 @@ pub struct SecureReader<R> {
     inner: R,
     keys: Arc<StatelessTransportState>,
     nonce: u64,
+    /// One Noise message as read off the wire.
+    cipher: Vec<u8>,
+    /// Its plaintext; `plain[pos..end]` is not read yet. As long as the
+    /// ciphertext: snow copies it here and decrypts in place, and allocates
+    /// a buffer of its own when this one is shorter.
     plain: Vec<u8>,
     pos: usize,
+    end: usize,
 }
 
 impl<R: Read> Read for SecureReader<R> {
@@ -219,22 +246,183 @@ impl<R: Read> Read for SecureReader<R> {
             return Ok(0);
         }
         // Loop: an empty transport message must not read as end of stream.
-        while self.pos == self.plain.len() {
-            let Some(message) = read_frame(&mut self.inner)? else {
+        while self.pos == self.end {
+            let Some(len) = read_header(&mut self.inner)? else {
                 return Ok(0);
             };
-            self.plain.resize(message.len(), 0);
+            let message = &mut self.cipher[..len];
+            self.inner.read_exact(message)?;
             let len = self
                 .keys
-                .read_message(self.nonce, &message, &mut self.plain)
+                .read_message(self.nonce, message, &mut self.plain)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "decrypt failed"))?;
             self.nonce += 1;
-            self.plain.truncate(len);
             self.pos = 0;
+            self.end = len;
         }
-        let n = out.len().min(self.plain.len() - self.pos);
+        let n = out.len().min(self.end - self.pos);
         out[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ends of a session, handshaken in memory.
+    fn pair() -> (Session, Session) {
+        let psk = [7u8; 32];
+        let mut initiator = builder(&psk, b"").unwrap().build_initiator().unwrap();
+        let mut responder = builder(&psk, b"").unwrap().build_responder().unwrap();
+        let (mut message, mut payload) = (vec![0u8; MAX_MESSAGE], vec![0u8; MAX_MESSAGE]);
+        let len = initiator.write_message(&[], &mut message).unwrap();
+        responder
+            .read_message(&message[..len], &mut payload)
+            .unwrap();
+        let len = responder.write_message(&[], &mut message).unwrap();
+        initiator
+            .read_message(&message[..len], &mut payload)
+            .unwrap();
+        (finish(initiator).unwrap(), finish(responder).unwrap())
+    }
+
+    /// `SecureWriter::write` as it was when it allocated a frame per
+    /// message, kept to hold the wire format.
+    fn reference_write(
+        keys: &StatelessTransportState,
+        nonce: u64,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> usize {
+        let chunk = &plain[..plain.len().min(MAX_CHUNK)];
+        let mut buf = vec![0u8; MAX_MESSAGE];
+        let len = keys.write_message(nonce, chunk, &mut buf).unwrap();
+        let header = u16::try_from(len).unwrap();
+        let mut frame = Vec::with_capacity(2 + len);
+        frame.extend_from_slice(&header.to_le_bytes());
+        frame.extend_from_slice(&buf[..len]);
+        out.write_all(&frame).unwrap();
+        chunk.len()
+    }
+
+    /// Records the bytes and how many `write` calls brought them.
+    #[derive(Default)]
+    struct Recorder {
+        bytes: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for Recorder {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands out one byte per `read`.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = out.len().min(self.0.len()).min(1);
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    #[test]
+    fn the_bytes_on_the_wire_are_the_old_framings_in_one_write_per_message() {
+        let (initiator, _) = pair();
+        let mut writer = initiator.writer(Recorder::default());
+        let mut expected = Vec::new();
+        let mut nonce = 0;
+        let sizes = [0, 1, 1000, MAX_CHUNK - 1, MAX_CHUNK, MAX_CHUNK + 1, 200_000];
+        for size in sizes {
+            let plain = pattern(size);
+            let sent = writer.write(&plain).unwrap();
+            assert_eq!(
+                sent,
+                reference_write(&initiator.0, nonce, &plain, &mut expected)
+            );
+            nonce += 1;
+        }
+        let plain = pattern(200_000);
+        writer.write_all(&plain).unwrap();
+        let mut rest = &plain[..];
+        while !rest.is_empty() {
+            rest = &rest[reference_write(&initiator.0, nonce, rest, &mut expected)..];
+            nonce += 1;
+        }
+        assert!(writer.inner.bytes == expected, "wire bytes differ");
+        assert_eq!(writer.inner.calls as u64, nonce);
+    }
+
+    #[test]
+    fn the_stream_reads_back_whole_through_empty_messages_and_split_reads() {
+        let (initiator, responder) = pair();
+        let mut writer = initiator.writer(Vec::new());
+        let first = pattern(200_000);
+        let second = pattern(5);
+        assert_eq!(writer.write(&[]).unwrap(), 0);
+        writer.write_all(&first).unwrap();
+        assert_eq!(writer.write(&[]).unwrap(), 0);
+        assert_eq!(writer.write(&[]).unwrap(), 0);
+        writer.write_all(&second).unwrap();
+        assert_eq!(writer.write(&[]).unwrap(), 0);
+        let wire = writer.inner;
+
+        for size in [1, 3, 1000, MAX_MESSAGE + 1] {
+            let mut reader = responder.reader(Trickle(&wire));
+            let mut read = Vec::new();
+            let mut out = vec![0u8; size];
+            loop {
+                match reader.read(&mut out).unwrap() {
+                    0 => break,
+                    n => read.extend_from_slice(&out[..n]),
+                }
+            }
+            assert_eq!(read.len(), first.len() + second.len(), "reads of {size}");
+            assert!(read[..first.len()] == first[..] && read[first.len()..] == second[..]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_message_is_an_error_not_the_end() {
+        let (initiator, responder) = pair();
+        let mut writer = initiator.writer(Vec::new());
+        writer.write_all(&pattern(100)).unwrap();
+        let wire = writer.inner;
+        for cut in [1, HEADER, wire.len() - 1] {
+            let mut reader = responder.reader(&wire[..cut]);
+            let error = reader.read_to_end(&mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn messages_that_do_not_authenticate_are_invalid_data() {
+        let (initiator, responder) = pair();
+        let mut writer = initiator.writer(Vec::new());
+        writer.write_all(&pattern(100)).unwrap();
+        let mut flipped = writer.inner;
+        flipped[HEADER + 10] ^= 1;
+        let short = [3, 0, 1, 2, 3];
+        for wire in [&flipped[..], &short[..]] {
+            let mut reader = responder.reader(wire);
+            let error = reader.read(&mut [0u8; 8]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }
