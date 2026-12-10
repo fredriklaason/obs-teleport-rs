@@ -17,6 +17,7 @@ use std::process::{Command, ExitCode};
 
 mod obslog;
 mod package;
+mod relay;
 mod tone;
 
 const PLUGIN: &str = "obs-teleport-rs";
@@ -2515,6 +2516,355 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         Ok(lines.join("\n"))
     }
 
+    /// A sender reachable over two paths (docs/plans/lossy-links.md, phase
+    /// 1): a picture source streams over one, the path goes silent both
+    /// ways, closing nothing, as a pulled cable does, and OBS's raw output
+    /// shows how long the picture had no new frame, everything included:
+    /// noticing, the other path's handshake, and the delay the new
+    /// connection picks. The second path is announced over mDNS and the
+    /// first is the source's remembered address, so the plugin knows both
+    /// as it would a sender's cable and Wi-Fi. Fails if the picture is
+    /// frozen for 2 s or more, the plan's bar.
+    ///
+    /// # Safety
+    /// libobs is running with the plugin loaded and video set up (by
+    /// `h264_through_videotoolbox`); the functions are libobs's.
+    #[cfg(target_os = "macos")]
+    unsafe fn failover(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat, Plane};
+        use engine::proto::{Codec, ColorInfo};
+        use engine::{Sender, SenderConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  failover in OBS";
+        /// The frame index is written as three digits of this base, one
+        /// per third of the picture, as flat grey a JPEG keeps.
+        const LEVELS: usize = 40;
+        const LONGEST: Duration = Duration::from_secs(2);
+        let level = |k: usize| (16 + k * 5) as u8;
+        let digit = |y: u8| -> Option<usize> {
+            let k = (i32::from(y) - 14) / 5;
+            (y >= 14 && (k as usize) < LEVELS).then_some(k as usize)
+        };
+
+        /// `struct video_data`.
+        #[repr(C)]
+        struct VideoData {
+            data: [*mut u8; 8],
+            linesize: [u32; 8],
+            timestamp: u64,
+        }
+        type Gettime = unsafe extern "C" fn() -> u64;
+        type GetVideo = unsafe extern "C" fn() -> *mut c_void;
+        type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
+        type RawCallback = unsafe extern "C" fn(*mut c_void, *mut VideoData);
+        type AddRaw = unsafe extern "C" fn(*const c_void, RawCallback, *mut c_void);
+        type RemoveRaw = unsafe extern "C" fn(RawCallback, *mut c_void);
+        static GETTIME: OnceLock<Gettime> = OnceLock::new();
+        fn obs_now() -> u64 {
+            // SAFETY: os_gettime_ns, set before this is first called.
+            unsafe { GETTIME.get().expect("set first")() }
+        }
+        // SAFETY: each alias is the symbol's signature in the OBS 32 headers.
+        let (gettime, get_video, set_output_source, add_raw, remove_raw): (
+            Gettime,
+            GetVideo,
+            SetOutputSource,
+            AddRaw,
+            RemoveRaw,
+        ) = unsafe {
+            (
+                func(lib, b"os_gettime_ns")?,
+                func(lib, b"obs_get_video")?,
+                func(lib, b"obs_set_output_source")?,
+                func(lib, b"obs_add_raw_video_callback")?,
+                func(lib, b"obs_remove_raw_video_callback")?,
+            )
+        };
+        // SAFETY: libobs is running.
+        if unsafe { get_video() }.is_null() {
+            return Ok(format!("{NAME}: skipped, OBS has no video"));
+        }
+        let _ = GETTIME.set(gettime);
+        engine::clock::set(obs_now);
+
+        /// (render tick, the three luma digits) per output frame.
+        type Shown = Mutex<Vec<(u64, [u8; 3])>>;
+        unsafe extern "C" fn on_frame(param: *mut c_void, frame: *mut VideoData) {
+            // SAFETY: libobs passes a valid NV12 1920×1080 frame; `param` is
+            // the `Shown` registered below, alive until removed.
+            unsafe {
+                let frame = &*frame;
+                let row = frame.data[0].add(540 * frame.linesize[0] as usize);
+                let y = [*row.add(320), *row.add(960), *row.add(1600)];
+                let shown = &*(param as *const Shown);
+                shown.lock().unwrap().push((frame.timestamp, y));
+            }
+        }
+
+        // Status text of a source, from its properties.
+        let status = |source: *mut c_void| -> String {
+            // SAFETY: `source` is alive; the properties are destroyed here.
+            unsafe {
+                let props = (api.source_properties)(source);
+                let property = (api.properties_get)(props, c"status".as_ptr());
+                let text = if property.is_null() {
+                    String::new()
+                } else {
+                    let raw = (api.property_description)(property);
+                    if raw.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(raw).to_string_lossy().into_owned()
+                    }
+                };
+                (api.properties_destroy)(props);
+                // The first line; the rest is rates.
+                text.lines().next().unwrap_or_default().to_owned()
+            }
+        };
+
+        let discovery = engine::Discovery::new().map_err(|e| e.to_string())?;
+        let sender = Sender::start(
+            SenderConfig {
+                id: "smoke-failover".into(),
+                name: "smoke failover".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 90,
+                adaptive_quality: false,
+                has_video: true,
+                audio_tracks: 0,
+            },
+            &discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("failover sender: {e}"))?;
+        let upstream: std::net::SocketAddr = ([127, 0, 0, 1], sender.port()).into();
+        // The remembered path, on loopback, and one on every address,
+        // announced under an id of its own so the sender's own records
+        // (paths that cannot be silenced) are not used.
+        let remembered =
+            relay::Relay::start("127.0.0.1:0", upstream).map_err(|e| format!("relay: {e}"))?;
+        let announced =
+            relay::Relay::start("[::]:0", upstream).map_err(|e| format!("relay: {e}"))?;
+        let paths_id = "smoke-failover-paths";
+        let _announcer = discovery
+            .announce(
+                &engine::proto::announce::Announce {
+                    id: paths_id.into(),
+                    name: "smoke failover".into(),
+                    protocol: engine::proto::PROTOCOL_VERSION,
+                    auth: engine::proto::announce::Auth::Open,
+                    codecs: vec![Codec::Jpeg],
+                    has_audio: false,
+                    has_video: true,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                },
+                announced.port(),
+                None,
+            )
+            .map_err(|e| format!("announce: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while discovery
+            .find(paths_id)
+            .is_none_or(|p| p.addresses.is_empty())
+        {
+            if Instant::now() > deadline {
+                return Ok(format!(
+                    "{NAME}: skipped, discovery did not find the second path"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let shown: Box<Shown> = Box::default();
+        let param = std::ptr::from_ref::<Shown>(&shown)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `shown` outlives the callback, removed before it drops.
+        unsafe { add_raw(std::ptr::null(), on_frame, param) };
+        let id_c = CString::new(paths_id).expect("no NUL");
+        let remembered_c =
+            CString::new(format!("127.0.0.1:{}", remembered.port())).expect("no NUL");
+        // SAFETY: libobs is running; every pointer passed is one libobs
+        // just returned and has not released.
+        let source = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_string)(settings, c"stream".as_ptr(), id_c.as_ptr());
+            (api.data_set_string)(settings, c"remembered-id".as_ptr(), id_c.as_ptr());
+            (api.data_set_string)(
+                settings,
+                c"remembered-address".as_ptr(),
+                remembered_c.as_ptr(),
+            );
+            let source = (api.create_private)(
+                c"obs-teleport-rs-source".as_ptr(),
+                c"smoke failover receiver".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            set_output_source(0, source);
+            source
+        };
+
+        let color = ColorInfo {
+            matrix: [
+                1.164_384, 0.0, 1.792_741, -0.972_945, 1.164_384, -0.213_249, -0.532_909,
+                0.301_483, 1.164_384, 2.112_402, 0.0, -1.133_402, 0.0, 0.0, 0.0, 1.0,
+            ],
+            range_min: [16.0 / 255.0; 3],
+            range_max: [235.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0],
+            full_range: false,
+        };
+        let (w, h) = (1920usize, 1080usize);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let mut luma = vec![0u8; w * h];
+        let pushed: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        let mut events: Vec<String> = Vec::new();
+        let (cut, revived) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let interval = Duration::from_nanos(16_666_667);
+                let start = Instant::now();
+                let mut i = 0usize;
+                while !stop.load(Ordering::Acquire) && i < LEVELS * LEVELS * LEVELS {
+                    std::thread::sleep(
+                        (start + interval * i as u32).saturating_duration_since(Instant::now()),
+                    );
+                    let digits = [i % LEVELS, i / LEVELS % LEVELS, i / (LEVELS * LEVELS)];
+                    for row in luma.chunks_exact_mut(w) {
+                        for (third, d) in row.chunks_exact_mut(w / 3).zip(digits) {
+                            third.fill(level(d));
+                        }
+                    }
+                    let planes = [
+                        Plane {
+                            data: &luma,
+                            linesize: w,
+                        },
+                        Plane {
+                            data: &uv,
+                            linesize: w / 2,
+                        },
+                        Plane {
+                            data: &uv,
+                            linesize: w / 2,
+                        },
+                    ];
+                    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
+                        .expect("valid frame");
+                    let at = engine::clock::now();
+                    sender.push_video(&frame, at, &color);
+                    pushed.lock().unwrap().push(at);
+                    i += 1;
+                }
+            });
+            let wait_for = |what: &dyn Fn(&str) -> bool, within: Duration| -> Option<String> {
+                let deadline = Instant::now() + within;
+                loop {
+                    let text = status(source);
+                    if what(&text) {
+                        return Some(text);
+                    }
+                    if Instant::now() > deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            let result = (|| {
+                let text = wait_for(&|t| t.starts_with("Receiving"), Duration::from_secs(10))
+                    .ok_or("the source never connected")?;
+                events.push(format!("connected: {text}"));
+                // The delay is picked 1 s in; then a stretch to compare.
+                std::thread::sleep(Duration::from_secs(4));
+                // The path in use is the one carrying the video.
+                let before = (remembered.carried(), announced.carried());
+                std::thread::sleep(Duration::from_millis(300));
+                let busy_remembered = remembered.carried() - before.0;
+                let busy_announced = announced.carried() - before.1;
+                let (in_use, name) = if busy_remembered > busy_announced {
+                    (&remembered, "remembered loopback path")
+                } else {
+                    (&announced, "announced path")
+                };
+                let cut = obs_now();
+                in_use.set_silent(true);
+                events.push(format!("silenced the {name} (port {})", in_use.port()));
+                let moved = wait_for(&|t| t.contains("Lost the"), Duration::from_secs(4));
+                std::thread::sleep(Duration::from_secs(3));
+                events.push(match moved {
+                    Some(text) => format!("moved: {text}"),
+                    None => format!("did not move: {}", status(source)),
+                });
+                in_use.set_silent(false);
+                let revived = obs_now();
+                std::thread::sleep(Duration::from_secs(2));
+                Ok::<_, String>((cut, revived))
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        })?;
+        std::thread::sleep(Duration::from_millis(300));
+        // SAFETY: as above; the output channel lets go of the source.
+        unsafe {
+            set_output_source(0, std::ptr::null_mut());
+            (api.source_release)(source);
+            remove_raw(on_frame, param);
+        }
+        drop(sender);
+
+        // Each output frame's push, from its digits; black and mixed
+        // frames read as none.
+        let pushed = pushed.into_inner().unwrap();
+        let records = shown.lock().unwrap().clone();
+        let mut newest: Option<usize> = None;
+        // Render ticks that showed a frame newer than any before.
+        let mut fresh: Vec<(u64, usize)> = Vec::new();
+        for &(tick, y) in &records {
+            let (Some(a), Some(b), Some(c)) = (digit(y[0]), digit(y[1]), digit(y[2])) else {
+                continue;
+            };
+            let i = a + b * LEVELS + c * LEVELS * LEVELS;
+            if i < pushed.len() && pushed[i] <= tick && newest.is_none_or(|n| i > n) {
+                newest = Some(i);
+                fresh.push((tick, i));
+            }
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        // The longest stretch with no new frame within `range` of ticks.
+        let longest = |range: std::ops::Range<u64>| -> u64 {
+            fresh
+                .windows(2)
+                .filter(|p| range.contains(&p[1].0))
+                .map(|p| p[1].0 - p[0].0)
+                .max()
+                .unwrap_or(0)
+        };
+        let before = longest(cut.saturating_sub(2_000_000_000)..cut);
+        let frozen = longest(cut..revived);
+        let back = fresh
+            .iter()
+            .find(|&&(_, i)| pushed[i] >= cut)
+            .map(|&(tick, _)| tick - cut);
+        let line = format!(
+            "{NAME}: {}; picture frozen {:.0} ms at the cut (longest stretch without a new frame; {:.0} ms in the 2 s before), first frame pushed after the cut shown {} after it",
+            events.join("; "),
+            ms(frozen),
+            ms(before),
+            back.map_or("never".into(), |ns| format!("{:.0} ms", ms(ns))),
+        );
+        if back.is_none() || Duration::from_nanos(frozen) >= LONGEST {
+            return Err(format!("{line}: frozen for {LONGEST:?} or more"));
+        }
+        Ok(line)
+    }
+
     /// A picture source set to delay a microphone and a camera: once its
     /// connection picks a delay, the microphone's Sync Offset gains it on
     /// top of the user's own and the camera gets a Teleport RS Delay filter
@@ -2810,6 +3160,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     #[cfg(not(target_os = "macos"))]
                     {
                         Ok(String::from("  OBS around Teleport RS: macOS only"))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        failover(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  failover in OBS: macOS only"))
                     }
                 }))
                 .chain(std::iter::once_with(|| {
