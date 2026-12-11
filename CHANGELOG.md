@@ -5,7 +5,7 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
+## 1.6.1 (2026-12-11)
 
 - "Teleport RS (Any Source)" can now be added to scenes, Windows Display
   Capture and other sources without audio; it is under Effect Filters.
