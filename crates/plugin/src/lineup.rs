@@ -247,7 +247,7 @@ impl Lineup {
         } else if !camera.is_empty() {
             notes.push("The chosen camera is not in this scene collection.".into());
         }
-        state.note = notes.join(" ");
+        state.note = notes.join("\n");
     }
 }
 
@@ -328,17 +328,17 @@ pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
     let lists = [
         (
             MIC,
-            "Delay Microphone to Match",
+            "Microphone",
             both.as_slice(),
             sys::OBS_SOURCE_AUDIO,
-            "A microphone on this PC (Mic/Aux, an Audio Input Capture source, or a camera with sound), delayed as much as this source's picture and sound, so your voice lines up with the gameplay. Teleport RS adds the delay shown in the status line to its Sync Offset (Advanced Audio Properties) and keeps the rest of the offset as you set it.",
+            "Delay your mic to match the incoming video. Teleport RS adds the playback delay to your existing Sync Offset. Choose None to remove the added delay.",
         ),
         (
             CAMERA,
-            "Delay Camera to Match",
+            "Camera",
             CAMERA_KINDS,
             sys::OBS_SOURCE_ASYNC_VIDEO,
-            "A camera on this PC (a Video Capture Device, capture card or NDI source), delayed by the same amount through a Video Delay (Async) filter named Teleport RS Delay, so your face stays in step with your voice and the gameplay. To line the camera up with the microphone, add the difference to the microphone's Sync Offset (camera lags) or to that filter's Delay (camera leads); Teleport RS keeps both.",
+            "Delay your camera to match the incoming video. Teleport RS adds a Video Delay (Async) filter. Choose None to remove it.",
         ),
     ];
     for (key, label, kinds, flag, help) in lists {

@@ -345,8 +345,8 @@ per sender gets right (docs/DESIGN.md §7). Writes `summary.md` and
 
 `cargo harness --rate` streams one JPEG scenario (default
 `game-1440p60`) through the `--link` relay (default 940 Mbit/s) twice:
-at fixed quality, then with the sender's "Lower Quality When the Network
-Is Busy" on. Each run has the full rate for 15 s, half of it for 30 s
+at fixed quality, then with "Lower quality to avoid drops" enabled.
+Each run has the full rate for 15 s, half of it for 30 s
 (less than quality 90 needs), then the full rate for 40 s. It fails (with
 `--check`) if the fixed run drops nothing in the step (the step tested
 nothing), if the adapting run drops a frame after the step's first 5 s,

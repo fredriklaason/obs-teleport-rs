@@ -51,12 +51,12 @@ const LIFECYCLE: &[(&CStr, &CStr)] = &[
     (c"obs-teleport-rs-settings", c"quality-warning"),
     // JPEG is the default codec, so the encoder choice is hidden.
     (c"obs-teleport-rs-settings", c"encoder"),
-    (c"obs-teleport-rs-source", c"manual-address"),
-    (c"obs-teleport-rs-audio-source", c"manual-address"),
-    (c"obs-teleport-rs-filter", c"port"),
-    (c"obs-teleport-rs-video-filter", c"port"),
-    (c"obs-teleport-rs-audio-filter", c"port"),
-    (c"obs-teleport-rs-view-filter", c"port"),
+    (c"obs-teleport-rs-source", c"advanced-settings"),
+    (c"obs-teleport-rs-audio-source", c"advanced-settings"),
+    (c"obs-teleport-rs-filter", c"advanced-settings"),
+    (c"obs-teleport-rs-video-filter", c"advanced-settings"),
+    (c"obs-teleport-rs-audio-filter", c"advanced-settings"),
+    (c"obs-teleport-rs-view-filter", c"advanced-settings"),
 ];
 
 /// libobs's `OBS_SOURCE_VIDEO`, `OBS_SOURCE_AUDIO` and `OBS_SOURCE_ASYNC`.
@@ -513,6 +513,8 @@ unsafe fn run_smoke(
     type Release = unsafe extern "C" fn(*mut c_void);
     type PropertiesGet = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
     type PropertyVisible = unsafe extern "C" fn(*mut c_void) -> bool;
+    type PropertyCallback = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+    type PropertyTextType = unsafe extern "C" fn(*mut c_void) -> c_int;
     type DataGetInt = unsafe extern "C" fn(*mut c_void, *const c_char) -> i64;
     type DataCreate = unsafe extern "C" fn() -> *mut c_void;
     type DataSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64);
@@ -642,6 +644,9 @@ unsafe fn run_smoke(
             source_properties: func(&lib, b"obs_source_properties")?,
             properties_get: func(&lib, b"obs_properties_get")?,
             property_visible: func(&lib, b"obs_property_visible")?,
+            property_modified: func(&lib, b"obs_property_modified")?,
+            button_clicked: func(&lib, b"obs_property_button_clicked")?,
+            text_type: func(&lib, b"obs_property_text_type")?,
             properties_destroy: func(&lib, b"obs_properties_destroy")?,
             source_settings: func(&lib, b"obs_source_get_settings")?,
             data_get_int: func(&lib, b"obs_data_get_int")?,
@@ -677,6 +682,9 @@ unsafe fn run_smoke(
         source_properties: Unary,
         properties_get: PropertiesGet,
         property_visible: PropertyVisible,
+        property_modified: PropertyCallback,
+        button_clicked: PropertyCallback,
+        text_type: PropertyTextType,
         properties_destroy: Release,
         source_settings: Unary,
         data_get_int: DataGetInt,
@@ -807,6 +815,64 @@ unsafe fn run_smoke(
         }
     }
 
+    /// Exercise the same cross-group callbacks as the properties dialog,
+    /// without applying any edits to the running source.
+    ///
+    /// # Safety
+    /// The source and its properties are alive for the call.
+    unsafe fn check_controls(
+        api: &Api,
+        id: &CStr,
+        source: *mut c_void,
+        props: *mut c_void,
+    ) -> Result<(), String> {
+        // SAFETY: all property pointers belong to props. The scratch settings
+        // live until the modified callbacks have returned.
+        unsafe {
+            let get = |key: &CStr| (api.properties_get)(props, key.as_ptr());
+            let visible = |key: &CStr| !get(key).is_null() && (api.property_visible)(get(key));
+            let code = get(c"pairing-code");
+            const OBS_TEXT_PASSWORD: c_int = 1;
+            if code.is_null() || (api.text_type)(code) != OBS_TEXT_PASSWORD {
+                return Err(format!("{id:?}: pairing code missing or unmasked"));
+            }
+            if !visible(c"refresh") || !(api.button_clicked)(get(c"refresh"), source) {
+                return Err(format!("{id:?}: Refresh did not rebuild the properties"));
+            }
+            if id == c"obs-teleport-rs-audio-filter"
+                && (visible(c"quality") || visible(c"adaptive-quality"))
+            {
+                return Err("audio filter offers video quality controls".into());
+            }
+            let settings = (api.data_create)();
+            (api.data_set_bool)(settings, c"advanced".as_ptr(), true);
+            (api.property_modified)(get(c"advanced"), settings);
+            let network = if id.to_bytes().ends_with(b"-source") {
+                c"manual-address"
+            } else {
+                c"port"
+            };
+            let advanced = visible(c"advanced-settings") && visible(network);
+            let mut quality = true;
+            if id == c"obs-teleport-rs-settings" {
+                (api.data_set_int)(settings, c"quality".as_ptr(), 95);
+                (api.property_modified)(get(c"quality"), settings);
+                quality = visible(c"quality-warning");
+                (api.data_set_string)(settings, c"codec".as_ptr(), c"hevc".as_ptr());
+                (api.property_modified)(get(c"codec"), settings);
+                quality &=
+                    !visible(c"quality-warning") && !visible(c"quality") && visible(c"encoder");
+            }
+            (api.data_release)(settings);
+            if !advanced || !quality {
+                return Err(format!(
+                    "{id:?}: advanced controls correct: {advanced}, codec controls correct: {quality}"
+                ));
+            }
+            Ok(())
+        }
+    }
+
     unsafe fn lifecycle(api: &Api, id: &CStr, hidden: &CStr) -> Result<String, String> {
         // SAFETY: libobs is running; every pointer passed is one
         // libobs just returned and has not released.
@@ -833,8 +899,8 @@ unsafe fn run_smoke(
                 } else if !id.to_bytes().ends_with(b"-source") && quality != 90 {
                     Err(format!("{id:?}: default quality is {quality}, expected 90"))
                 } else {
-                    Ok(format!(
-                        "  {id:?}: created, defaults applied, callback hid {hidden:?}, released"
+                    check_controls(api, id, source, props).map(|()| format!(
+                        "  {id:?}: defaults hid {hidden:?}, checked pairing, Refresh and Show Advanced"
                     ))
                 };
                 (api.properties_destroy)(props);
@@ -909,7 +975,7 @@ unsafe fn run_smoke(
                     }
                 };
                 (api.properties_destroy)(props);
-                if text.starts_with("Receiving") || std::time::Instant::now() > deadline {
+                if text.contains("<b>Receiving</b>") || std::time::Instant::now() > deadline {
                     break text;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -920,7 +986,7 @@ unsafe fn run_smoke(
             (api.source_release)(receiver);
             (api.source_release)(sender);
 
-            if status.starts_with("Receiving") {
+            if status.contains("<b>Receiving</b>") {
                 Ok(format!(
                     "  receiver source connected to sender filter at {}: {status:?}",
                     address.to_string_lossy()
@@ -997,7 +1063,7 @@ unsafe fn run_smoke(
         }
         let result = (|| {
             wait("the sender never started", &|| {
-                status(filter).starts_with("Sending 'smoke before'")
+                status(filter).contains("smoke before")
             })?;
             let edited = Instant::now();
             // SAFETY: as above.
@@ -1008,7 +1074,7 @@ unsafe fn run_smoke(
                 (api.data_release)(settings);
             }
             wait("the new Stream Name never reached the sender", &|| {
-                status(filter).starts_with("Sending 'smoke after'")
+                status(filter).contains("smoke after")
             })?;
             let renamed = edited.elapsed();
 
@@ -1022,7 +1088,7 @@ unsafe fn run_smoke(
             // SAFETY: as above.
             unsafe { (api.set_enabled)(filter, true) };
             wait("showing the filter did not start its sender again", &|| {
-                open() && status(filter).starts_with("Sending 'smoke after'")
+                open() && status(filter).contains("smoke after")
             })?;
             Ok(format!(
                 "  sender filter follows edits: renamed {} ms after the edit, port {port} closed while hidden and open again when shown",
@@ -2068,7 +2134,7 @@ unsafe fn run_smoke(
             unsafe {
                 let props = (api.source_properties)(source);
                 let property = (api.properties_get)(props, name.as_ptr());
-                let text = (!property.is_null()).then(|| {
+                let text = (!property.is_null() && (api.property_visible)(property)).then(|| {
                     let text = (api.property_description)(property);
                     if text.is_null() {
                         String::new()
@@ -2169,9 +2235,13 @@ unsafe fn run_smoke(
             });
             let warning = wait(|| unsafe { info(api, program, c"echo") }.is_some());
             let dialog = unsafe { info(api, program, c"echo") }.unwrap_or_default();
-            let status = unsafe { info(api, source, c"status") }.unwrap_or_default();
-            if !connected || !warning || !dialog.contains("'smoke alerts' on Track 1")
-                || !status.contains("Echo:")
+            let status = unsafe { info(api, source, c"echo") }.unwrap_or_default();
+            if !connected
+                || !warning
+                || !dialog.contains("smoke alerts")
+                || !dialog.contains("Track 1")
+                || !status.contains("Audio echo")
+                || !status.contains("Track 1")
             {
                 return Err(format!(
                     "echo not reported: connected {connected}, dialog {dialog:?}, status {status:?}"
@@ -2202,8 +2272,8 @@ unsafe fn run_smoke(
             set_box(true);
             let (mixers, monitored) = (unsafe { (api.get_mixers)(source) }, monitoring());
             let cleared = unsafe { info(api, program, c"echo") };
-            let status = unsafe { info(api, source, c"status") }.unwrap_or_default();
-            if mixers != 0 || !monitored || cleared.is_some() || status.contains("Echo:") {
+            let status = unsafe { info(api, source, c"echo") };
+            if mixers != 0 || !monitored || cleared.is_some() || status.is_some() {
                 return Err(format!(
                     "ticking the box: tracks {mixers:#x}, monitoring {monitored}, dialog {cleared:?}, status {status:?}"
                 ));
@@ -2461,7 +2531,7 @@ unsafe fn run_smoke(
     /// frame; an engine receiver on the same stream gives the engine's own
     /// hand-off time. Each frame also carries 1/60 s of audio at a level that
     /// counts it, and a raw audio callback on track 1 hears it. Reports, per
-    /// "Show frames as soon as they arrive" setting: push → hand-off
+    /// "Show frames immediately" setting: push → hand-off
     /// (engine), push → the render tick that shows the frame and push → its
     /// sound in OBS's mix (receiving OBS), how far the picture trails its
     /// sound, and tick → raw output (sending OBS).
@@ -3998,7 +4068,7 @@ unsafe fn run_smoke(
                 }
             };
             let result = (|| {
-                let text = wait_for(&|t| t.starts_with("Receiving"), Duration::from_secs(10))
+                let text = wait_for(&|t| t.contains("<b>Receiving</b>"), Duration::from_secs(10))
                     .ok_or("the source never connected")?;
                 events.push(format!("connected: {text}"));
                 // The delay is picked 1 s in; then a stretch to compare.

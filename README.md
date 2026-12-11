@@ -107,8 +107,8 @@ To update, install the new package over the old one with OBS closed.
    gaming PC under Stream.
 
 That's it. The defaults (JPEG at quality 90, no encryption, audio track 1)
-suit a wired home network. Every setting has a tooltip, and each settings
-window has a Help button that opens this page.
+suit a wired home network. Hover over the help icons for tips. Each
+settings window has a **Setup guide** button that opens this page.
 
 ## Two-PC streaming without a capture card
 
@@ -160,29 +160,37 @@ OBS on the gaming PC must be running for the stream to have a picture.
 - A scene or another sync source, such as Display Capture: add "Teleport RS
   (Any Source)" under Effect Filters.
 
-Each sender has these settings:
+The **Stream** section shows who is receiving the stream. Click
+**Refresh status** for current queue times, drops and link estimates.
+Changes in Tools take effect when you click OK. Filter edits apply
+automatically.
+
+Video settings appear only on senders that can send video.
 
 | Setting | Meaning |
 |---|---|
 | Stream Name | The name receivers see. Blank uses the name people know the computer by: the Mac's name as AirDrop shows it, or on Windows the device name, with a generated DESKTOP-… name shown as "Fredrik's PC" |
 | Codec (whole output only) | JPEG: lowest delay, needs wired gigabit. HEVC or H.264: OBS's hardware encoder, far less bandwidth, for Wi-Fi |
 | JPEG Quality or Bitrate | JPEG quality (90: about 300 Mbit/s at 1080p60, 500 at 1440p60), or the HEVC/H.264 bitrate in Mbps |
-| Lower Quality When the Network Is Busy (JPEG) | Off by default. When on, JPEG Quality is the most the sender uses: when the network can't keep up, it lowers quality in steps (to 70 at the lowest) instead of dropping frames, and raises it again once the network is clear. Tools → Teleport RS shows the quality while it is lowered |
+| Lower quality to avoid drops (JPEG) | Off by default. When on, JPEG Quality is the most the sender uses: when the network can't keep up, it lowers quality in steps (to 70 at the lowest) instead of dropping frames, and raises it again once the network is clear. Tools → Teleport RS shows the quality while it is lowered |
 | Keyframe Interval (HEVC/H.264, under Show Advanced) | 2 s by default. Fewer keyframes lower latency and sharpen the picture; 1 s lets receivers catch up fastest, 4 s waits up to 4 s to catch up above 65 Mbps |
 | Faster Frame Capture (Tools → Teleport RS, JPEG, under Show Advanced) | Experimental, off by default. Reads each frame from the GPU as soon as OBS draws it, about 14 ms sooner at 60 fps than OBS hands it to outputs, so receivers play with a shorter delay. Scales and converts it on the GPU as OBS does for its own outputs, so receivers get the same picture. Needs an 8-bit colour format; otherwise OBS's output is used and the log says why. It logs its timings once a minute: if "graphics held" stays above 1 ms or OBS reports lagged frames, raise Read Back After. OBS's output settings are not locked while it runs |
 | Security | Open (default; no encryption, for trusted networks) or Paired (encrypted, needs the sender's code) |
-| Pairing Code | Paired mode: copy this to the receiver. Clearing the field makes a new code and disconnects every receiver. |
+| Pairing Code | In Paired mode, click Show, then copy the code to your receiver. Keep it off stream. Clearing the field creates a new code and disconnects every receiver. |
 
-**Receive.** Add a "Teleport RS" source and pick the sender under Stream. In
-Paired mode, paste the sender's pairing code. The source's properties show
-the codec, whether the link is encrypted, the measured latency, and how
-long after capture picture and sound play, for example "Picture and sound
-play 45 ms after capture". Latency measures capture through decoding.
-The source also counts frames handed to OBS and frames dropped by the
-playback queue. "Audio Track" picks which of the sender's
-tracks to play. "Show frames as soon as they arrive" skips that delay: a
-little sooner, but motion can stutter and the delay moves with the
-network, so leave it off for streaming.
+**Receive.** Add a "Teleport RS" source and pick the sender under Stream.
+In Paired mode, paste the sender's pairing code. Click OK to connect.
+
+- **Connection** shows the network, encryption, codec, actual audio track
+  and playback timing. Latency measures capture through decoding. Playback
+  delay is how long after capture the picture and sound play. Click
+  **Refresh** to update the stream list and readings.
+- **Playback** lets you choose an audio track and what to show on disconnect.
+  Leave **Show frames immediately** off for smoother motion and local device
+  sync. Turning it on reduces delay but can cause stutter on an uneven link.
+- **Show Advanced** reveals manual network settings. On video sources it
+  also shows the timing breakdown, frame counts for this connection and
+  playback totals for the life of the source.
 
 **Picture and sound play a fixed delay after capture.** For the first
 second of a connection the source watches how late frames arrive, then
@@ -192,18 +200,18 @@ held-up frame does not count, plus half a frame and 6 ms, rounded up to
 connection. Its sound and every Teleport RS Audio Track source of the same
 sender play at the same delay, so the tracks stay in step with the
 picture; when the picture source picks a new delay, on a reconnect or
-when "Show frames as soon as they arrive" changes, the tracks follow it.
+when "Show frames immediately" changes, the tracks follow it.
 The picture can only change on one of OBS's render ticks, so it lands up
 to half a frame before the delay or half a frame and 3 ms after it (8 and
 11 ms at 60 fps).
 
-"When the Sender Is Gone" decides what the source shows while the
+"On disconnect" decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
 after a codec change or the network drops for a moment. By default it
 keeps the sender's last frame for 5 s and then shows nothing, so a short
 interruption freezes the picture on stream instead of flashing black.
-"Keep its last frame until it returns" never blanks; "Show nothing" blanks
-at once, as earlier versions did.
+"Hold last frame until reconnect" keeps the picture until the sender returns.
+"Show nothing" clears it immediately.
 
 ### Separate audio on the streaming PC
 
@@ -230,9 +238,9 @@ the streaming PC, each on its own fader:
 
 **A microphone and camera on the streaming PC** are live, while the
 gameplay they react to arrives the delay later, so voice and face come
-slightly early. Pick them in the Teleport RS source under "Delay
-Microphone to Match" and "Delay Camera to Match", and each new connection
-delays them by the delay it picked. The lists show only devices: the
+slightly early. Under **Sync local devices with the stream**, pick a
+**Microphone** and **Camera**. Teleport RS delays them to match the
+incoming video. The lists show only devices: the
 microphone list has Mic/Aux, Audio Input Capture, JACK Input Client and
 cameras with sound, the camera list Video Capture Device, capture card,
 Blackmagic and NDI sources. A microphone that OBS does not capture yet needs one of those
@@ -251,14 +259,14 @@ The delay counts from the moment the gaming PC's OBS rendered the frame;
 if the voice still leads, add a frame or so for the game's capture and
 the monitor to the microphone's Sync Offset and to the filter. Deleting
 the Teleport RS source, or choosing None, takes back what it added. With
-"Show frames as soon as they arrive" on there is no fixed delay, so
+"Show frames immediately" on there is no fixed delay, so
 the source takes back what it added. Pick a microphone or camera in one
 Teleport RS source only: two sources that pick the same one each add
 their delay to it.
 
 An audio-track source needs Teleport RS of this version or newer on the
 sending PC to save the bandwidth; an older sender sends its video too,
-which the source drops, and its status line says so.
+which the source drops. The Connection section flags this.
 
 **Alerts in your headset.** To hear the streaming PC's alerts on the
 gaming PC, add the "Teleport RS (Audio)" filter to the alert source on the
@@ -269,7 +277,7 @@ Properties, so you hear the alerts on OBS's monitoring device (Settings →
 Audio → Advanced) and the gaming PC sends them nowhere. Unticking ticks
 the tracks again. Without it the alerts reach a track the gaming PC sends
 back, and the stream hears them twice: the gaming PC's Tools → Teleport RS
-dialog and the source's status line warn about it.
+dialog and the source's Playback section warn about it.
 
 OBS 33 dropped "Monitor Only (mute output)": monitoring no longer keeps a
 source out of the stream, only its unticked tracks do. The box works the
@@ -319,8 +327,8 @@ adapter costs about €20–30. You don't need a 2.5 GbE switch. A cable
 straight between the two PCs works, with nothing to set up: keep each
 PC's normal connection for the internet, plug the cable in, and pick the
 stream as usual. The receiver tries every way to reach the sender at once
-and keeps the best: wired before Wi-Fi, the faster link first. Its status
-line names the link it uses, for example "wired 2.5 Gbit/s".
+and prefers wired connections over Wi-Fi, then faster links. The
+**Network** row shows the link in use, for example "wired 2.5 Gbit/s".
 
 ## Troubleshooting
 
@@ -355,10 +363,9 @@ the sender (Show Advanced).
 4K60 needs 2.5 GbE (see [Which network?](#which-network)). If the
 sender's OBS log says "receiver lagging", the link or the receiving PC
 can't keep up. If that happens only now and then (another download, a
-busy switch), turn on "Lower Quality When the Network Is Busy". On Wi-Fi
+busy switch), turn on "Lower quality to avoid drops". On Wi-Fi
 or a 100 Mbit link, lower JPEG Quality or switch the codec to HEVC or
-H.264. Leave "Show frames as soon as they arrive"
-off.
+H.264. Leave "Show frames immediately" off.
 
 **"Needs a pairing code" or "rejected the pairing code".** The sender uses
 Paired mode: copy its pairing code into the receiver's Pairing Code field. A

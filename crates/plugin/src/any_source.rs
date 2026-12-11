@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::proto::Codec;
 use obs::{
-    AudioFrame, DataRef, InfoKind, Properties, RawVideoTap, SourceHandle, SourceRef, VideoFormat,
-    View, ViewFilter,
+    AudioFrame, DataRef, Properties, RawVideoTap, SourceHandle, SourceRef, VideoFormat, View,
+    ViewFilter,
 };
 
 use crate::bridge;
-use crate::sender::{self, FilterSender, RECEIVERS};
+use crate::sender::{self, FilterSender};
 
 pub const ID: &CStr = c"obs-teleport-rs-view-filter";
 const TRANSPARENCY: &CStr = c"transparency";
@@ -167,13 +167,16 @@ impl ViewFilter for AnySourceFilter {
 
     fn properties(&self, props: &mut Properties<Self>) {
         // Not `defer_update`: see `SenderFilter::properties`.
-        props.add_info(RECEIVERS, &self.sender.receivers_text(), InfoKind::Normal);
-        sender::sender_properties(props);
-        props
-            .add_bool(TRANSPARENCY, "Keep Transparency")
-            .long_description(
-                "Send the source's alpha, for overlays. Costs more bandwidth and CPU; semi-transparent edges may look darker on the receiver.",
-            );
+        sender::stream_properties(props, self, |s| s.sender.receivers_text(), None);
+        props.add_group(c"video-settings", "Video", |props| {
+            sender::jpeg_properties(props);
+            props
+                .add_bool(TRANSPARENCY, "Keep Transparency")
+                .long_description(
+                    "Keep transparent backgrounds on overlays. This uses more CPU and bandwidth, and soft edges may look darker.",
+                );
+        });
+        sender::advanced_properties(props, |_| {});
         crate::help_link(props);
     }
 

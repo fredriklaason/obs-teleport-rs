@@ -17,9 +17,9 @@ use std::time::Duration;
 use engine::SenderConfig;
 use engine::proto::{Codec, VideoInfo};
 use obs::{
-    CanvasHandle, DataRef, EncodedOutput, InfoKind, Level, MainReadback, OutputHandle, OutputRef,
-    Packet, Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat, VideoFrame,
-    VideoRef,
+    CanvasHandle, DataRef, EncodedOutput, InfoKind, InfoTable, Level, MainReadback, OutputHandle,
+    OutputRef, Packet, Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat,
+    VideoFrame, VideoRef,
 };
 
 use crate::bridge;
@@ -31,9 +31,8 @@ pub const ENCODED_OUTPUT_ID: &CStr = c"obs-teleport-rs-encoded-output";
 pub const SETTINGS_ID: &CStr = c"obs-teleport-rs-settings";
 
 const ENABLED: &CStr = c"enabled";
+const INTRO: &CStr = c"intro";
 const ENABLED_WARNING: &CStr = c"enabled-warning";
-const RECEIVERS: &CStr = c"receivers";
-const ECHO: &CStr = c"echo";
 const TRACKS: [&CStr; 6] = [
     c"track-1", c"track-2", c"track-3", c"track-4", c"track-5", c"track-6",
 ];
@@ -428,12 +427,14 @@ pub fn shutdown() {
 /// The receivers of every route, for the dialog.
 fn receivers_text() -> String {
     let routes = lock(&ROUTES).clone();
-    let texts: Vec<String> = routes.iter().map(|r| r.sender.receivers_text()).collect();
-    if texts.is_empty() {
-        "Not sending.".into()
-    } else {
-        texts.join("\n")
+    let mut table = InfoTable::default();
+    if routes.is_empty() {
+        table.row("Status", &["Not sending"]);
     }
+    for route in routes {
+        route.sender.add_receivers(&mut table);
+    }
+    table.finish()
 }
 
 /// (receiver address, tracks) of the audio this OBS's output sends.
@@ -447,19 +448,24 @@ pub fn sent_audio() -> Vec<(std::net::IpAddr, u8)> {
 
 /// The echo warning: receiving sources that play on the tracks sent back to
 /// the PC their audio comes from.
-fn echo_text() -> Option<String> {
+fn echo_text() -> String {
     let echoes = crate::receiver::echoes(&sent_audio());
     if echoes.is_empty() {
-        return None;
+        return String::new();
     }
-    let mut text = String::from(
-        "Echo: these sources play audio from a PC this OBS sends its audio back to, so that PC's stream plays it twice:",
+    let mut table = InfoTable::default();
+    table.row(
+        "Audio echo",
+        &["Audio returns to the sender and plays twice on stream."],
     );
     for (name, tracks) in echoes {
-        text += &format!("\n'{name}' on {}", crate::receiver::tracks_text(tracks));
+        table.row("Source", &[&name, &crate::receiver::tracks_text(tracks)]);
     }
-    text += "\nIn each, tick Play Only on This PC, or untick those tracks in its Advanced Audio Properties.";
-    Some(text)
+    table.row(
+        "Fix",
+        &["Enable Play Only on This PC for each source or clear the listed tracks in Advanced Audio Properties."],
+    );
+    table.finish()
 }
 
 /// Raw frames for JPEG. Video only: audio comes from the route's taps.
@@ -629,69 +635,68 @@ impl SettingsSource for SettingsDialog {
 
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
-        props.add_info(
-            c"intro",
-            "Sends what OBS outputs (the Program view and the audio tracks below) to OBS on another computer. There, add a Teleport RS source and pick this stream.",
-            InfoKind::Normal,
-        );
         props
             .add_bool(ENABLED, "Send this OBS's output")
             .long_description(
-                "Offers the output on your network. Nothing is encoded or sent until a receiver connects.",
+                "Share your Program view and selected audio tracks. Encoding starts when a receiver connects.",
             )
             .on_modified(|_, props, settings| {
+                let sending = settings.bool(ENABLED);
+                if let Some(intro) = props.get(INTRO) {
+                    intro.set_visible(!sending);
+                }
                 if let Some(warning) = props.get(ENABLED_WARNING) {
-                    warning.set_visible(settings.bool(ENABLED));
+                    warning.set_visible(sending);
                 }
                 true
             });
         props.add_info(
+            INTRO,
+            "On the receiving PC, add a <b>Teleport RS</b> source and select this stream.",
+            InfoKind::Normal,
+        );
+        props.add_info(
             ENABLED_WARNING,
-            "While a receiver is connected, OBS's Output settings are locked, as they are while streaming or recording.",
+            "Sending video can lock OBS Output settings until receivers disconnect.",
             InfoKind::Warning,
         );
-        props.add_info(RECEIVERS, &receivers_text(), InfoKind::Normal);
-        if let Some(echo) = echo_text() {
-            props.add_info(ECHO, &echo, InfoKind::Warning);
-        }
-        sender::sender_properties(props);
-        encoding::properties(props);
-        props
-            .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
-            .long_description(
-                "JPEG only. Reads each frame from the GPU as soon as OBS draws it, about 14 ms sooner at 60 fps than OBS hands it to outputs, scaled and converted to NV12 on the GPU as OBS does for its own outputs. Needs an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
-            )
-            .on_modified(|_, props, settings| {
-                encoding::show_codec_settings(props, settings);
-                true
-            });
-        props
-            .add_int(FAST_CAPTURE_AFTER, "Read Back After (ms)", 0, 16, 1)
-            .long_description(
-                "How long after OBS draws a frame to read it back. Reading too soon can make OBS wait for the GPU: if the log shows 'graphics held' above 1 ms or frames lagged, raise this.",
-            );
-        for (i, key) in TRACKS.iter().enumerate() {
-            let property = props.add_bool(key, &format!("Send Audio Track {}", i + 1));
-            if i == 0 {
-                property.long_description(
-                    "OBS's audio tracks (Settings → Output → Audio) to send. Track 1 is what OBS streams by default. Each receiver plays one, chosen in its Audio Track setting.",
-                );
+        sender::stream_properties(props, self, |_| receivers_text(), Some(echo_text));
+        props.add_group(c"video-settings", "Video", encoding::properties);
+        props.add_group(c"audio-settings", "Audio tracks to send", |props| {
+            for (i, key) in TRACKS.iter().enumerate() {
+                let property = props.add_bool(key, &format!("Track {}", i + 1));
+                if i == 0 {
+                    property.long_description(
+                        "Track 1 is the default OBS stream mix. For separate faders, send more tracks and add a Teleport RS Audio Track source for each on the other PC.",
+                    );
+                }
             }
-        }
+        });
         let canvases = obs::extra_canvases();
         if !canvases.is_empty() {
-            props.add_info(
-                CANVASES,
-                "Other canvases are sent as their own streams, named after the canvas:",
-                InfoKind::Normal,
-            );
+            props.add_group(CANVASES, "Send as separate streams", |props| {
+                for canvas in canvases {
+                    props.add_bool(&canvas_key(&canvas.uuid), &canvas.name);
+                }
+            });
         }
-        for canvas in canvases {
-            props.add_bool(
-                &canvas_key(&canvas.uuid),
-                &format!("Send Canvas '{}'", canvas.name),
-            );
-        }
+        sender::advanced_properties(props, |props| {
+            encoding::keyframe_property(props);
+            props
+                .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
+                .long_description(
+                    "Capture JPEG frames about one frame earlier. Requires 8-bit color. OBS uses normal capture if this is unavailable.",
+                )
+                .on_modified(|_, props, settings| {
+                    encoding::show_codec_settings(props, settings);
+                    true
+                });
+            props
+                .add_int(FAST_CAPTURE_AFTER, "Read Back After (ms)", 0, 16, 1)
+                .long_description(
+                    "Increase the wait before reading from the GPU if OBS reports rendering lag or the log shows ‘graphics held’ above 1 ms.",
+                );
+        });
         crate::help_link(props);
     }
 }

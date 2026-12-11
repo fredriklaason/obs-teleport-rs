@@ -19,18 +19,19 @@ use obs::{
 };
 
 mod status;
-use status::describe;
 
-use crate::bridge;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
+use crate::{ADVANCED, bridge};
 use engine::audio_timeline::{Lead, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
 const REFRESH: &CStr = c"refresh";
 const STATUS: &CStr = c"status";
-const ADVANCED: &CStr = c"advanced";
+const ECHO: &CStr = c"echo";
+const STATISTICS: &CStr = c"statistics";
+const SYNC_GROUP: &CStr = c"sync-settings";
 const MANUAL_ADDRESS: &CStr = c"manual-address";
 const UNBUFFERED: &CStr = c"unbuffered";
 const INTERFACE: &CStr = c"interface";
@@ -46,8 +47,8 @@ const RESTORE_TRACKS: &CStr = c"monitor-only-tracks";
 const HOLD: &CStr = c"hold";
 const HOLD_FOREVER: &str = "forever";
 const HOLDS: &[(&str, &str)] = &[
-    ("Keep its last frame for 5 s, then nothing", "5"),
-    ("Keep its last frame until it returns", HOLD_FOREVER),
+    ("Hold last frame for 5 s", "5"),
+    ("Hold last frame until reconnect", HOLD_FOREVER),
     ("Show nothing", "0"),
 ];
 const DEFAULT_HOLD: &str = "5";
@@ -299,7 +300,7 @@ struct Sink {
     source: SourceRef,
     /// The source shows video.
     video: bool,
-    /// "Show frames as soon as they arrive": no delay.
+    /// "Show frames immediately": no delay.
     immediate: AtomicBool,
     /// The connected sender may send video; one that sends none (an audio
     /// filter) plays at once, with nothing to wait for.
@@ -607,9 +608,15 @@ impl FrameSink for Sink {
     }
 }
 
+struct Readout {
+    summary: String,
+    echo: String,
+    statistics: Option<String>,
+}
+
 impl<K: Kind> Receiver<K> {
-    /// Status plus latency and rates, for the properties' status line.
-    fn status_text(&self) -> String {
+    /// Take one snapshot for both the summary and the advanced statistics.
+    fn readout(&self) -> Readout {
         let status = lock(&self.sink.status).clone();
         // The lifecycle thread holds this while it stops a receiver, which
         // can take a second: the dialog shows the status without the track
@@ -620,63 +627,40 @@ impl<K: Kind> Receiver<K> {
             Err(TryLockError::WouldBlock) => None,
         };
         let running = guard.as_ref().and_then(|running| running.as_ref());
-        let track = running.and_then(|r| match r.choice.audio {
-            AudioWanted::Only(track) if !K::VIDEO => Some((track, r.receiver.sender_tracks())),
-            _ => None,
-        });
-        let mut text = describe(status.as_ref(), track);
-        let note = self.sink.sync.note();
-        if !note.is_empty() {
-            text += "\n";
-            text += &note;
-        }
-        if matches!(status, Some(Status::Connected { .. }))
-            && let Some(delay) = self.sink.delay().filter(|&d| d > 0)
-        {
-            let ms = delay / 1_000_000;
-            text += &if K::VIDEO {
-                format!(" Picture and sound play {ms} ms after capture.")
-            } else {
-                format!(" Plays {ms} ms after capture, in step with its picture.")
-            };
-        }
-        let away = !matches!(status, None | Some(Status::Connected { .. }));
-        if away && self.sink.showing.load(Ordering::Relaxed) {
-            text += " Showing its last frame meanwhile.";
-        }
-        let stats = running.and_then(|running| running.receiver.stats());
+        let audio = running.map(|r| (r.choice.audio, r.receiver.sender_tracks()));
+        let stats = running.and_then(|r| r.receiver.stats());
         drop(guard);
-        let echo = echo_tracks(&self.sink, &crate::program::sent_audio());
-        if echo != 0 {
-            text += &format!(
-                "\nEcho: this OBS sends {} back to the PC this audio comes from, so its stream plays it twice. Tick Play Only on This PC.",
-                tracks_text(echo)
-            );
-        }
-        if let Some(stats) = stats {
-            text += "\n";
-            text += &stats.summary();
-            if K::VIDEO {
-                text += &format!(
-                    "\nConnection totals: {} frames received, {} decoded.",
-                    stats.received_frames, stats.decoded_frames
-                );
-            }
-        }
-        if let Some(pacer) = &self.sink.pacer {
-            let playback = pacer.playback();
-            let submitted = self.sink.submitted.load(Ordering::Relaxed);
-            text += &format!(
-                "\nSource totals: {submitted} frames sent to OBS, {} paced, {} waiting, {} dropped by pacer.",
-                playback.queued, playback.depth, playback.dropped
-            );
-        }
-        text
-    }
-}
 
-impl<K: Kind> Receiver<K> {
-    /// Follows "Show frames as soon as they arrive". A change picks the
+        let delay = self.sink.delay().map(|d| d / 1_000_000);
+        let mut summary = status::describe(status.as_ref(), audio, stats.as_ref(), delay);
+        if !matches!(status, None | Some(Status::Connected { .. }))
+            && self.sink.showing.load(Ordering::Relaxed)
+        {
+            summary.row("Playback", &["Showing the last frame"]);
+        }
+        summary.row("Sync", &[&self.sink.sync.note()]);
+
+        let echo = echo_tracks(&self.sink, &crate::program::sent_audio());
+        let echo = if echo == 0 {
+            String::new()
+        } else {
+            format!(
+                "<b>Audio echo on {}</b><br>Enable <b>Play Only on This PC</b> to stop sending audio back.",
+                tracks_text(echo)
+            )
+        };
+        let statistics = self.sink.pacer.as_ref().map(|pacer| {
+            let submitted = self.sink.submitted.load(Ordering::Relaxed);
+            status::details(stats.as_ref(), submitted, pacer.playback())
+        });
+        Readout {
+            summary: summary.finish(),
+            echo,
+            statistics,
+        }
+    }
+
+    /// Follows "Show frames immediately". A change picks the
     /// delay again, as a new connection does.
     fn set_immediate(&self, settings: DataRef<'_>) {
         let immediate = K::VIDEO && settings.bool(UNBUFFERED);
@@ -871,102 +855,115 @@ impl<K: Kind> InputSource for Receiver<K> {
 
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
-        let current = self.sink.source.settings().view().string(STREAM);
-        let list = props
-            .add_list(STREAM, "Stream")
-            .long_description(
-                "Teleport RS senders found on your network. Missing one? Check that it is sending and both computers are on the same network, then click Refresh. If discovery is blocked, enter its address under Show Advanced.",
-            )
-            .item(NO_STREAM, "");
-        let mut found = false;
-        let mut list = list;
-        for (label, id) in stream_items() {
-            found |= id == current;
-            list = list.item(&label, &id);
-        }
-        if !current.is_empty() && !found {
-            list.item("(not found yet)", &current);
-        }
-        props.add_button(REFRESH, "Refresh", |receiver, props| {
-            if let Some(status) = props.get(STATUS) {
-                status.set_description(&receiver.status_text());
-            }
-            let Some(list) = props.get(STREAM) else {
-                return true;
-            };
-            list.clear_items();
-            list.add_item(NO_STREAM, "");
-            for (label, id) in stream_items() {
-                list.add_item(&label, &id);
-            }
-            true
-        })
-        .long_description(
-            "Updates the Stream list and the status below. Latency measures capture through decoding, before playback delay and OBS compositing.",
-        );
-        // No tooltip: OBS puts an info line that has one in the label
-        // column without wrapping, and the long status line then pushes
-        // every other setting to a narrow strip on the right.
-        props.add_info(STATUS, &self.status_text(), InfoKind::Normal);
-        props
-            .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
-            .long_description(
-                "Only for Paired senders: the code shown in the sender's Teleport RS settings. Leave empty for Open senders; with a code set, unencrypted senders are refused.",
-            );
-        let mut tracks = props.add_int_list(AUDIO_TRACK, "Audio Track");
-        if K::VIDEO {
-            tracks = tracks.int_item("None (video only)", 0);
-        }
-        for n in 1..=6 {
-            tracks = tracks.int_item(&format!("Track {n}"), n);
-        }
-        if K::VIDEO {
-            tracks.long_description(
-                "Which of the sender's audio tracks to play (1 is OBS's default). If the sender does not send it, its lowest track plays. Choose None when Teleport RS Audio Track sources play the sender's tracks, each on its own mixer fader.",
-            );
-        } else {
-            tracks.long_description(
-                "The sender's audio track this source plays, on its own mixer fader. Add one source per track. No video is sent to this source; the sender ticks which tracks it sends in its Teleport RS settings.",
-            );
-        }
-        props
-            .add_bool(MONITOR_ONLY, "Play Only on This PC (Monitoring)")
-            .long_description(
-                "Plays this source on OBS's monitoring device (Settings → Audio → Advanced) and keeps it out of this OBS's stream, recordings and Teleport RS output: turns on its Audio Monitoring and unticks all its tracks in Advanced Audio Properties. Unticking ticks them again. Tick it for alerts sent back from the streaming PC to your headset; otherwise they return to the streaming PC and play twice on stream.",
-            );
-        if K::VIDEO {
-            let mut list = props.add_list(HOLD, "When the Sender Is Gone");
-            for (label, value) in HOLDS {
-                list = list.item(label, value);
-            }
-            list.long_description(
-                "What this source shows while the connection is down, for example while the sending OBS restarts its output or the network drops for a moment. Keeping the last frame avoids a black flash on stream.",
-            );
-            props
-                .add_bool(UNBUFFERED, "Show frames as soon as they arrive")
+        let readout = self.readout();
+        props.add_group(c"connection-settings", "Connection", |props| {
+            let current = self.sink.source.settings().view().string(STREAM);
+            let mut list = props
+                .add_list(STREAM, "Stream")
                 .long_description(
-                    "Off (recommended): picture and sound play a fixed delay after capture, picked as the connection starts and shown in the status line, so motion stays smooth and a microphone and camera of this PC can be delayed to match. On: frames show the moment they are decoded, a little sooner, but motion can stutter when the network jitters and the delay changes with it, so the microphone and camera below are not delayed.",
-                );
-            lineup::properties(props, self.sink.source.settings().view());
-        }
-        props
-            .add_bool(ADVANCED, "Show Advanced")
-            .on_modified(|_, props, settings| {
-                for name in [MANUAL_ADDRESS, INTERFACE] {
-                    if let Some(property) = props.get(name) {
-                        property.set_visible(settings.bool(ADVANCED));
-                    }
+                    "Choose a stream on your network. If it’s missing, click Refresh or enter a Manual Address under Show Advanced.",
+                )
+                .item(NO_STREAM, "");
+            let mut found = false;
+            for (label, id) in stream_items() {
+                found |= id == current;
+                list = list.item(&label, &id);
+            }
+            if !current.is_empty() && !found {
+                list.item("(not found yet)", &current);
+            }
+            props.add_button(REFRESH, "Refresh", |receiver, props| {
+                let readout = receiver.readout();
+                if let Some(status) = props.get(STATUS) {
+                    status.set_description(&readout.summary);
+                }
+                if let Some(echo) = props.get(ECHO) {
+                    echo.set_description(&readout.echo);
+                    echo.set_visible(!readout.echo.is_empty());
+                }
+                if let (Some(stats), Some(text)) = (props.get(STATISTICS), readout.statistics) {
+                    stats.set_description(&text);
+                }
+                let Some(list) = props.get(STREAM) else {
+                    return true;
+                };
+                list.clear_items();
+                list.add_item(NO_STREAM, "");
+                for (label, id) in stream_items() {
+                    list.add_item(&label, &id);
                 }
                 true
-            });
-        props
-            .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
+            })
             .long_description(
-                "The sender's IP address and port, like 192.168.1.20:7000, for networks that block discovery. The port is in the sender's advanced settings. Overrides the Stream list; leave empty to use it.",
+                "Update the stream list and statistics. Latency measures capture through decoding. Playback delay includes the wait to show the frame.",
             );
-        crate::interface_list(props, INTERFACE, "Connect From", "Any interface").long_description(
-            "Connect through this network interface, for example Ethernet rather than Wi-Fi.",
-        );
+            props
+                .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
+                .long_description(
+                    "For a paired stream, paste the code from the sender’s Teleport RS settings. Leave blank for an open stream.",
+                );
+            props.add_info(STATUS, &readout.summary, InfoKind::Normal);
+        });
+        props.add_group(c"playback-settings", "Playback", |props| {
+            let mut tracks = props.add_int_list(AUDIO_TRACK, "Audio Track");
+            if K::VIDEO {
+                tracks = tracks.int_item("None (video only)", 0);
+            }
+            for n in 1..=6 {
+                tracks = tracks.int_item(&format!("Track {n}"), n);
+            }
+            tracks.long_description(if K::VIDEO {
+                "Play one track from the sender. If it’s missing, the lowest available track plays. Choose None when using separate Teleport RS Audio Track sources."
+            } else {
+                "Add a Teleport RS Audio Track source for each track you want to mix separately. Enable those tracks on the sender."
+            });
+            props
+                .add_bool(MONITOR_ONLY, "Play Only on This PC (Monitoring)")
+                .long_description(
+                    "Hear alerts on your monitoring device without sending them back. This removes the source from all stream and recording tracks. Turn it off to restore them.",
+                );
+            props.add_info(ECHO, &readout.echo, InfoKind::Warning)
+                .visible(!readout.echo.is_empty());
+            if K::VIDEO {
+                let mut list = props.add_list(HOLD, "On disconnect");
+                for (label, value) in HOLDS {
+                    list = list.item(label, value);
+                }
+                list.long_description(
+                    "Hold the last frame to cover short interruptions. After the hold ends, the source becomes transparent.",
+                );
+                props
+                    .add_bool(UNBUFFERED, "Show frames immediately")
+                    .long_description(
+                        "Leave off for smoother video and automatic mic and camera sync. Turning this on reduces delay but can cause stutter and disables local sync.",
+                    )
+                    .on_modified(|_, props, settings| {
+                        if let Some(sync) = props.get(SYNC_GROUP) {
+                            sync.set_enabled(!settings.bool(UNBUFFERED));
+                        }
+                        true
+                    });
+            }
+        });
+        if K::VIDEO {
+            props.add_group(SYNC_GROUP, "Sync local devices with the stream", |props| {
+                lineup::properties(props, self.sink.source.settings().view());
+            });
+        }
+        crate::advanced_group(props, |props| {
+            props
+                .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
+                .long_description(
+                    "Enter the sender’s IP and port, for example 192.168.1.20:7000. Clear this field to use the Stream list again.",
+                );
+            crate::interface_list(props, INTERFACE, "Connect From", "Any interface")
+                .long_description(
+                    "Choose a specific connection to receive over, such as Ethernet.",
+                );
+            if let Some(stats) = readout.statistics {
+                props.add_info(STATISTICS, &stats, InfoKind::Normal);
+            }
+        });
         crate::help_link(props);
     }
 }

@@ -61,15 +61,15 @@ const PREFERRED: &[(Codec, &[&str])] = &[
     ),
 ];
 
-/// The program sender's codec settings, after the JPEG quality setting.
+/// The program sender's video settings.
 pub fn properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_list(CODEC, "Codec")
-        .item("JPEG: lowest delay, needs wired gigabit (2.5 GbE for 4K)", JPEG)
-        .item("HEVC: hardware encoder, for Wi-Fi or slower links", HEVC)
-        .item("H.264: hardware encoder, for Wi-Fi or slower links", H264)
+        .item("JPEG — low delay on Ethernet", JPEG)
+        .item("HEVC — best for Wi-Fi", HEVC)
+        .item("H.264 — wider compatibility", H264)
         .long_description(
-            "JPEG codes each frame on its own: a millisecond or two of delay and the sharpest picture, but about 300 Mbit/s at 1080p60 and 500 at 1440p60. At 1440p and up the network sets most of the delay: 2.5 GbE halves it, and 4K60 needs it. HEVC and H.264 use OBS's hardware encoder: far less bandwidth for somewhat more delay. Pick HEVC if both computers support it, H.264 otherwise.",
+            "Use JPEG on gigabit Ethernet or faster. For Wi-Fi, try HEVC. Choose H.264 if either PC lacks HEVC support.",
         )
         .on_modified(|_, props, settings| {
             let codec = codec(settings);
@@ -85,18 +85,22 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
             }
             true
         });
+    crate::sender::jpeg_properties(props);
     props.add_list(ENCODER, "Encoder");
     props
         .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 5)
         .long_description(
             "Constant bitrate. 100 Mbps (the default) suits 1080p60 on wired Ethernet; lower it for Wi-Fi.",
         );
+}
+
+pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
     let mut list = props.add_list(KEYFRAME_INTERVAL, "Keyframe Interval");
     for (seconds, label) in KEYFRAME_INTERVALS {
         list = list.item(label, &seconds.to_string());
     }
     list.long_description(
-        "How often the encoder sends a full picture. A keyframe is many times a normal frame and delays the frames behind it, so fewer of them means lower latency and a sharper picture. A receiver that connects or loses frames catches up from the last keyframe: at 2 s and up to about 130 Mbps it does so at once. At 4 s and above about 65 Mbps it waits up to 4 s for the next keyframe.",
+        "Leave at 2 seconds for most streams. A shorter interval helps receivers catch up after a drop. A longer one can improve picture quality but slows recovery.",
     );
 }
 
@@ -105,23 +109,23 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
 /// Faster Frame Capture for JPEG (the program dialog's only).
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
-    let advanced = settings.bool(crate::sender::ADVANCED);
     for (name, visible) in [
         (crate::sender::QUALITY, !encoded),
         (crate::sender::ADAPTIVE_QUALITY, !encoded),
         (ENCODER, encoded),
         (BITRATE, encoded),
-        (KEYFRAME_INTERVAL, encoded && advanced),
-        (crate::program::FAST_CAPTURE, !encoded && advanced),
+        (KEYFRAME_INTERVAL, encoded),
+        (crate::program::FAST_CAPTURE, !encoded),
         (
             crate::program::FAST_CAPTURE_AFTER,
-            !encoded && advanced && settings.bool(crate::program::FAST_CAPTURE),
+            !encoded && settings.bool(crate::program::FAST_CAPTURE),
         ),
     ] {
         if let Some(property) = props.get(name) {
             property.set_visible(visible);
         }
     }
+    crate::sender::show_quality_warning(props, settings);
 }
 
 /// The keyframe interval in seconds, one of [`KEYFRAME_INTERVALS`].
