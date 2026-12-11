@@ -391,6 +391,11 @@ fn add_lanes(lanes: &mut Vec<Mutex<Lane>>, count: usize) -> Result<(), Error> {
     Ok(())
 }
 
+enum PartBuffer<'a> {
+    Whole(&'a mut Vec<u8>),
+    Strip(&'a mut Vec<u8>),
+}
+
 /// Compresses `source` in strips into `out` like [`compress`], handing each
 /// part to `emit` in order as soon as it is in `out`.
 fn compress_parts(
@@ -399,7 +404,7 @@ fn compress_parts(
     source: &Source<'_>,
     (width, height): (usize, usize),
     quality: u8,
-    out: &mut Vec<u8>,
+    out: PartBuffer<'_>,
     emit: &mut dyn FnMut(Part<'_>),
 ) -> Result<(), Error> {
     let interval = strips::plan(width, height, source.mcu(), parts_wanted(), strips);
@@ -427,11 +432,13 @@ fn code_in_order(
     interval: u16,
     height: usize,
     code: &Coder<'_>,
-    out: &mut Vec<u8>,
+    out: PartBuffer<'_>,
     emit: &mut dyn FnMut(Part<'_>),
 ) -> Result<(), Error> {
     let count = lanes.len();
     let work = |k: usize| code_in(&lanes[k], k, code);
+    let separate = matches!(out, PartBuffer::Strip(_));
+    let (PartBuffer::Whole(out) | PartBuffer::Strip(out)) = out;
     out.clear();
     let mut failure = None;
     let mut ready = |k: usize| {
@@ -439,6 +446,9 @@ fn code_in_order(
             return;
         }
         let mut lane = lock(&lanes[k]);
+        if separate {
+            out.clear();
+        }
         let start = out.len();
         if let Err(e) = std::mem::replace(&mut lane.result, Ok(())) {
             failure = Some(e);
@@ -513,6 +523,28 @@ impl Encoder {
         frame: &FrameRef<'_>,
         quality: u8,
         out: &mut Vec<u8>,
+        emit: &mut dyn FnMut(Part<'_>),
+    ) -> Result<(), Error> {
+        self.parts(frame, quality, PartBuffer::Whole(out), emit)
+    }
+
+    /// Like [`Self::encode_parts`] for receivers that all accept strips.
+    /// Each part reuses the same scratch space once the callback returns.
+    pub fn stream_parts(
+        &mut self,
+        frame: &FrameRef<'_>,
+        quality: u8,
+        scratch: &mut Vec<u8>,
+        emit: &mut dyn FnMut(Part<'_>),
+    ) -> Result<(), Error> {
+        self.parts(frame, quality, PartBuffer::Strip(scratch), emit)
+    }
+
+    fn parts(
+        &mut self,
+        frame: &FrameRef<'_>,
+        quality: u8,
+        out: PartBuffer<'_>,
         emit: &mut dyn FnMut(Part<'_>),
     ) -> Result<(), Error> {
         let Encoder {
@@ -1730,7 +1762,15 @@ mod parts_tests {
         for _ in 0..20 {
             let (mut out, mut parts) = (Vec::new(), Vec::new());
             let mut emit = |part: Part<'_>| parts.push((part.index, part.last, part.data.to_vec()));
-            code_in_order(&lanes, interval, 16 * MAX_PARTS, &code, &mut out, &mut emit).unwrap();
+            code_in_order(
+                &lanes,
+                interval,
+                16 * MAX_PARTS,
+                &code,
+                PartBuffer::Whole(&mut out),
+                &mut emit,
+            )
+            .unwrap();
             let indices: Vec<u16> = parts.iter().map(|p| p.0).collect();
             assert_eq!(indices, (0..MAX_PARTS as u16).collect::<Vec<_>>());
             assert!(
@@ -1766,8 +1806,14 @@ mod parts_tests {
                 assert!(!part.last);
                 indices.push(part.index);
             };
-            let result =
-                code_in_order(&lanes, interval, 16 * 12, &code, &mut Vec::new(), &mut emit);
+            let result = code_in_order(
+                &lanes,
+                interval,
+                16 * 12,
+                &code,
+                PartBuffer::Whole(&mut Vec::new()),
+                &mut emit,
+            );
             assert_eq!(result, Err(Error::Codec("strip 5".into())));
             assert_eq!(indices, [0, 1, 2, 3, 4]);
         }
@@ -1790,7 +1836,14 @@ mod parts_tests {
                 indices.push(part.index);
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
-                code_in_order(&lanes, interval, 16 * 12, &code, &mut Vec::new(), &mut emit)
+                code_in_order(
+                    &lanes,
+                    interval,
+                    16 * 12,
+                    &code,
+                    PartBuffer::Whole(&mut Vec::new()),
+                    &mut emit,
+                )
             }));
             assert!(result.is_err());
             assert!(indices.len() <= 5 && indices.iter().copied().eq(0..indices.len() as u16));
@@ -1800,7 +1853,15 @@ mod parts_tests {
                 assert_eq!(usize::from(part.index), count);
                 count += 1;
             };
-            code_in_order(&lanes, interval, 16 * 12, &good, &mut out, &mut emit).unwrap();
+            code_in_order(
+                &lanes,
+                interval,
+                16 * 12,
+                &good,
+                PartBuffer::Whole(&mut out),
+                &mut emit,
+            )
+            .unwrap();
             assert_eq!(count, strips.len());
             decoder.decode(&out, &mut OwnedFrame::new()).unwrap();
         }

@@ -253,6 +253,19 @@ pub trait FrameSink: Send + Sync + 'static {
     /// One frame to show at `timestamp_ns` (local clock), with the colour
     /// matrix and transfer function (SDR, PQ or HLG) to show it with.
     fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo, transfer: Transfer);
+    /// Sinks that queue frames may swap this buffer for a spare. Other
+    /// sinks borrow the decoder's pixels for the duration of the call.
+    fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        if let Some(view) = frame.as_frame_ref() {
+            self.video(&view, timestamp_ns, color, transfer);
+        }
+    }
     fn audio(&self, audio: &AudioFrame<'_>);
     /// Stop showing anything: no frame was shown for
     /// [`ReceiverConfig::hold`] after the connection ended. Until then the
@@ -387,14 +400,14 @@ impl Shared {
     /// Hands a decoded frame to the sink, on the thread that decoded it.
     /// `None` (a failed decode) counts as dropped. Frames from an older
     /// connection and catch-up frames are not shown.
-    fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&OwnedFrame>) {
+    fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&mut OwnedFrame>) {
         if meta.catch_up
             || meta.generation != self.generation.load(Ordering::Acquire)
             || self.shown_before(meta.generation, meta.timestamp_ns, false)
         {
             return;
         }
-        let shown = frame.and_then(OwnedFrame::as_frame_ref);
+        let shown = frame.filter(|f| f.format().is_some());
         let (Some(frame), Some(capture)) = (shown, self.to_local(meta.timestamp_ns)) else {
             lock(&self.stats).dropped();
             return;
@@ -407,9 +420,9 @@ impl Shared {
             )
         };
         self.held_since.store(0, Ordering::Relaxed);
-        self.sink.video(&frame, capture, &color, transfer);
-        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         let now = clock::now();
+        self.sink.video_owned(frame, capture, &color, transfer);
+        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
         self.caught_up(now);
     }
@@ -420,7 +433,7 @@ impl Shared {
     /// finish out of order. The check and the hand-off happen under one
     /// lock, so frames never go backwards; a larger step back is a source
     /// whose timestamps restarted, and is shown.
-    fn present_jpeg(&self, meta: Meta, decode_ns: u64, frame: &OwnedFrame) {
+    fn present_jpeg(&self, meta: Meta, decode_ns: u64, frame: &mut OwnedFrame) {
         let mut newest = lock(&self.newest_jpeg);
         let (generation, timestamp_ns) = *newest;
         let behind = timestamp_ns.saturating_sub(meta.timestamp_ns);
@@ -644,13 +657,13 @@ impl Receiver {
         let (jobs_tx, jobs_rx) = bounded::<Job>(JPEG_QUEUE);
         let (stream_tx, stream_rx) = bounded::<Job>(STREAM_QUEUE);
         let mut threads = Vec::new();
-        {
+        if shared.config.video {
             let shared = shared.clone();
             threads.push(spawn("teleport-decode", move || {
                 crate::util::keep_running("JPEG decoder", || decode_worker(&shared, &jobs_rx))
             })?);
         }
-        {
+        if shared.config.video {
             let shared = shared.clone();
             threads.push(spawn("teleport-video-decode", move || {
                 crate::util::keep_running("video decoder", || {
@@ -2461,9 +2474,18 @@ fn read_media(
     decoders: &Decoders,
     liveness: &Liveness,
 ) -> io::Result<()> {
-    let mut parts = Parts::new(shared, generation);
-    let result = read_messages(shared, stream, generation, decoders, &mut parts, liveness);
-    parts.finish(shared);
+    let mut parts = shared.config.video.then(|| Parts::new(shared, generation));
+    let result = read_messages(
+        shared,
+        stream,
+        generation,
+        decoders,
+        parts.as_mut(),
+        liveness,
+    );
+    if let Some(parts) = parts {
+        parts.finish(shared);
+    }
     result
 }
 
@@ -2472,7 +2494,7 @@ fn read_messages(
     stream: &mut dyn Read,
     generation: u64,
     decoders: &Decoders,
-    parts: &mut Parts,
+    mut parts: Option<&mut Parts>,
     liveness: &Liveness,
 ) -> io::Result<()> {
     let mut last_log = clock::now();
@@ -2569,7 +2591,11 @@ fn read_messages(
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
-            Message::VideoPart(part) => parts.add(shared, part),
+            Message::VideoPart(part) => {
+                if let Some(parts) = parts.as_deref_mut() {
+                    parts.add(shared, part);
+                }
+            }
             Message::Audio(audio) => {
                 let available = lock(&shared.stream).audio_tracks;
                 if shared.config.audio.playing(available) != Some(audio.track)
@@ -2649,7 +2675,7 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
             return;
         }
     };
-    // The sink copies what it is shown, so one frame is reused.
+    // The sink returns a reusable buffer after each handoff.
     let mut frame = OwnedFrame::new();
     for job in jobs.iter() {
         if job.generation != shared.generation.load(Ordering::Acquire)
@@ -2682,7 +2708,7 @@ fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         match decoded {
             Ok(()) => {
                 shared.decode_errors.clear(&shared.config.name);
-                shared.present_jpeg(job.meta(), decode_ns, &frame);
+                shared.present_jpeg(job.meta(), decode_ns, &mut frame);
             }
             Err(e) => {
                 shared
@@ -2852,7 +2878,7 @@ impl Parts {
         let arrived = Arc::new(AtomicU64::new(now));
         let done = {
             let (shared, free, arrived) = (shared.clone(), self.free.0.clone(), arrived.clone());
-            move |frame: OwnedFrame, result: Result<Duration, media::jpeg::Error>| {
+            move |mut frame: OwnedFrame, result: Result<Duration, media::jpeg::Error>| {
                 let meta = Meta {
                     arrived: arrived.load(Ordering::Relaxed),
                     ..meta
@@ -2869,7 +2895,7 @@ impl Parts {
                     }
                     Ok(decode) => {
                         shared.decode_errors.clear(&shared.config.name);
-                        shared.present_jpeg(meta, decode.as_nanos() as u64, &frame);
+                        shared.present_jpeg(meta, decode.as_nanos() as u64, &mut frame);
                     }
                 }));
                 let _ = free.try_send(frame);
@@ -2981,6 +3007,9 @@ fn warm_up_decoder(shared: &Shared, decoders: &Decoders, generation: u64) {
 /// an idle receiver keeps it, and a hardware decoder's GPU surfaces, until
 /// the next H.264/HEVC stream.
 fn close_decoder(shared: &Shared, decoders: &Decoders) {
+    if !shared.config.video {
+        return;
+    }
     let generation = shared.generation.load(Ordering::Acquire);
     // Waits behind the ended stream's queued packets, which the decoder
     // skips; it is gone only if the receiver is stopping.
@@ -3034,7 +3063,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     // The stream a decoder last failed to open for: retried on its next
     // keyframe, not on every packet.
     let mut failed_open: Option<(u64, Codec, Arc<Vec<u8>>)> = None;
-    // The sink copies what it is shown, so one frame is reused.
+    // The sink returns a reusable buffer after each handoff.
     let mut picture = OwnedFrame::new();
     for job in jobs.iter() {
         if job.work == Work::Close {
@@ -3138,7 +3167,7 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
         // Later packets reference this one, so it is always decoded; when
         // it is late it is just not shown.
         if current && !held && !shared.skip_late(&job, jobs) {
-            shared.present(job.meta(), decode_ns, shown.then_some(&picture));
+            shared.present(job.meta(), decode_ns, shown.then_some(&mut picture));
         }
     }
 }

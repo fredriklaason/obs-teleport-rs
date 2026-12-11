@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use engine::media::FrameRef;
+use engine::media::{FrameRef, OwnedFrame};
 use engine::netinfo::{Link, Medium};
 use engine::proto::{Codec, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
@@ -22,7 +22,7 @@ use obs::{
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
-use engine::audio_timeline::{AudioTimeline, Mixed};
+use engine::audio_timeline::Mixed;
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -104,7 +104,9 @@ impl<K: Kind> Drop for Receiver<K> {
         lock(&SINKS).retain(|sink| !Arc::ptr_eq(sink, &self.sink));
         // Before OBS frees the source. The engine, stopped next, may still
         // deliver; a stopped pacer ignores it.
-        self.sink.pacer.stop();
+        if let Some(pacer) = &self.sink.pacer {
+            pacer.stop();
+        }
     }
 }
 
@@ -267,18 +269,18 @@ fn followed_delay(track: &Sink) -> Option<u64> {
 /// Where the pacer hands frames: this OBS source.
 struct SourceOutput {
     source: SourceRef,
-    video: bool,
+    submitted: Arc<AtomicU64>,
 }
 
 impl pacer::Output for SourceOutput {
     fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer) {
-        bridge::output_video(self.source, frame, timestamp, color, transfer);
+        if bridge::output_video(self.source, frame, timestamp, color, transfer) {
+            self.submitted.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn clear(&self) {
-        if self.video {
-            self.source.clear();
-        }
+        self.source.clear();
     }
 
     fn ticks(&self) -> Option<(u64, u64)> {
@@ -306,10 +308,11 @@ struct Sink {
     timing: Mutex<Timing>,
     /// Where OBS plays this source's next audio sample. Never reset: OBS
     /// keeps its own for the source's life, across connections.
-    timeline: Mutex<AudioTimeline>,
+    timeline: Mutex<bridge::AudioOutput>,
     /// How far OBS's mixer has got, for `timeline`.
     mixer: MixerWatch,
-    pacer: Pacer,
+    pacer: Option<Pacer>,
+    submitted: Arc<AtomicU64>,
     /// Whether OBS shows a frame of ours: the last one is held while the
     /// sender is gone.
     showing: AtomicBool,
@@ -373,6 +376,7 @@ fn render_interval() -> u64 {
 
 impl Sink {
     fn new(source: SourceRef, video: bool, sync: Lineup) -> Sink {
+        let submitted = Arc::new(AtomicU64::new(0));
         Sink {
             source,
             video,
@@ -380,9 +384,15 @@ impl Sink {
             sends_video: AtomicBool::new(true),
             published: Mutex::default(),
             timing: Mutex::new(Timing::default()),
-            timeline: Mutex::new(AudioTimeline::new()),
+            timeline: Mutex::default(),
             mixer: MixerWatch::new(),
-            pacer: Pacer::new(SourceOutput { source, video }),
+            pacer: video.then(|| {
+                Pacer::new(SourceOutput {
+                    source,
+                    submitted: submitted.clone(),
+                })
+            }),
+            submitted,
             showing: AtomicBool::new(false),
             status: Mutex::new(None),
             connected: Mutex::new(None),
@@ -443,6 +453,21 @@ impl FrameSink for Sink {
         color: &ColorInfo,
         transfer: Transfer,
     ) {
+        let mut owned = OwnedFrame::new();
+        owned.copy_from(frame);
+        self.video_owned(&mut owned, timestamp_ns, color, transfer);
+    }
+
+    fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        let Some(pacer) = &self.pacer else {
+            return;
+        };
         let now = obs::os_gettime_ns();
         let Some(delay) =
             self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
@@ -450,10 +475,13 @@ impl FrameSink for Sink {
             return;
         };
         if delay == 0 {
-            bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
+            if let Some(view) = frame.as_frame_ref()
+                && bridge::output_video(self.source, &view, timestamp_ns, color, transfer)
+            {
+                self.submitted.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
-            self.pacer
-                .video(frame, timestamp_ns.saturating_add(delay), color, transfer);
+            pacer.video_owned(frame, timestamp_ns.saturating_add(delay), color, transfer);
         }
         self.showing.store(true, Ordering::Relaxed);
     }
@@ -478,7 +506,9 @@ impl FrameSink for Sink {
     fn clear(&self) {
         lock(&self.timing).reset();
         self.showing.store(false, Ordering::Relaxed);
-        self.pacer.clear();
+        if let Some(pacer) = &self.pacer {
+            pacer.clear();
+        }
     }
 
     fn status(&self, status: &Status) {
@@ -672,6 +702,20 @@ impl<K: Kind> Receiver<K> {
         if let Some(stats) = stats {
             text += "\n";
             text += &stats.summary();
+            if K::VIDEO {
+                text += &format!(
+                    "\nConnection totals: {} frames received, {} decoded.",
+                    stats.received_frames, stats.decoded_frames
+                );
+            }
+        }
+        if let Some(pacer) = &self.sink.pacer {
+            let playback = pacer.playback();
+            let submitted = self.sink.submitted.load(Ordering::Relaxed);
+            text += &format!(
+                "\nSource totals: {submitted} frames sent to OBS, {} paced, {} waiting, {} dropped by pacer.",
+                playback.queued, playback.depth, playback.dropped
+            );
         }
         text
     }
@@ -684,6 +728,9 @@ impl<K: Kind> Receiver<K> {
         let immediate = K::VIDEO && settings.bool(UNBUFFERED);
         if self.sink.immediate.swap(immediate, Ordering::Relaxed) != immediate {
             lock(&self.sink.timing).reset();
+            if let Some(pacer) = &self.sink.pacer {
+                pacer.discard();
+            }
         }
     }
 
@@ -894,7 +941,7 @@ impl<K: Kind> InputSource for Receiver<K> {
             true
         })
         .long_description(
-            "Updates the Stream list and the status below. Latency is capture on the sender to hand-off to OBS here; OBS's own compositing is not included.",
+            "Updates the Stream list and the status below. Latency measures capture through decoding, before playback delay and OBS compositing.",
         );
         // No tooltip: OBS puts an info line that has one in the label
         // column without wrapping, and the long status line then pushes

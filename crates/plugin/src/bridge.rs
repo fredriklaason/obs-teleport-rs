@@ -75,8 +75,9 @@ fn color_params(color: &ColorInfo) -> ColorParams {
 /// format the JPEG path cannot encode or a frame with a missing plane.
 pub fn frame_ref<'a>(frame: &VideoFrame<'a>) -> Option<FrameRef<'a>> {
     let format = pixel_format(frame.format())?;
-    let mut planes = Vec::with_capacity(4);
-    for index in 0..format::plane_count(format) {
+    let mut planes = [Plane::default(); 4];
+    let planes = &mut planes[..format::plane_count(format)];
+    for (index, plane) in planes.iter_mut().enumerate() {
         let linesize = frame.linesizes()[index] as usize;
         let rows = format::plane_rows(format, frame.height(), index);
         let row_bytes = format::row_bytes(format, frame.width(), index);
@@ -87,9 +88,9 @@ pub fn frame_ref<'a>(frame: &VideoFrame<'a>) -> Option<FrameRef<'a>> {
         // row for the format's row count, so the first `len` bytes (the last
         // row without its padding) are readable for the callback.
         let data = unsafe { frame.plane(index, len) }?;
-        planes.push(Plane { data, linesize });
+        *plane = Plane { data, linesize };
     }
-    FrameRef::new(format, frame.width(), frame.height(), &planes).ok()
+    FrameRef::new(format, frame.width(), frame.height(), planes).ok()
 }
 
 /// Hands a decoded frame to an async source. Skips a frame whose planes do
@@ -100,27 +101,28 @@ pub fn output_video(
     timestamp: u64,
     color: &ColorInfo,
     transfer: Transfer,
-) {
+) -> bool {
     let format = frame.format();
-    let mut planes: Vec<&[u8]> = Vec::with_capacity(4);
-    let mut linesizes: Vec<u32> = Vec::with_capacity(4);
+    let count = frame.planes().len();
+    let mut planes: [&[u8]; 4] = [&[]; 4];
+    let mut linesizes = [0; 4];
     for (index, plane) in frame.planes().iter().enumerate() {
         let rows = format::plane_rows(format, frame.height(), index);
         let Ok(linesize) = u32::try_from(plane.linesize) else {
-            return;
+            return false;
         };
         if plane.data.len() < plane.linesize.saturating_mul(rows) {
-            return;
+            return false;
         }
-        planes.push(plane.data);
-        linesizes.push(linesize);
+        planes[index] = plane.data;
+        linesizes[index] = linesize;
     }
     let out = VideoOut {
         format: video_format(format),
         width: frame.width(),
         height: frame.height(),
-        planes: &planes,
-        linesizes: &linesizes,
+        planes: &planes[..count],
+        linesizes: &linesizes[..count],
         color: color_params(color),
         trc: match transfer {
             Transfer::Sdr => Trc::Default,
@@ -131,7 +133,15 @@ pub fn output_video(
     };
     // SAFETY: every plane holds `linesize * rows` bytes for the format, checked
     // above with the same layout rules OBS uses.
-    unsafe { source.output_video(&out) };
+    unsafe { source.output_video(&out) }
+}
+
+/// Per-source buffers retained between audio callbacks.
+#[derive(Default)]
+pub struct AudioOutput {
+    timeline: AudioTimeline,
+    samples: Vec<f32>,
+    stretched: [Vec<f32>; 8],
 }
 
 /// Splits `audio`'s interleaved-per-plane little-endian f32 bytes into
@@ -141,7 +151,7 @@ pub fn output_video(
 /// OBS's mixer has got.
 pub fn output_audio(
     source: SourceRef,
-    timeline: &mut AudioTimeline,
+    output: &mut AudioOutput,
     mixed: Option<Mixed>,
     audio: &AudioFrame<'_>,
     ts: u64,
@@ -149,31 +159,35 @@ pub fn output_audio(
     let (data, rate) = (audio.data, audio.sample_rate);
     let (channels, frames) = (usize::from(audio.channels), audio.frames as usize);
     // libobs divides by the rate; accept only real-world rates.
-    if !(8_000..=192_000).contains(&rate) || channels == 0 || data.len() != channels * frames * 4 {
+    if !(8_000..=192_000).contains(&rate)
+        || !matches!(channels, 1..=6 | 8)
+        || frames == 0
+        || data.len() != channels * frames * 4
+    {
         return;
     }
-    let samples: Vec<f32> = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    let Some(step) = timeline.adjust(ts, frames as u32, rate, mixed) else {
+    let Some(step) = output.timeline.adjust(ts, audio.frames, rate, mixed) else {
         return;
     };
-    if step == 0 {
-        let planes: Vec<&[f32]> = samples.chunks_exact(frames.max(1)).collect();
-        source.output_audio(&planes, rate, ts);
-        return;
+    output.samples.clear();
+    output.samples.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
+    );
+    let mut planes: [&[f32]; 8] = [&[]; 8];
+    for ((dst, scratch), plane) in planes
+        .iter_mut()
+        .zip(&mut output.stretched)
+        .zip(output.samples.chunks_exact(frames))
+    {
+        *dst = if step == 0 {
+            plane
+        } else {
+            audio_timeline::stretch(plane, step, scratch);
+            scratch.as_slice()
+        };
     }
-    let stretched: Vec<Vec<f32>> = samples
-        .chunks_exact(frames.max(1))
-        .map(|plane| {
-            let mut out = Vec::with_capacity(plane.len() + audio_timeline::MAX_STEP as usize);
-            audio_timeline::stretch(plane, step, &mut out);
-            out
-        })
-        .collect();
-    let planes: Vec<&[f32]> = stretched.iter().map(Vec::as_slice).collect();
-    source.output_audio(&planes, rate, ts);
+    source.output_audio(&planes[..channels], rate, ts);
 }

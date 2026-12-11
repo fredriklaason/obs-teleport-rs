@@ -261,8 +261,17 @@ struct Frame {
     transfer: Transfer,
 }
 
+/// Counts for the lifetime of a video source. Depth is instantaneous.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Playback {
+    pub queued: u64,
+    pub dropped: u64,
+    pub depth: usize,
+}
+
 #[derive(Default)]
 struct Queue {
+    playback: Playback,
     frames: VecDeque<Frame>,
     bytes: usize,
     /// Emptied frames, refilled by the next pushes.
@@ -289,6 +298,7 @@ impl Queue {
             let due = self.frames.pop_front().expect("front");
             self.bytes -= due.frame.allocated_bytes();
             if let Some(old) = frame.replace(due) {
+                self.playback.dropped += 1;
                 self.recycle(old.frame);
             }
         }
@@ -338,6 +348,7 @@ impl Pacer {
                     }
                 }
             })
+            .inspect_err(|e| log::error!("could not start video pacer: {e}"))
             .ok();
         Pacer {
             shared,
@@ -348,24 +359,47 @@ impl Pacer {
     /// Queues a copy of `frame` to show at the tick nearest `due`, stamped
     /// `due`. A frame already late goes at once.
     pub fn video(&self, frame: &FrameRef<'_>, due: u64, color: &ColorInfo, transfer: Transfer) {
-        let ticks = self.shared.output.ticks();
-        let spare = lock(&self.shared.queue).spare.pop();
-        // Copied outside the lock, so a 4K copy never holds up a release.
-        let mut owned = spare.unwrap_or_default();
+        let mut owned = lock(&self.shared.queue).spare.pop().unwrap_or_default();
         owned.copy_from(frame);
+        self.video_owned(&mut owned, due, color, transfer);
+        if owned.format().is_some() {
+            lock(&self.shared.queue).recycle(owned);
+        }
+    }
+
+    pub fn playback(&self) -> Playback {
+        let queue = lock(&self.shared.queue);
+        Playback {
+            depth: queue.frames.len(),
+            ..queue.playback
+        }
+    }
+
+    /// The decoder gives its pixels to the queue and gets a released
+    /// buffer in exchange. A rejected frame stays with the decoder.
+    pub fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        due: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        let ticks = self.shared.output.ticks();
         let mut queue = lock(&self.shared.queue);
-        if queue.stop {
+        if queue.stop || frame.format().is_none() {
             return;
         }
         // Never evict a future head on every push: it could then never
         // reach its tick. A single oversized frame can still make progress.
-        let bytes = owned.allocated_bytes();
+        let bytes = frame.allocated_bytes();
         if !queue.frames.is_empty()
             && (queue.frames.len() >= MAX_QUEUED_FRAMES || queue.bytes + bytes > MAX_QUEUE_BYTES)
         {
-            queue.recycle(owned);
+            queue.playback.dropped += 1;
             return;
         }
+        let owned = std::mem::replace(frame, queue.spare.pop().unwrap_or_default());
+        queue.playback.queued += 1;
         queue.bytes += bytes;
         let tick = display_tick(due, ticks, queue.last_tick);
         queue.last_tick = Some(tick);
@@ -381,16 +415,28 @@ impl Pacer {
         self.shared.wake.notify_one();
     }
 
+    /// Cancel delayed pictures before switching to immediate playback.
+    pub fn discard(&self) {
+        self.reset(false);
+    }
+
     /// Drops what is queued and clears the source.
     pub fn clear(&self) {
+        self.reset(true);
+    }
+
+    fn reset(&self, clear: bool) {
         let handing = lock(&self.shared.handing);
         let mut queue = lock(&self.shared.queue);
         queue.epoch += 1;
         queue.last_tick = None;
         queue.bytes = 0;
+        queue.playback.dropped += queue.frames.len() as u64;
         queue.frames.clear();
         drop(queue);
-        self.shared.output.clear();
+        if clear {
+            self.shared.output.clear();
+        }
         drop(handing);
     }
 
@@ -449,7 +495,6 @@ fn run(shared: &Shared) {
         }
         queue = lock(&shared.queue);
         queue.recycle(frame.frame);
-        queue.spare.truncate(MAX_QUEUED_FRAMES);
     }
 }
 
@@ -730,6 +775,42 @@ mod tests {
     }
 
     #[test]
+    fn pressure_preserves_the_next_due_frame_and_counts_rejections() {
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder);
+        let mut frame = OwnedFrame::new();
+        for n in 1..=MAX_QUEUED_FRAMES + 1 {
+            frame.packed_mut(media::PixelFormat::Y800, 1, 1).unwrap();
+            pacer.video_owned(&mut frame, n as u64 * T, &color(), Transfer::Sdr);
+        }
+        let playback = pacer.playback();
+        assert_eq!(playback.depth, MAX_QUEUED_FRAMES);
+        assert_eq!(playback.dropped, 1);
+        assert_eq!(
+            lock(&pacer.shared.queue).frames.front().unwrap().timestamp,
+            T
+        );
+        assert!(frame.format().is_some());
+    }
+
+    #[test]
+    fn decoder_storage_moves_into_the_queue_and_is_reused() {
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder.clone());
+        let mut frame = OwnedFrame::new();
+        let (data, _) = frame.packed_mut(media::PixelFormat::Y800, 16, 16).unwrap();
+        let ptr = data.as_ptr();
+        pacer.video_owned(&mut frame, T, &color(), Transfer::Sdr);
+        assert!(frame.format().is_none());
+        *lock(&recorder.now) = T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| !lock(&pacer.shared.queue).spare.is_empty());
+        frame.packed_mut(media::PixelFormat::Y800, 16, 16).unwrap();
+        pacer.video_owned(&mut frame, 2 * T, &color(), Transfer::Sdr);
+        assert_eq!(ptr, frame.as_frame_ref().unwrap().planes()[0].data.as_ptr());
+    }
+
+    #[test]
     fn the_pacer_hands_over_the_newest_due_frame_only() {
         use media::{PixelFormat, Plane};
 
@@ -754,6 +835,9 @@ mod tests {
         *lock(&recorder.now) = 3 * T - 4 * MS;
         pacer.shared.wake.notify_one();
         wait_for(|| lock(&recorder.shown).len() == 1);
+        assert_eq!(pacer.playback().queued, 3);
+        assert_eq!(pacer.playback().dropped, 1);
+        assert_eq!(pacer.playback().depth, 1);
         assert_eq!(lock(&recorder.shown)[0], (3 * T - 4 * MS, 3 * T + MS, 2));
 
         *lock(&recorder.now) = 5 * T;
