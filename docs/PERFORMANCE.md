@@ -428,13 +428,37 @@ projection, blend and sRGB state after.
   at 60 fps. Wall time per frame, interleaved: 1080p 1.87-1.96 → 1.62-1.70
   ms p50, 1440p 2.8-3.4 → 2.4-2.8 ms, 4K 4.5-4.7 → 4.0-4.1 ms. Strips
   code in parallel, so the wall time gains less than the CPU.
-- **Inside OBS's render** (smoke, 1080p60, OpenGL, one run each): the
-  callback took 0.5 / 0.7 ms p50 / p95 at 1080p unscaled (0.3 / 0.3 ms
-  staging BGRA before) and 0.3-0.4 / 0.6-1.0 ms scaled to 1280×720.
-  Graphics context held by the reader: 0.2 / 0.4 ms (max 0.9) at 1080p,
-  0.1-0.2 / 0.9-2.1 ms scaled. No lagged frames. Tick → decoded at the
-  receiver 7.5 / 8.8 ms p50 / p95, inside the 6.2-7.8 ms p50 spread of
-  earlier runs, as expected for a saving this size.
+- **Before and after in OBS** (`cargo xtask smoke`, the BGRX readback
+  at 833bc77 against NV12, three interleaved rounds of 600 frames each,
+  macOS, OpenGL, M5 Pro with other work running at load 5-9, an empty
+  canvas set to 1080p60 and to 4K60, output unscaled). Each cell lists
+  the three rounds:
+
+  | Faster Frame Capture, per frame | 1080p BGRX | 1080p NV12 | 4K BGRX | 4K NV12 |
+  |---|---|---|---|---|
+  | Tick → decoded at the receiver, p50 ms | 4.9, 6.6, 6.7 | 7.2, 6.7, 6.5 | 9.6, 8.0, 9.6 | **7.2, 7.5, 4.9** |
+  | Same, p95 ms | 7.6, 8.6, 8.4 | 8.4, 8.4, 8.3 | 12.4, 11.6, 12.7 | **10.7, 11.4, 8.2** |
+  | Sender's encode, mean ms | 0.94, 1.25, 0.68 | 0.58, 0.96, 0.63 | 3.27, 2.71, 3.46 | 0.80, 3.09, 0.80 |
+  | Process CPU per frame, ms | 6.2, 7.6, 6.9 | 7.0, 6.8, 5.7 | 23.6, 19.7, 23.1 | **14.0, 17.3, 12.7** |
+  | Graphics context held, p50 ms | 0.2, 0.3, 0.3 | 0.2, 0.2, 0.1 | 0.9, 0.7, 0.8 | **0.3, 0.4, 0.3** |
+  | Callback in OBS's render, p50 / p95 ms | 0.2 / 0.3-0.4 | 0.3-0.5 / 0.5-0.6 | 0.2 / 0.3 | 0.2-0.4 / 0.4-0.6 |
+  | OBS's average render, ms | 0.34, 0.32, 0.19 | 0.41, 0.56, 0.39 | 0.33, 0.30, 0.28 | 0.35, 0.52, 0.31 |
+  | Lagged frames | 0 | 0 | 0 | 0 |
+
+  At 4K the frame reaches the receiver about 2 ms sooner at p50, and the
+  process (OBS, the sender and the receiver together) uses 6-7 ms less
+  CPU per frame: the readback copies 12 MB instead of 33 MB, holding the
+  graphics context a third as long, and the encoder no longer converts
+  colours. At 1080p the differences sit inside the spread of the runs,
+  except that the callback now adds 0.1-0.3 ms to OBS's render (staging
+  alone took 0.2 ms; OBS's own average rose by about as much), right at
+  the 0.2 ms set as this change's limit. The callback's time is the CPU's,
+  issuing the passes; the GPU runs them afterwards. The encode mean is
+  the sender's running average when each run ended, which varies more
+  than the change on this busy machine; an empty canvas also makes the
+  entropy coding unusually cheap, so a real scene encodes slower in both.
+  Scaled to 1280×720 from 1080p (the earlier runs above): the callback
+  0.3-0.4 / 0.6-1.0 ms, the context held 0.1-0.2 / 0.9-2.1 ms.
 - Still to measure: Windows (Direct3D 11) on a gaming PC under a game's
   load, where the conversion passes and two maps instead of one may wait
   on the GPU differently, and OBS's Metal renderer on macOS.
