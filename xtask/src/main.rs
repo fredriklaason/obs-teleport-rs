@@ -4,7 +4,9 @@
 //! - `smoke [--release] [--bundle <path>] [--libobs <path>]`: load the
 //!   bundled plugin (or the bundle or plugin folder at `--bundle`) into a
 //!   headless libobs from an installed OBS, check it registers every type,
-//!   and stream video and audio through it (see `tone.rs`).
+//!   and stream video and audio through it (see `tone.rs`). With
+//!   `--drift`, the steps up to OBS's latency run, then sound against
+//!   picture with the sender's clock off, for about seven minutes.
 //! - `package [--target <triple>]`: build a release package for users in
 //!   `dist/` (see `package.rs`).
 //!
@@ -159,23 +161,27 @@ fn filter_list(source: u32, filter: u32) -> Option<FilterList> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let release = args.iter().any(|a| a == "--release");
+    let drift = args.iter().any(|a| a == "--drift");
     let result = match args.first().map(String::as_str) {
         Some("bundle") => bundle(release).map(|path| println!("{}", path.display())),
         Some("smoke") => match flag_value(&args, "--bundle") {
             // An installed or packaged bundle, as users get it.
-            Some(bundle) => smoke(&bundle, flag_value(&args, "--libobs")),
-            None => bundle(release).and_then(|bundle| smoke(&bundle, flag_value(&args, "--libobs"))),
+            Some(bundle) => smoke(&bundle, flag_value(&args, "--libobs"), drift),
+            None => bundle(release)
+                .and_then(|bundle| smoke(&bundle, flag_value(&args, "--libobs"), drift)),
         },
         Some("package") => {
             let target = flag_value(&args, "--target").map(|t| t.display().to_string());
             package::package(target.as_deref()).map(|path| println!("{}", path.display()))
         }
         Some(SMOKE_CHILD) => match (args.get(1), args.get(2)) {
-            (Some(binary), Some(libobs)) => smoke_in_process(Path::new(binary), Path::new(libobs)),
+            (Some(binary), Some(libobs)) => {
+                smoke_in_process(Path::new(binary), Path::new(libobs), drift)
+            }
             _ => Err("internal: smoke child needs <plugin binary> <libobs>".into()),
         },
         _ => Err(
-            "usage: cargo xtask bundle [--release] | smoke [--release] [--bundle <path>] [--libobs <path>] | package [--target <triple>]"
+            "usage: cargo xtask bundle [--release] | smoke [--release] [--bundle <path>] [--libobs <path>] [--drift] | package [--target <triple>]"
                 .into(),
         ),
     };
@@ -385,7 +391,7 @@ const SMOKE_CHILD: &str = "__smoke-child";
 /// Runs the smoke test in a child process whose library search path points at
 /// the OBS install, so libobs resolves OBS's own FFmpeg and not, for example,
 /// a Homebrew one (libobs's rpath is relative to the OBS executable).
-fn smoke(bundle: &Path, libobs: Option<PathBuf>) -> Result<(), String> {
+fn smoke(bundle: &Path, libobs: Option<PathBuf>, drift: bool) -> Result<(), String> {
     let libobs = libobs
         .or_else(default_libobs)
         .ok_or("no libobs found; pass --libobs <path>")?;
@@ -399,6 +405,9 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>) -> Result<(), String> {
 
     let mut child = Command::new(env::current_exe().map_err(|e| e.to_string())?);
     child.arg(SMOKE_CHILD).arg(&binary).arg(&libobs);
+    if drift {
+        child.arg("--drift");
+    }
     if cfg!(target_os = "macos") {
         let frameworks = libobs
             .ancestors()
@@ -428,11 +437,11 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>) -> Result<(), String> {
 /// (`obs_open_module` + `obs_init_module`), checks every registered type, and
 /// runs one instance of each source type through create → properties → release.
 /// Module config goes to a temporary directory, so no OBS profile is touched.
-fn smoke_in_process(binary: &Path, libobs: &Path) -> Result<(), String> {
+fn smoke_in_process(binary: &Path, libobs: &Path, drift: bool) -> Result<(), String> {
     let config = env::temp_dir().join(format!("{PLUGIN}-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
     // SAFETY: see `run_smoke`.
-    let outcome = unsafe { run_smoke(binary, libobs, &config) };
+    let outcome = unsafe { run_smoke(binary, libobs, &config, drift) };
     let _ = std::fs::remove_dir_all(&config);
 
     let report = outcome?;
@@ -485,7 +494,12 @@ unsafe fn open_global(path: &Path) -> Result<libloading::Library, String> {
 /// `libobs` must be an OBS 32 libobs: its symbols are called with the
 /// signatures from the vendored headers, in the order libobs requires
 /// (startup → modules → shutdown).
-unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<String, String> {
+unsafe fn run_smoke(
+    binary: &Path,
+    libobs: &Path,
+    config: &Path,
+    drift: bool,
+) -> Result<String, String> {
     type Startup = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> bool;
     type OpenModule = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char) -> c_int;
     type InitModule = unsafe extern "C" fn(*mut c_void) -> bool;
@@ -3297,6 +3311,339 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         Ok(lines.join("\n"))
     }
 
+    /// Sound against picture when the two PCs' clocks differ, in real
+    /// libobs: `smoke --drift`, about seven minutes, so a plain smoke skips
+    /// it. Once the receiver maps the sender's clock onto its own, a sender
+    /// whose clock runs `ppm` fast is one whose 48 kHz audio carries
+    /// 48 000 × (1 + `ppm`) samples per local second, every packet stamped
+    /// right. The sender here is exactly that: a frame and 800 samples
+    /// every 1/60 s less `ppm`, stamped when pushed. (Rewriting a sender's
+    /// timestamps, as the harness's link does, would not show it: the
+    /// receiver maps them back and samples and stamps agree again.) OBS
+    /// plays a source's audio sample after sample while its timestamps stay
+    /// within 70 ms of that, so the sound may slide against the picture.
+    /// Reports push → picture and push → sound per 10 s, and the largest
+    /// jump in push → sound from one frame to the next. Informational.
+    ///
+    /// # Safety
+    /// As `obs_latency`, which runs before it and leaves OBS's video at
+    /// 1920×1080 NV12.
+    #[cfg(target_os = "macos")]
+    unsafe fn audio_drift(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat, Plane};
+        use engine::proto::{Codec, ColorInfo};
+        use engine::{Sender, SenderConfig};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  sound against picture, sender clock off";
+        const PPM: [f64; 2] = [500.0, -500.0];
+        const SECONDS: u64 = 180;
+        /// Left out of the windows: the source picks its delay 1 s in.
+        const SETTLE_S: u64 = 2;
+        const WINDOW_S: u64 = 10;
+        const LEVELS: usize = 40;
+        const AUDIO_FRAMES: usize = (tone::RATE / 60) as usize;
+        let level = |i: usize| (16 + (i % LEVELS) * 5) as u8;
+        let decode = |y: u8| ((i32::from(y) - 14).max(0) / 5).min(LEVELS as i32 - 1) as usize;
+        let audio_level = |i: usize| 0.01 * ((i % LEVELS) + 1) as f32;
+        let audio_decode = |v: f32| ((v * 100.0).round() as usize).checked_sub(1);
+
+        /// `struct video_data`.
+        #[repr(C)]
+        struct VideoData {
+            data: [*mut u8; 8],
+            linesize: [u32; 8],
+            timestamp: u64,
+        }
+        /// `struct audio_data`.
+        #[repr(C)]
+        struct AudioData {
+            data: [*mut u8; 8],
+            frames: u32,
+            timestamp: u64,
+        }
+        type Gettime = unsafe extern "C" fn() -> u64;
+        type GetVideo = unsafe extern "C" fn() -> *mut c_void;
+        type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
+        type RawCallback = unsafe extern "C" fn(*mut c_void, *mut VideoData);
+        type AddRaw = unsafe extern "C" fn(*const c_void, RawCallback, *mut c_void);
+        type RemoveRaw = unsafe extern "C" fn(RawCallback, *mut c_void);
+        type AudioCallback = unsafe extern "C" fn(*mut c_void, usize, *mut AudioData);
+        type AddRawAudio = unsafe extern "C" fn(usize, *const c_void, AudioCallback, *mut c_void);
+        type RemoveRawAudio = unsafe extern "C" fn(usize, AudioCallback, *mut c_void);
+
+        static GETTIME: OnceLock<Gettime> = OnceLock::new();
+        fn obs_now() -> u64 {
+            // SAFETY: os_gettime_ns, set before this is first called.
+            unsafe { GETTIME.get().expect("set first")() }
+        }
+        // SAFETY: each alias is the symbol's signature in the OBS 32 headers.
+        let (
+            gettime,
+            get_video,
+            set_output_source,
+            add_raw,
+            remove_raw,
+            add_raw_audio,
+            remove_raw_audio,
+        ): (
+            Gettime,
+            GetVideo,
+            SetOutputSource,
+            AddRaw,
+            RemoveRaw,
+            AddRawAudio,
+            RemoveRawAudio,
+        ) = unsafe {
+            (
+                func(lib, b"os_gettime_ns")?,
+                func(lib, b"obs_get_video")?,
+                func(lib, b"obs_set_output_source")?,
+                func(lib, b"obs_add_raw_video_callback")?,
+                func(lib, b"obs_remove_raw_video_callback")?,
+                func(lib, b"obs_add_raw_audio_callback")?,
+                func(lib, b"obs_remove_raw_audio_callback")?,
+            )
+        };
+        // SAFETY: libobs is running.
+        if unsafe { get_video() }.is_null() {
+            return Ok(format!("{NAME}: skipped, OBS has no video"));
+        }
+        let _ = GETTIME.set(gettime);
+
+        /// (OBS render tick, centre luma) per output frame.
+        type Shown = Mutex<Vec<(u64, u8)>>;
+        unsafe extern "C" fn on_frame(param: *mut c_void, frame: *mut VideoData) {
+            // SAFETY: libobs passes a valid NV12 1920×1080 frame; `param` is
+            // the `Shown` registered below, alive until removed.
+            unsafe {
+                let frame = &*frame;
+                let y = *frame.data[0].add(540 * frame.linesize[0] as usize + 960);
+                let shown = &*(param as *const Shown);
+                shown.lock().unwrap().push((frame.timestamp, y));
+            }
+        }
+        /// (time, level) at each change of level in track 1 of OBS's mix.
+        type Heard = Mutex<(f32, Vec<(u64, f32)>)>;
+        unsafe extern "C" fn on_audio(param: *mut c_void, _mix: usize, data: *mut AudioData) {
+            // SAFETY: libobs passes float planar audio of `frames` samples
+            // per channel at tone::RATE; `param` is the `Heard` registered
+            // below, alive until removed.
+            unsafe {
+                let data = &*data;
+                if data.data[0].is_null() {
+                    return;
+                }
+                let samples =
+                    std::slice::from_raw_parts(data.data[0].cast::<f32>(), data.frames as usize);
+                let heard = &*(param as *const Heard);
+                let mut heard = heard.lock().unwrap();
+                for (j, &v) in samples.iter().enumerate() {
+                    if (v - heard.0).abs() > 0.002 {
+                        heard.0 = v;
+                        let at = data.timestamp + j as u64 * 1_000_000_000 / u64::from(tone::RATE);
+                        heard.1.push((at, v));
+                    }
+                }
+            }
+        }
+        let shown: Box<Shown> = Box::default();
+        let heard: Box<Heard> = Box::default();
+        let param = std::ptr::from_ref::<Shown>(&shown)
+            .cast_mut()
+            .cast::<c_void>();
+        let audio_param = std::ptr::from_ref::<Heard>(&heard)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `shown` and `heard` outlive the callbacks, removed below.
+        unsafe {
+            add_raw(std::ptr::null(), on_frame, param);
+            add_raw_audio(0, std::ptr::null(), on_audio, audio_param);
+        }
+
+        let color = ColorInfo {
+            matrix: [
+                1.164_384, 0.0, 1.792_741, -0.972_945, 1.164_384, -0.213_249, -0.532_909,
+                0.301_483, 1.164_384, 2.112_402, 0.0, -1.133_402, 0.0, 0.0, 0.0, 1.0,
+            ],
+            range_min: [16.0 / 255.0; 3],
+            range_max: [235.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0],
+            full_range: false,
+        };
+        let (w, h) = (1920usize, 1080usize);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let lumas: Vec<Vec<u8>> = (0..LEVELS).map(|i| vec![level(i); w * h]).collect();
+        let audio_planes: Vec<Vec<f32>> = (0..LEVELS)
+            .map(|k| vec![audio_level(k); AUDIO_FRAMES])
+            .collect();
+        let ms = |ns: i64| ns as f64 / 1e6;
+        let median = |mut v: Vec<f64>| -> Option<f64> {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+
+        let mut lines = Vec::new();
+        for ppm in PPM {
+            let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+            let sender = Sender::start(
+                SenderConfig {
+                    id: "smoke-drift".into(),
+                    name: "smoke drift".into(),
+                    port: 0,
+                    bind: None,
+                    pairing: None,
+                    codec: Codec::Jpeg,
+                    quality: 90,
+                    adaptive_quality: false,
+                    has_video: true,
+                    audio_tracks: 1,
+                },
+                &discovery,
+                |_| {},
+            )
+            .map_err(|e| format!("drift sender: {e}"))?;
+            let address_c = CString::new(format!("127.0.0.1:{}", sender.port())).expect("no NUL");
+            // SAFETY: libobs is running; every pointer passed is one libobs
+            // just returned and has not released.
+            let source = unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_string)(settings, c"manual-address".as_ptr(), address_c.as_ptr());
+                let source = (api.create_private)(
+                    c"obs-teleport-rs-source".as_ptr(),
+                    c"smoke drift receiver".as_ptr(),
+                    settings,
+                );
+                (api.data_release)(settings);
+                set_output_source(0, source);
+                source
+            };
+            shown.lock().unwrap().clear();
+            heard.lock().unwrap().1.clear();
+
+            // A frame and its 800 samples every 1/60 s less `ppm`.
+            let step_ns = 1e9 / 60.0 / (1.0 + ppm * 1e-6);
+            let frames = (SECONDS as f64 * 1e9 / step_ns) as usize;
+            // An odd phase against OBS's ticks, as a real sender has.
+            std::thread::sleep(Duration::from_micros(4_321));
+            let (start, base) = (Instant::now(), obs_now());
+            let mut pushed = Vec::with_capacity(frames);
+            for i in 0..frames {
+                let offset = (step_ns * i as f64) as u64;
+                let when = start + Duration::from_nanos(offset);
+                std::thread::sleep(
+                    when.saturating_duration_since(Instant::now() + Duration::from_millis(2)),
+                );
+                while Instant::now() < when {
+                    std::hint::spin_loop();
+                }
+                let at = base + offset;
+                let planes = [
+                    Plane {
+                        data: &lumas[i % LEVELS],
+                        linesize: w,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: w / 2,
+                    },
+                ];
+                let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
+                    .expect("valid frame");
+                sender.push_video(&frame, at, &color);
+                let sound = &audio_planes[i % LEVELS];
+                sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, at);
+                pushed.push(at);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            // SAFETY: as above; the output channel lets go of the source.
+            unsafe {
+                set_output_source(0, std::ptr::null_mut());
+                (api.source_release)(source);
+            }
+            drop(sender);
+
+            // The push a record shows: the latest with its level pushed at
+            // or before it, within 600 ms.
+            let which = |k: usize, at: u64| {
+                let end = pushed.partition_point(|&p| p <= at);
+                (end.saturating_sub(LEVELS)..end)
+                    .rev()
+                    .find(|&i| i % LEVELS == k)
+                    .filter(|&i| at - pushed[i] < 600_000_000)
+            };
+            let mut picture = vec![None; frames];
+            for &(tick, y) in shown.lock().unwrap().iter() {
+                if let Some(i) = which(decode(y), tick) {
+                    picture[i].get_or_insert(tick);
+                }
+            }
+            let mut sound = vec![None; frames];
+            for &(at, v) in &heard.lock().unwrap().1 {
+                if let Some(i) = audio_decode(v).and_then(|k| which(k, at)) {
+                    sound[i].get_or_insert(at);
+                }
+            }
+            let after =
+                |of: &[Option<u64>], i: usize| of[i].map(|at| ms(at as i64 - pushed[i] as i64));
+            let window = |of: &[Option<u64>], from_s: u64| {
+                let (from, to) = (
+                    base + from_s * 1_000_000_000,
+                    base + (from_s + WINDOW_S) * 1_000_000_000,
+                );
+                median(
+                    (0..frames)
+                        .filter(|&i| (from..to).contains(&pushed[i]))
+                        .filter_map(|i| after(of, i))
+                        .collect(),
+                )
+            };
+            let windows: Vec<u64> = (SETTLE_S..SECONDS).step_by(WINDOW_S as usize).collect();
+            let row = |of: &[Option<u64>]| {
+                windows
+                    .iter()
+                    .map(|&s| window(of, s).map_or("–".into(), |v| format!("{v:.0}")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            // The largest change of push → sound between consecutive heard
+            // frames after settling, and when.
+            let settled = base + SETTLE_S * 1_000_000_000;
+            let heard_after: Vec<(usize, f64)> = (0..frames)
+                .filter(|&i| pushed[i] >= settled)
+                .filter_map(|i| after(&sound, i).map(|v| (i, v)))
+                .collect();
+            let jump = heard_after
+                .windows(2)
+                .map(|p| (p[1].0, p[1].1 - p[0].1))
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+            let shown_count = picture.iter().filter(|p| p.is_some()).count();
+            lines.push(format!(
+                "{NAME} {ppm:+} ppm, {SECONDS} s: {shown_count}/{frames} frames shown, {} heard; median ms per {WINDOW_S} s from {SETTLE_S} s: push → picture {}; push → sound {}; largest jump in push → sound {}",
+                sound.iter().filter(|s| s.is_some()).count(),
+                row(&picture),
+                row(&sound),
+                jump.map_or("–".into(), |(i, d)| format!(
+                    "{d:+.1} ms at {:.0} s",
+                    ms(pushed[i] as i64 - base as i64) / 1e3
+                )),
+            ));
+        }
+        // SAFETY: registered above with the same pairs; `shown` and `heard`
+        // drop after.
+        unsafe {
+            remove_raw(on_frame, param);
+            remove_raw_audio(0, on_audio, audio_param);
+        }
+        drop(shown);
+        drop(heard);
+        Ok(lines.join("\n"))
+    }
+
     /// A sender reachable over two paths:
     /// a picture source streams over one, the path goes silent both
     /// ways, closing nothing, as a pulled cable does, and OBS's raw output
@@ -4084,75 +4431,96 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     {
                         Ok(String::from("  OBS around Teleport RS: macOS only"))
                     }
-                }))
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        failover(&api, &lib)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from("  failover in OBS: macOS only"))
-                    }
-                }))
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        lineup(&api, &lib, libobs, open_module, init_module)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from(
-                            "  microphone and camera delayed to match: macOS only",
-                        ))
-                    }
-                }))
-                // Needs OBS's video set up, as the steps above do on macOS:
-                // the program route reads it.
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        program_audio_only(&api)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from(
-                            "  program audio to an audio-only receiver: macOS only",
-                        ))
-                    }
-                }))
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        program_fast_capture(&api, &lib, 150)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from("  faster frame capture: macOS only"))
-                    }
-                }))
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        fast_capture_matches(&api, &lib)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from(
-                            "  faster frame capture matches OBS's NV12: macOS only",
-                        ))
-                    }
-                }))
-                .chain(std::iter::once_with(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        echo_warning(&api)
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Ok(String::from("  echo: macOS only"))
-                    }
                 }));
+            // `--drift` measures one thing for minutes, so the steps after
+            // it would only wait for it.
+            let rest: Box<dyn Iterator<Item = Result<String, String>> + '_> = if drift {
+                Box::new(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        audio_drift(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from(
+                            "  sound against picture, sender clock off: macOS only",
+                        ))
+                    }
+                }))
+            } else {
+                Box::new(
+                    std::iter::empty()
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                failover(&api, &lib)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from("  failover in OBS: macOS only"))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                lineup(&api, &lib, libobs, open_module, init_module)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from(
+                                    "  microphone and camera delayed to match: macOS only",
+                                ))
+                            }
+                        }))
+                        // Needs OBS's video set up, as the steps above do on macOS:
+                        // the program route reads it.
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                program_audio_only(&api)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from(
+                                    "  program audio to an audio-only receiver: macOS only",
+                                ))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                program_fast_capture(&api, &lib, 150)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from("  faster frame capture: macOS only"))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                fast_capture_matches(&api, &lib)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from(
+                                    "  faster frame capture matches OBS's NV12: macOS only",
+                                ))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                echo_warning(&api)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from("  echo: macOS only"))
+                            }
+                        })),
+                )
+            };
+            let steps = steps.chain(rest);
             // Up to the first failure, which follows what passed before
             // it: on a slow machine the measurements around it say why.
             let mut passed = Vec::new();
