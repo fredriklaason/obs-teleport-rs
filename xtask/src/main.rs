@@ -996,16 +996,51 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         ))
     }
 
+    /// CPU this process has used, user and system, in seconds.
+    #[cfg(target_os = "macos")]
+    fn cpu_seconds() -> f64 {
+        /// `struct timeval` on macOS.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Timeval {
+            sec: i64,
+            usec: i32,
+        }
+        /// `struct rusage`: the two times, then fourteen longs.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Rusage {
+            user: Timeval,
+            system: Timeval,
+            rest: [i64; 14],
+        }
+        unsafe extern "C" {
+            fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
+        }
+        let mut usage = Rusage::default();
+        // SAFETY: RUSAGE_SELF (0) and a valid out-pointer of the C layout.
+        if unsafe { getrusage(0, &mut usage) } != 0 {
+            return 0.0;
+        }
+        let t = |t: &Timeval| t.sec as f64 + f64::from(t.usec) / 1e6;
+        t(&usage.user) + t(&usage.system)
+    }
+
     /// Sends the program as JPEG through OBS's raw output, then with Faster
-    /// Frame Capture, to a video receiver on 127.0.0.1: both must deliver
-    /// 1920x1080 frames on OBS's tick grid, the readback about a tick sooner
-    /// after its tick, and log that it ran and its timings when stopped.
+    /// Frame Capture, to a video receiver on 127.0.0.1, `frames_wanted`
+    /// frames each: both must deliver frames of OBS's output size on its
+    /// tick grid, the readback about a tick sooner after its tick, and log
+    /// that it ran and its timings when stopped. Says, for each, the
+    /// sender's mean encode time and this process's CPU per frame.
     ///
     /// # Safety
-    /// As [`program_audio_only`], with OBS's video set up at 1920x1080 for
-    /// both base and output.
+    /// As [`program_audio_only`].
     #[cfg(target_os = "macos")]
-    unsafe fn program_fast_capture(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+    unsafe fn program_fast_capture(
+        api: &Api,
+        lib: &libloading::Library,
+        frames_wanted: usize,
+    ) -> Result<String, String> {
         use engine::media::{FrameRef, PixelFormat};
         use engine::proto::{ColorInfo, Transfer};
         use engine::{AudioFrame, FrameSink, Receiver, ReceiverConfig, Status, Target};
@@ -1013,20 +1048,36 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         use std::time::{Duration, Instant};
 
         const NAME: &str = "  faster frame capture";
-        const FRAMES: usize = 150;
         const SETTLE: usize = 30;
         type Gettime = unsafe extern "C" fn() -> u64;
         type Interval = unsafe extern "C" fn() -> u64;
         type Count = unsafe extern "C" fn() -> u32;
+        type GetVideoInfo = unsafe extern "C" fn(*mut VideoInfo) -> bool;
         static GETTIME: OnceLock<Gettime> = OnceLock::new();
         // SAFETY: the symbols' signatures in the OBS 32 headers.
-        let (interval, lagged_frames, total_frames): (Interval, Count, Count) = unsafe {
+        let (interval, lagged_frames, total_frames, get_video_info): (
+            Interval,
+            Count,
+            Count,
+            GetVideoInfo,
+        ) = unsafe {
             let _ = GETTIME.set(func(lib, b"os_gettime_ns")?);
             (
                 func(lib, b"obs_get_frame_interval_ns")?,
                 func(lib, b"obs_get_lagged_frames")?,
                 func(lib, b"obs_get_total_frames")?,
+                func(lib, b"obs_get_video_info")?,
             )
+        };
+        let frames_wanted = frames_wanted.max(SETTLE + 10);
+        // SAFETY: an all-zero `obs_video_info` is valid to be written over,
+        // and `video` is a valid out-pointer.
+        let size = unsafe {
+            let mut video: VideoInfo = std::mem::zeroed();
+            if !get_video_info(&mut video) {
+                return Ok(format!("{NAME}: skipped, OBS has no video"));
+            }
+            (video.output_width, video.output_height)
         };
         fn now() -> u64 {
             // SAFETY: os_gettime_ns, set above.
@@ -1114,11 +1165,21 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 discovery,
             )
             .map(|receiver| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while frames.0.lock().unwrap().len() < FRAMES && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(50));
+                let deadline = Instant::now() + Duration::from_secs(10 + frames_wanted as u64 / 60);
+                let mut cpu_from = None;
+                while frames.0.lock().unwrap().len() < frames_wanted && Instant::now() < deadline {
+                    if cpu_from.is_none() && frames.0.lock().unwrap().len() >= SETTLE {
+                        cpu_from = Some((cpu_seconds(), frames.0.lock().unwrap().len()));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
+                let encode = receiver.stats().and_then(|s| s.encode_ms);
+                let cpu = cpu_from.map(|(from, n)| {
+                    let shown = frames.0.lock().unwrap().len().saturating_sub(n).max(1);
+                    (cpu_seconds() - from) * 1e3 / shown as f64
+                });
                 drop(receiver);
+                (encode, cpu)
             })
             .map_err(|e| format!("{what}: receiver: {e}"));
             // SAFETY: as above; turning the sender off stops the capture.
@@ -1128,7 +1189,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 (api.data_release)(settings);
                 (api.source_release)(program);
             }
-            received?;
+            let (encode, cpu) = received?;
             // SAFETY: libobs is running.
             let (lagged, rendered) = unsafe {
                 (
@@ -1159,7 +1220,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .map(|(_, l)| l)
                 .collect();
             let frames = std::mem::take(&mut *frames.0.lock().unwrap());
-            let enough = if kept_up { FRAMES } else { SETTLE + 10 };
+            let enough = if kept_up { frames_wanted } else { SETTLE + 10 };
             if frames.len() < enough || (kept_up && !warnings.is_empty()) {
                 return Err(format!(
                     "{NAME}, {what}: {} frames, warnings {warnings:?}",
@@ -1169,11 +1230,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let measured = &frames[SETTLE..];
             if let Some(bad) = measured
                 .iter()
-                .find(|f| (f.3, f.4) != (1920, 1080) || f.2 != Some(PixelFormat::I420))
+                .find(|f| (f.3, f.4) != size || f.2 != Some(PixelFormat::I420))
             {
                 return Err(format!(
-                    "{NAME}, {what}: a {}x{} {:?} frame, expected 1920x1080 I420",
-                    bad.3, bad.4, bad.2
+                    "{NAME}, {what}: a {}x{} {:?} frame, expected {}x{} I420",
+                    bad.3, bad.4, bad.2, size.0, size.1
                 ));
             }
             // Stamped with its tick: consecutive frames a whole number of
@@ -1197,9 +1258,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let (p50, p95) = (late[late.len() / 2], late[late.len() * 95 / 100]);
             medians.push(p50);
             lines.push(format!(
-                "{what}: frames arrive {:.1} / {:.1} ms (p50 / p95) after their tick",
+                "{what}: frames arrive {:.1} / {:.1} ms (p50 / p95) after their tick; the sender encodes in {} ms on average; this process uses {} ms of CPU per frame",
                 ms(p50),
-                ms(p95)
+                ms(p95),
+                encode.map_or("n/a".into(), |e| format!("{e:.2}")),
+                cpu.map_or("n/a".into(), |c| format!("{c:.2}")),
             ));
             if fast {
                 let on = log
@@ -3698,7 +3761,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .chain(std::iter::once_with(|| {
                     #[cfg(target_os = "macos")]
                     {
-                        program_fast_capture(&api, &lib)
+                        program_fast_capture(&api, &lib, 150)
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
