@@ -530,6 +530,45 @@ one; above 90 the bits grow fastest, which is what the sender's warning says.
   as long as video (p95 244 ms). Linux, where the option does hold back
   a blocking write, and a real network's larger send buffers are not
   measured.
+- **Audio ahead of queued video** (2026-12-11). The sender's queue now
+  takes an audio packet after the control messages and audio already in
+  it, ahead of the video behind them, but never between one frame's parts
+  (`Queue::audio_slot`). game-4k60 over `--link 940`, four interleaved
+  rounds of 8 s: audio latency p50 133-135 → 20-25 ms, p95 242-245 →
+  28-33 ms (largest 36 ms), every packet sample-exact and in order;
+  video unchanged at p50 144-147 / p95 252-255 ms, 58.2 fps, 0 missing.
+  What audio still waits for is about one frame on the wire: the rest
+  of the frame being written (a 4K frame here is about 2 MB, 17 ms at
+  940 Mbit/s) and the socket buffers. Unchanged within one run's noise:
+  `--rate` (fixed quality dropped 167 frames in the step against 193
+  before, p50 328 / 313 ms; adapting dropped none, step p95 33 / 28 ms),
+  `--sync 60s --link 250` (receivers 4 µs apart at most, 6 µs from
+  capture, 1748 frames shown against 1756), and game-1080p60 and
+  game-1440p60 on localhost (p95 1.5-1.6 and 1.9-2.1 ms either way, two
+  rounds). Why it is safe and worth it:
+  - Receivers stamp audio with the connection's fixed delay and hand it
+    to OBS as it arrives, independently of video (see "A fixed delay
+    after capture"), so audio that arrives early simply waits in OBS.
+    Audio that arrives after its mixing window is what costs: OBS moves
+    the source's sound later for good. Behind a backlog it now arrives
+    in time, and the picture, late while the link is short, comes back
+    to the delay when the backlog drains.
+  - The drop policy is unchanged: video is still limited by its own
+    timestamps' span (500 ms) and every message counts toward the 2,000
+    cap, wherever it sits; audio is still never dropped below the cap.
+    The governor's signals (queued video span, drops, reports of video
+    transit) do not read audio.
+  - Frames in parts stay contiguous on the wire, so the receiver's
+    packet-train link estimate still times only a frame's bytes. A part
+    of another kind between two parts was already possible (audio pushed
+    while a frame's later strips were still coding) and receivers ignore
+    it.
+  - Audio-only receivers queue no video, so nothing moves for them.
+  - Pongs still go first, ahead of audio.
+  The harness's `--rate` and `--sync` reports do not record audio
+  latency, so the gain there is not measured; game-4k60 still fails its
+  250 ms video p95 check, as before, since 4K60 at quality 90 needs more
+  than the link.
 - **Hardware encoders at 1440p over gigabit** (`--link 940`, game scene,
   VideoToolbox through FFmpeg on an M5 Pro). Apple's encoder takes 6.7 ms
   (H.264) and 7.4 ms (HEVC) per 1440p frame, and no option moves it:

@@ -1539,6 +1539,71 @@ fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
 }
 
 #[test]
+fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "audio-first");
+    let mut codecs = released_receiver_codecs();
+    codecs.push(Codec::JpegStrips);
+    let mut stream = hand_receiver(&sender, codecs);
+
+    // Not reading until 200 ms of video waits in the sender's own queue
+    // (socket buffers fill first), short of the 500 ms that drops it.
+    let start = engine::clock::now();
+    let receiver = || sender.receivers().first().cloned().unwrap();
+    let mut frames = 0u32;
+    while receiver().queued_ms < 200 {
+        assert!(frames < 240, "the queue never grew: {:?}", receiver());
+        push_noise(&sender, frames, start + u64::from(frames) * 16_666_667);
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    assert_eq!(receiver().dropped_frames, 0);
+    let silence = [0f32; 480];
+    let audio_at = start + u64::from(frames) * 16_666_667;
+    sender.push_audio(0, &[&silence, &silence], 480, 48_000, audio_at);
+
+    // Every frame was queued before the packet; those still in the queue
+    // arrive after it, and each frame's parts still arrive together.
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut audio_seen = false;
+    let mut frames_after = 0;
+    let mut part_of: Option<u64> = None;
+    let mut frames_read = 0;
+    while frames_read < frames {
+        let message = match proto::read_message(&mut stream) {
+            Ok(Some(message)) => message,
+            Ok(None) | Err(_) => break,
+        };
+        match message {
+            Message::VideoPart(part) => {
+                if part.index == 0 {
+                    assert_eq!(part_of, None, "a frame began inside another");
+                    frames_after += usize::from(audio_seen);
+                } else {
+                    assert_eq!(part_of, Some(part.timestamp_ns), "a frame in pieces");
+                }
+                part_of = (!part.last).then_some(part.timestamp_ns);
+                frames_read += u32::from(part.last);
+            }
+            Message::Audio(audio) => {
+                assert_eq!(part_of, None, "audio inside a frame's parts");
+                assert_eq!(audio.timestamp_ns, audio_at);
+                audio_seen = true;
+            }
+            Message::Video(_) => panic!("a frame arrived whole"),
+            _ => {}
+        }
+    }
+    assert!(audio_seen, "the audio never arrived");
+    assert!(
+        frames_after >= 6,
+        "{frames_after} of {frames} frames arrived after the audio queued behind them"
+    );
+}
+
+#[test]
 fn a_receiver_that_falls_behind_loses_video_stamped_apart_from_its_audio() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "lagging-apart");

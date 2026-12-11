@@ -1301,6 +1301,26 @@ impl Queue {
             _ => 0,
         }
     }
+
+    /// Where an audio packet joins the queue: after the control messages
+    /// and audio already in it, ahead of the video queued behind them, but
+    /// never between a frame's parts. A packet is a few kilobytes beside
+    /// video's megabytes, so going first costs video almost nothing, while
+    /// behind a link too slow for the video it would wait as long as the
+    /// video does, and a receiver's OBS would then move that source's sound
+    /// later for good (docs/PERFORMANCE.md, "Audio ahead of queued video").
+    fn audio_slot(&self) -> usize {
+        let mut at = self
+            .items
+            .iter()
+            .rposition(|i| i.kind != Kind::Video)
+            .map_or(0, |i| i + 1);
+        // The rest of a frame the writer has begun, or one being queued.
+        while self.items.get(at).is_some_and(Item::continues) {
+            at += 1;
+        }
+        at
+    }
 }
 
 impl Conn {
@@ -1386,7 +1406,8 @@ impl Conn {
     /// Queues an item. Video is dropped while the queue spans more than
     /// [`MAX_QUEUED`] of video; audio and control are always kept up to a
     /// hard message cap. A frame in parts is kept or dropped whole, at its
-    /// first part, so a receiver never gets half a frame.
+    /// first part, so a receiver never gets half a frame. Audio goes ahead
+    /// of queued video ([`Queue::audio_slot`]); everything else in order.
     fn push(&self, item: Item, context: &str) {
         let mut queue = lock(&self.queue);
         if item.continues() {
@@ -1443,7 +1464,12 @@ impl Conn {
         if item.part == Some((0, false)) {
             queue.taking = Some(item.timestamp_ns);
         }
-        queue.items.push_back(item);
+        if item.kind == Kind::Audio {
+            let at = queue.audio_slot();
+            queue.items.insert(at, item);
+        } else {
+            queue.items.push_back(item);
+        }
         self.ready.notify_one();
     }
 
@@ -1658,7 +1684,74 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle
 
 #[cfg(test)]
 mod tests {
-    use super::link_text;
+    use std::sync::Arc;
+
+    use proto::Subscribe;
+
+    use super::{Conn, Item, Kind, link_text, lock};
+
+    /// The queue as labels: C for control, A and V with their timestamp,
+    /// a part's index after a dot.
+    fn queued(conn: &Conn) -> Vec<String> {
+        lock(&conn.queue)
+            .items
+            .iter()
+            .map(|i| match (i.kind, i.part) {
+                (Kind::Control, _) => "C".to_owned(),
+                (Kind::Audio, _) => format!("A{}", i.timestamp_ns),
+                (Kind::Video, None) => format!("V{}", i.timestamp_ns),
+                (Kind::Video, Some((index, _))) => format!("V{}.{index}", i.timestamp_ns),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_goes_ahead_of_queued_video_but_not_past_control_or_into_a_frame() {
+        let subscribe = Subscribe {
+            video: true,
+            tracks: 1,
+        };
+        let conn = Conn::new(
+            ([127, 0, 0, 1], 1).into(),
+            "test".into(),
+            None,
+            true,
+            subscribe,
+        );
+        let push = |item: Item| conn.push(item, "test");
+        let bytes = || Arc::new(Vec::new());
+
+        push(Item::control(bytes()));
+        push(Item::part(1, 0, false, bytes()));
+        push(Item::part(1, 1, true, bytes()));
+        push(Item::video(2, true, bytes()));
+        push(Item::audio(10, bytes()));
+        push(Item::audio(11, bytes()));
+        // After the control message, in order among themselves.
+        assert_eq!(queued(&conn), ["C", "A10", "A11", "V1.0", "V1.1", "V2"]);
+
+        // The writer takes the first four: frame 1 is under way, so audio
+        // waits for its last part.
+        lock(&conn.queue).items.drain(..4);
+        push(Item::audio(12, bytes()));
+        assert_eq!(queued(&conn), ["V1.1", "A12", "V2"]);
+
+        // Control stays in order with video; audio never passes it.
+        push(Item::control(bytes()));
+        push(Item::video(3, false, bytes()));
+        push(Item::audio(13, bytes()));
+        assert_eq!(queued(&conn), ["V1.1", "A12", "V2", "C", "A13", "V3"]);
+
+        // A frame still being queued is not split either: audio goes
+        // ahead of its first part, not between it and the next.
+        push(Item::part(4, 0, false, bytes()));
+        push(Item::audio(14, bytes()));
+        push(Item::part(4, 1, true, bytes()));
+        assert_eq!(
+            queued(&conn),
+            ["V1.1", "A12", "V2", "C", "A13", "A14", "V3", "V4.0", "V4.1"]
+        );
+    }
 
     #[test]
     fn the_link_reads_in_gigabits_from_one_and_is_absent_when_unknown() {
