@@ -39,10 +39,19 @@ impl Jitter {
 /// largest change of handed-out offset per second of local time, both after
 /// `settle_s`.
 fn simulate(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (f64, f64) {
+    let (errors, worst_step) = errors(remote, jitter_ms, seconds, settle_s);
+    let worst_error = errors.iter().map(|&(_, e)| e.abs()).fold(0.0, f64::max);
+    (worst_error, worst_step)
+}
+
+/// The same run's error (handed-out offset minus the true one, ns) after
+/// every exchange from `settle_s` on, by local seconds since the start, and
+/// the largest change of handed-out offset per second.
+fn errors(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (Vec<(f64, f64)>, f64) {
     let mut clock = ClockEstimator::new();
     let mut jitter = Jitter(7);
     let start = 10_000 * MS;
-    let mut worst_error = 0.0f64;
+    let mut errors = Vec::new();
     let mut worst_step = 0.0f64;
     let mut last: Option<(i64, u64)> = None;
     for i in 0..seconds * 2 {
@@ -65,11 +74,11 @@ fn simulate(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (f6
         }
         last = Some((offset, t4));
         if settled {
-            let error = (offset - remote.offset(t4)).abs() as f64;
-            worst_error = worst_error.max(error);
+            let error = (offset - remote.offset(t4)) as f64;
+            errors.push(((t4 - start) as f64 / 1e9, error));
         }
     }
-    (worst_error, worst_step)
+    (errors, worst_step)
 }
 
 #[test]
@@ -91,6 +100,47 @@ fn drift_and_jitter_stay_within_a_millisecond() {
     // LAN jitter of a few milliseconds; quartz drift of tens of ppm.
     let (error, _) = simulate(&remote, 2, 120, 10);
     assert!(error < MS as f64, "error {error} ns");
+}
+
+/// The delay a connection picks stays put only while the offset keeps up
+/// with the sender's clock: at 100 ppm an uncorrected offset would be 2.9 s
+/// off after eight hours. The estimate lags by up to the drift over the
+/// window (the fastest exchange can be 8 s old: 0.8 ms at 100 ppm), so it
+/// wobbles by more than at 80 ppm over two minutes, but no more in the
+/// eighth hour than in the first.
+#[test]
+fn eight_hours_of_100_ppm_either_way_do_not_add_up() {
+    const HOUR: f64 = 3600.0;
+    for drift_ppm in [100.0, -100.0] {
+        let remote = Remote {
+            skew: 3_000_000_000,
+            drift_ppm,
+        };
+        let (errors, _) = errors(&remote, 2, 8 * 3600, 10);
+        let hour = |h: f64| {
+            let e: Vec<f64> = errors
+                .iter()
+                .filter(|&&(t, _)| t >= h * HOUR && t < (h + 1.0) * HOUR)
+                .map(|&(_, e)| e)
+                .collect();
+            let mean = e.iter().sum::<f64>() / e.len() as f64;
+            let worst = e.iter().map(|e| e.abs()).fold(0.0, f64::max);
+            (mean, worst)
+        };
+        let (first_mean, first_worst) = hour(0.0);
+        let (last_mean, last_worst) = hour(7.0);
+        let worst = errors.iter().map(|&(_, e)| e.abs()).fold(0.0, f64::max);
+        let p = format!("{drift_ppm:+} ppm");
+        assert!(worst < 2.0 * MS as f64, "{p}: worst error {worst} ns");
+        assert!(
+            (last_mean - first_mean).abs() < 0.05 * MS as f64,
+            "{p}: mean error {first_mean} ns in the first hour, {last_mean} ns in the eighth"
+        );
+        assert!(
+            last_worst <= first_worst + 0.25 * MS as f64,
+            "{p}: worst error {first_worst} ns in the first hour, {last_worst} ns in the eighth"
+        );
+    }
 }
 
 #[test]

@@ -208,7 +208,10 @@ every finished minute:
   arrival-to-hand-off time;
 - clock offset: what the receiver maps a timestamp to, minus the true
   capture time (one process has one clock, so any offset is the
-  estimator's error), the minute's mean and largest;
+  estimator's error), the minute's mean and largest. Over `--link` the
+  sender's clock runs 100 ppm fast for the whole run, as two PCs' clocks
+  drift apart, so this is the check that the delay a connection picks
+  does not creep: uncorrected, 100 ppm is 360 ms an hour;
 - audio packets, packets missing between received ones (and the engine's
   own gap count), damaged and reordered packets, the largest timestamp
   step, and audio-to-video drift: the minute's mean video offset minus
@@ -224,7 +227,7 @@ The checks, with their limits as constants at the top of
 | No frame lost, reordered, repeated or unreadable (loss allowed in `slow-receiver`) | 0 |
 | Worst minute's p95 against the median minute p95 of the first 5 minutes | 1.5 × or +5 ms, whichever is more; judged after 5 minutes |
 | Resident memory slope after minute 10, least squares over a sample every 10 s | ≤ 8 MiB/h; judged with 10 minutes of trend |
-| Clock offset error, largest | ≤ 2 ms |
+| Clock offset error, largest (sender clock 100 ppm fast over `--link`) | ≤ 2 ms |
 | Audio complete, in order and sample-exact | 0 missing, damaged or reordered |
 | Audio timestamp step; audio-to-video drift per minute | < 1 ms; ≤ 1 ms |
 
