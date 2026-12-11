@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 (2026-12-11)
 
 - Sound keeps its timing when the network is too slow for the video: the
   sender now sends each audio packet ahead of the video waiting for that
