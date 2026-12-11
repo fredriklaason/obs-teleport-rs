@@ -8,6 +8,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::media::FrameRef;
+use engine::proto::clock::SETTLING_SLEW_PER_SECOND;
 use engine::proto::{ColorInfo, Transfer};
 use engine::{AudioFrame, FrameSink, Sender, Status};
 
@@ -39,10 +40,12 @@ fn packet(n: u64) -> [Vec<f32>; CHANNELS] {
     })
 }
 
-/// Pushes [`PACKETS`] packets on `track` (OBS mix index) in real time.
-pub fn send(sender: &Sender, track: u8) {
+/// Pushes [`PACKETS`] packets on `track` (OBS mix index) in real time and
+/// returns when each was pushed, on [`engine::clock`].
+pub fn send(sender: &Sender, track: u8) -> Vec<u64> {
     let start = Instant::now();
     let t0 = engine::clock::now();
+    let mut pushed = Vec::with_capacity(PACKETS as usize);
     for n in 0..PACKETS {
         let due = start + Duration::from_nanos(offset_ns(n));
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
@@ -50,16 +53,20 @@ pub fn send(sender: &Sender, track: u8) {
         }
         let planes = packet(n);
         let planes: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        pushed.push(engine::clock::now());
         sender.push_audio(track, &planes, FRAMES, RATE, t0 + offset_ns(n));
     }
+    pushed
 }
 
 /// One received packet: its index if readable, whether every sample and
-/// its shape match, and its timestamp.
+/// its shape match, its timestamp, and when it arrived (on
+/// [`engine::clock`]).
 struct Got {
     n: Option<u64>,
     exact: bool,
     timestamp_ns: u64,
+    arrived_ns: u64,
 }
 
 /// The receiving end: records audio and the connection status.
@@ -73,6 +80,20 @@ impl FrameSink for Listener {
     fn video(&self, _: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {}
 
     fn audio(&self, audio: &AudioFrame<'_>) {
+        self.heard(audio, engine::clock::now());
+    }
+
+    fn clear(&self) {}
+
+    fn status(&self, status: &Status) {
+        self.state.lock().unwrap().1 = Some(status.clone());
+        self.changed.notify_all();
+    }
+}
+
+impl Listener {
+    /// Records `audio`, which arrived at `arrived_ns`.
+    fn heard(&self, audio: &AudioFrame<'_>, arrived_ns: u64) {
         let samples: Vec<f32> = audio
             .data
             .as_chunks::<4>()
@@ -98,19 +119,11 @@ impl FrameSink for Listener {
             n,
             exact,
             timestamp_ns: audio.timestamp_ns,
+            arrived_ns,
         });
         self.changed.notify_all();
     }
 
-    fn clear(&self) {}
-
-    fn status(&self, status: &Status) {
-        self.state.lock().unwrap().1 = Some(status.clone());
-        self.changed.notify_all();
-    }
-}
-
-impl Listener {
     /// Waits until the receiver reports Connected (handshake and clock sync
     /// done).
     pub fn wait_connected(&self, timeout: Duration) -> Result<(), String> {
@@ -132,30 +145,150 @@ impl Listener {
     }
 
     /// The verdict on what arrived: every packet, sample-exact, in order,
-    /// with timestamps spaced as sent.
-    pub fn verdict(&self) -> Result<String, String> {
+    /// with timestamps spaced as sent. `pushed` is what [`send`] returned.
+    ///
+    /// Spaced as sent, give or take what the clock estimates may do: the
+    /// source in OBS and the receiver here each map the sending clock onto
+    /// their own with an estimate that moves up to
+    /// [`SETTLING_SLEW_PER_SECOND`] while it settles. Between two packets
+    /// each estimate can therefore move that rate times the time from the
+    /// first one's push to the second one's return, which a starved
+    /// machine stretches: the 3.3 ms step seen on a 3-core CI runner takes
+    /// a pair 82 ms apart. A timestamp off by a packet's length (21 ms)
+    /// passes only beside a 0.5 s stall.
+    pub fn verdict(&self, pushed: &[u64]) -> Result<String, String> {
         let state = self.state.lock().unwrap();
         let got = &state.0;
         let damaged = got.iter().filter(|g| !g.exact).count();
         let order: Vec<u64> = got.iter().filter_map(|g| g.n).collect();
         let in_order = order.windows(2).all(|w| w[1] == w[0] + 1);
-        let mut max_step_ms: f64 = 0.0;
+        // (step, allowed, packets) per consecutive pair, in ms.
+        let mut steps: Vec<(f64, f64, u64, u64)> = Vec::new();
         for pair in got.windows(2) {
             if let (Some(a), Some(b)) = (pair[0].n, pair[1].n) {
-                let spacing = (offset_ns(b) - offset_ns(a)) as f64;
+                let spacing = offset_ns(b) as f64 - offset_ns(a) as f64;
                 let step = pair[1].timestamp_ns as f64 - pair[0].timestamp_ns as f64 - spacing;
-                max_step_ms = max_step_ms.max(step.abs() / 1e6);
+                let between = pushed
+                    .get(a as usize)
+                    .map_or(0.0, |&at| pair[1].arrived_ns.saturating_sub(at) as f64);
+                // Both receivers' estimates, plus rounding.
+                let allowed = 2.0 * SETTLING_SLEW_PER_SECOND * between + 1_000.0;
+                steps.push((step.abs() / 1e6, allowed / 1e6, a, b));
             }
         }
-        let summary = format!(
-            "{} of {PACKETS} packets back, {damaged} changed, {}, largest timestamp step {max_step_ms:.3} ms",
+        let largest = steps.iter().copied().max_by(|x, y| x.0.total_cmp(&y.0));
+        let over = steps.iter().copied().find(|s| s.0 > s.1);
+        let mut summary = format!(
+            "{} of {PACKETS} packets back, {damaged} changed, {}, largest timestamp step {}",
             got.len(),
             if in_order { "in order" } else { "OUT OF ORDER" },
+            largest.map_or("none".into(), |(step, allowed, ..)| format!(
+                "{step:.3} ms ({allowed:.3} ms allowed)"
+            )),
         );
-        if got.len() as u64 == PACKETS && damaged == 0 && in_order && max_step_ms < 1.0 {
+        if let Some((step, allowed, a, b)) = over {
+            summary += &format!(
+                "; packets {a} and {b} TOO FAR APART: {step:.3} ms off, {allowed:.3} ms allowed"
+            );
+        }
+        if got.len() as u64 == PACKETS && damaged == 0 && in_order && over.is_none() {
             Ok(summary)
         } else {
             Err(format!("audio round trip through OBS: {summary}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Packet `n` as the listener hears it.
+    fn hear(listener: &Listener, n: u64, timestamp_ns: u64, arrived_ns: u64) {
+        let data: Vec<u8> = packet(n)
+            .iter()
+            .flatten()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let audio = AudioFrame {
+            timestamp_ns,
+            sample_rate: RATE,
+            channels: CHANNELS as u16,
+            frames: FRAMES,
+            data: &data,
+        };
+        listener.heard(&audio, arrived_ns);
+    }
+
+    /// Every packet sent on time and back 2 ms later, except that from
+    /// packet 50 on nothing comes back for `stall_ms`, and then what was
+    /// held comes at once; `skew_ns(n)` is added to packet `n`'s timestamp.
+    fn run(stall_ms: u64, skew_ns: impl Fn(u64) -> i64) -> Result<String, String> {
+        let listener = Listener::default();
+        let base = 1_000_000_000;
+        let pushed: Vec<u64> = (0..PACKETS).map(|n| base + offset_ns(n)).collect();
+        let resumed = pushed[50] + stall_ms * 1_000_000;
+        for n in 0..PACKETS {
+            let mut arrived = pushed[n as usize] + 2_000_000;
+            if n >= 50 {
+                arrived = arrived.max(resumed);
+            }
+            let timestamp = (5_000_000_000 + offset_ns(n)) as i64 + skew_ns(n);
+            hear(&listener, n, timestamp as u64, arrived);
+        }
+        listener.verdict(&pushed)
+    }
+
+    #[test]
+    fn on_time_and_evenly_spaced_passes() {
+        run(0, |_| 0).unwrap();
+    }
+
+    #[test]
+    fn a_step_the_clock_estimates_can_make_in_a_stall_passes() {
+        // Packet 49 pushed 181 ms before 50 came back: the estimates may
+        // move 0.04 × 181 ms = 7.3 ms.
+        run(160, |n| if n >= 50 { 3_300_000 } else { 0 }).unwrap();
+    }
+
+    #[test]
+    fn the_same_step_without_a_stall_fails() {
+        let e = run(0, |n| if n >= 50 { 3_300_000 } else { 0 }).unwrap_err();
+        assert!(e.contains("packets 49 and 50 TOO FAR APART"), "{e}");
+    }
+
+    #[test]
+    fn a_packet_length_off_fails_even_beside_a_stall() {
+        let packet = offset_ns(1) as i64;
+        let e = run(160, |n| if n >= 50 { packet } else { 0 }).unwrap_err();
+        assert!(e.contains("TOO FAR APART"), "{e}");
+    }
+
+    #[test]
+    fn a_wrong_rate_fails() {
+        // Spaced as at 44.1 kHz: each packet 1.9 ms further on.
+        let e = run(0, |n| n as i64 * 1_890_000).unwrap_err();
+        assert!(e.contains("TOO FAR APART"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_or_reordered_packet_fails() {
+        let listener = Listener::default();
+        let pushed: Vec<u64> = (0..PACKETS).map(offset_ns).collect();
+        for n in (0..PACKETS).filter(|&n| n != 7) {
+            hear(&listener, n, offset_ns(n), offset_ns(n) + 1_000_000);
+        }
+        assert!(listener.verdict(&pushed).unwrap_err().contains("93 of 94"));
+
+        let listener = Listener::default();
+        for n in [0, 2, 1].into_iter().chain(3..PACKETS) {
+            hear(&listener, n, offset_ns(n), offset_ns(n) + 1_000_000);
+        }
+        assert!(
+            listener
+                .verdict(&pushed)
+                .unwrap_err()
+                .contains("OUT OF ORDER")
+        );
     }
 }
