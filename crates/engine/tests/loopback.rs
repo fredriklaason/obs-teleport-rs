@@ -199,6 +199,35 @@ fn wait_connected(sender: &Sender, sinks: &[&Recorder]) {
     }
 }
 
+/// Waits until a just-connected receiver's estimate of the sender's clock
+/// is within half a millisecond of the truth: zero, in one process.
+/// `started` is when the receiver started. The estimate starts from the
+/// clock exchange made while connecting, off by up to half its round trip,
+/// which a loaded machine can stall for milliseconds on one leg. It then
+/// moves toward the fastest exchange at 20 ms a second (`proto::clock`), so
+/// this waits for an exchange under 1 ms in the receiver's reports and for
+/// the time that move takes.
+fn wait_clock_settled(sender: &Sender, started: Instant) {
+    let connected = Instant::now();
+    // The first exchange's round trip plus the fastest's, at most: the
+    // first was made while connecting.
+    let round_trips = connected - started + Duration::from_millis(1);
+    let deadline = connected + WAIT;
+    while !sender
+        .receivers()
+        .first()
+        .and_then(|r| r.report)
+        .is_some_and(|r| r.rtt_min_us <= 1_000)
+    {
+        assert!(Instant::now() < deadline, "no clock exchange under 1 ms");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Their estimates differ by at most half of that, and moving half of it
+    // at 20 ms a second takes 25 times as long.
+    let settled = connected + round_trips * 25;
+    std::thread::sleep(settled.saturating_duration_since(Instant::now()));
+}
+
 const MS: u64 = 1_000_000;
 
 /// A flat grey 64×48 I420 frame whose luma encodes `n`.
@@ -229,12 +258,14 @@ fn frames_arrive_in_capture_order_with_their_timestamps() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "order");
     let sink = Arc::new(Recorder::default());
+    let started = Instant::now();
     let receiver = receiver(&discovery, sender.port(), sink.clone());
     wait_connected(&sender, &[&sink]);
+    wait_clock_settled(&sender, started);
 
     // Realistic capture times, from now on; the receiver maps them through
-    // the clock offset, which is within a millisecond of zero in one
-    // process. A fixed time would be in the past once the process is a few
+    // its estimate of the clock offset, now within half a millisecond of
+    // zero. A fixed time would be in the past once the process is a few
     // seconds old, and a receiver behind under load drops late frames.
     let start = engine::clock::now();
     let timestamp = |i: u64| start + i * 16_666_667;
@@ -301,8 +332,10 @@ fn audio_arrives_unchanged() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "audio");
     let sink = Arc::new(Recorder::default());
+    let started = Instant::now();
     let _receiver = receiver(&discovery, sender.port(), sink.clone());
     wait_connected(&sender, &[&sink]);
+    wait_clock_settled(&sender, started);
 
     let left: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
     let right: Vec<f32> = (0..480).map(|i| -(i as f32) / 480.0).collect();
