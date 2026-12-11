@@ -186,13 +186,19 @@ pub trait ViewFilter: Send + Sync + Sized + 'static {
     fn filter(&self) -> SourceRef;
 }
 
-/// Registers `F` as an audio/video filter. Call from `obs_module_load`.
+/// Registers `F` as an effect filter. Call from `obs_module_load`.
+///
+/// Flagged video only: OBS's Filters dialog never lists a filter that
+/// declares audio under Effect Filters, and offers it under Audio/Video
+/// Filters only on sources with audio, so Display Capture and scenes would
+/// have no way to add it. `filter_audio` still gets the parent's audio:
+/// libobs calls it for every filter that has one, whatever its flags.
 pub fn register_view_filter<F: ViewFilter>(id: &'static CStr, name: &'static CStr) {
     let mut info = source_info::<ViewKind<F>>(
         id,
         name,
         sys::OBS_SOURCE_TYPE_FILTER,
-        sys::OBS_SOURCE_VIDEO | sys::OBS_SOURCE_AUDIO | sys::OBS_SOURCE_DO_NOT_DUPLICATE,
+        sys::OBS_SOURCE_VIDEO | sys::OBS_SOURCE_DO_NOT_DUPLICATE,
     );
     info.video_render = Some(view_render::<F>);
     info.video_tick = Some(view_tick::<F>);

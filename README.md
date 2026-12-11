@@ -157,7 +157,8 @@ OBS on the gaming PC must be running for the stream to have a picture.
 - One source: add the "Teleport RS" filter to it, or "Teleport RS (Video)" or
   "Teleport RS (Audio)" for one half. These filters work on async sources
   such as cameras and media.
-- A scene or another sync source: add "Teleport RS (Any Source)".
+- A scene or another sync source, such as Display Capture: add "Teleport RS
+  (Any Source)" under Effect Filters.
 
 Each sender has these settings:
 

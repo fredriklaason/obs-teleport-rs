@@ -328,7 +328,9 @@ for it with a Hello capability, as `VideoPart` is.
 | Any source, sync included | Filter creates an `obs_view` showing its parent source → `obs_view_add2` video → raw callback or encoder | P6 |
 | Extra canvas (vertical) | `obs_canvas_get_video` for a chosen canvas | P6 |
 
-As built in P6: "Teleport RS (Any Source)" is a non-async A/V filter that
+As built in P6: "Teleport RS (Any Source)" is a non-async video filter
+(declaring audio would keep OBS from adding it to sources without audio,
+scenes included; it still gets its parent's audio through `filter_audio`) that
 passes video through and renders its parent in an `obs_view` at the parent's
 size, only while a receiver is connected. It sends JPEG; an encoder on a view
 is left for later. The Tools dialog sends each ticked extra canvas as its own
