@@ -5,6 +5,13 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- Changes to a Teleport RS filter's settings, such as its Stream Name,
+  now apply right away instead of after OBS restarts.
+
+Thanks to [nuttylmao](https://x.com/nuttylmao) for the bug reports.
+
 ## 1.6.1 (2026-12-11)
 
 - "Teleport RS (Any Source)" can now be added to scenes, Windows Display
