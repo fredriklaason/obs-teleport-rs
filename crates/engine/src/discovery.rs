@@ -190,7 +190,7 @@ impl Discovery {
         // would strip them from the new one's first announcement. A
         // receiver then got no event for the new port and could keep
         // listing the old one. Receivers keep one entry per sender id.
-        let instance = format!("{}-{port}", announce.id);
+        let instance = instance_name(&announce.id, port);
         let host = format!("obs-teleport-rs-{}-{port}.local.", short(&announce.id));
         let properties: Vec<(&str, String)> = announce.to_txt();
         let info = match only {
@@ -200,7 +200,7 @@ impl Discovery {
                 .map_err(io::Error::other)?
                 .enable_addr_auto(),
         };
-        // No probing: the instance name is a UUID and a port this sender
+        // No probing: the instance name identifies the sender and a port this sender
         // holds, so no other sender claims it.
         let mut info = info;
         info.set_requires_probe(false);
@@ -301,6 +301,15 @@ fn handle(event: ServiceEvent, peers: &Mutex<Peers>) {
     }
 }
 
+/// DNS labels have 63 bytes. Hash the entire id for extra canvases
+/// (two UUIDs), keeping the full id in TXT and Hello for saved sources.
+fn instance_name(id: &str, port: u16) -> String {
+    if id.len() <= 57 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return format!("{id}-{port}");
+    }
+    format!("rs-{}-{port}", &blake3::hash(id.as_bytes()).to_hex()[..32])
+}
+
 fn short(id: &str) -> String {
     id.chars()
         .filter(char::is_ascii_alphanumeric)
@@ -347,6 +356,15 @@ mod tests {
     use super::*;
     use proto::announce::Auth;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn canvas_labels_fit_dns_and_distinguish_sibling_canvases() {
+        let base = "12345678-1234-1234-1234-123456789012";
+        let a = instance_name(&format!("{base}-{base}"), 65535);
+        assert!(a.len() <= 63);
+        assert_ne!(a, instance_name(&format!("{base}-{base}a"), 65535));
+        assert_eq!(instance_name(base, 42), format!("{base}-42"));
+    }
 
     fn peer(id: &str, port: u16) -> Peer {
         Peer {

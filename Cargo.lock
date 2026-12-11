@@ -413,6 +413,7 @@ dependencies = [
 name = "engine"
 version = "1.6.4"
 dependencies = [
+ "blake3",
  "crossbeam-channel",
  "if-addrs",
  "libc",

@@ -838,6 +838,7 @@ impl<K: Kind> InputSource for Receiver<K> {
         }
         let stream = settings.string(STREAM);
         if let Some(addr) = *lock(&self.sink.connected)
+            && settings.string(MANUAL_ADDRESS).trim().is_empty()
             && !stream.is_empty()
         {
             settings.set_string(REMEMBERED_ID, &stream);

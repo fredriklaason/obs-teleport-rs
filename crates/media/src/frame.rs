@@ -195,6 +195,11 @@ impl OwnedFrame {
         OwnedFrame::default()
     }
 
+    /// Storage kept by this frame, including row padding and reusable capacity.
+    pub fn allocated_bytes(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// Copies `frame` row by row; each plane gets a 32-byte aligned linesize.
     pub fn copy_from(&mut self, frame: &FrameRef<'_>) {
         let format = frame.format();

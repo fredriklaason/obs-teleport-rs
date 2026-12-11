@@ -174,6 +174,31 @@ impl Sender {
         discovery: &Discovery,
         on_receivers: impl Fn(Receivers) + Send + Sync + 'static,
     ) -> io::Result<Sender> {
+        let mut sender = Self::listen(config, on_receivers)?;
+        let shared = &sender.shared;
+        let port = sender.port;
+        let config_bind = shared.config.bind;
+        let announce = Announce {
+            id: shared.config.id.clone(),
+            name: shared.config.name.clone(),
+            protocol: PROTOCOL_VERSION,
+            auth: auth(&shared.config),
+            codecs: vec![shared.config.codec],
+            has_audio: shared.config.audio_tracks != 0,
+            has_video: shared.config.has_video,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        sender.announcer = Some(discovery.announce(&announce, port, config_bind)?);
+        log::info!("sender '{}' listening on port {port}", announce.name);
+        Ok(sender)
+    }
+
+    /// Starts TCP without advertising it. Useful when a relay advertises
+    /// its own endpoints and clients must always go through that relay.
+    pub fn listen(
+        config: SenderConfig,
+        on_receivers: impl Fn(Receivers) + Send + Sync + 'static,
+    ) -> io::Result<Sender> {
         let config = SenderConfig {
             name: crate::util::fit_name(config.name),
             ..config
@@ -224,27 +249,13 @@ impl Sender {
             })?);
         }
 
-        let config_bind = shared.config.bind;
-        let announce = Announce {
-            id: shared.config.id.clone(),
-            name: shared.config.name.clone(),
-            protocol: PROTOCOL_VERSION,
-            auth: auth(&shared.config),
-            codecs: vec![shared.config.codec],
-            has_audio: shared.config.audio_tracks != 0,
-            has_video: shared.config.has_video,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        };
-        let mut sender = Sender {
+        Ok(Sender {
             shared,
             jobs: Some(jobs_tx),
             threads,
             announcer: None,
             port,
-        };
-        sender.announcer = Some(discovery.announce(&announce, port, config_bind)?);
-        log::info!("sender '{}' listening on port {port}", announce.name);
-        Ok(sender)
+        })
     }
 
     /// The TCP port actually bound.

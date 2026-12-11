@@ -67,9 +67,10 @@ const STEP_NS: u64 = 5_000_000;
 const MAX_DELAY_NS: u64 = 1_000_000_000;
 /// Interval assumed while OBS has no video.
 pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
-/// Frames waiting for their tick, at most; more means the source is not
-/// being shown in time anyway, and the oldest go.
-const MAX_QUEUED_FRAMES: usize = 8;
+/// A slow start can require more than eight queued frames when the path
+/// recovers. Bound memory, and preserve the next release under pressure.
+const MAX_QUEUE_BYTES: usize = 192 << 20;
+const MAX_QUEUED_FRAMES: usize = 240;
 
 /// The delay for a connection whose frames arrived up to `late_max` after
 /// capture, with render ticks `interval` apart. A frame plays at a tick at
@@ -139,7 +140,6 @@ pub struct Timing {
     late_max: u64,
     late_second: u64,
     samples: u32,
-    video_seen: bool,
     delay: Option<u64>,
     /// The connection took over from another to the same sender: see
     /// [`Timing::took_over`].
@@ -175,7 +175,6 @@ impl Timing {
     pub fn video(&mut self, now: u64, capture: u64, basis: Basis, interval: u64) -> Option<u64> {
         if self.delay.is_none() {
             let start = *self.start.get_or_insert(now);
-            self.video_seen = true;
             let from = if self.settled {
                 TOOK_OVER_SAMPLE_FROM_NS
             } else {
@@ -231,8 +230,8 @@ impl Timing {
             Basis::Picture if elapsed >= GIVE_UP_NS && self.samples > 0 => {
                 Some(pick_delay(self.late_max, interval))
             }
-            // A sender with no video (an audio filter): play at capture.
-            Basis::Picture if elapsed >= GIVE_UP_NS && !self.video_seen => Some(0),
+            // No usable sample, even if a single frame arrived before sampling.
+            Basis::Picture if elapsed >= GIVE_UP_NS => Some(0),
             Basis::Picture => None,
             Basis::Follow(Some(delay)) => Some(delay),
             Basis::Follow(None) if elapsed >= GIVE_UP_NS => Some(0),
@@ -265,6 +264,7 @@ struct Frame {
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Frame>,
+    bytes: usize,
     /// Emptied frames, refilled by the next pushes.
     spare: Vec<OwnedFrame>,
     /// The tick picked for the latest frame.
@@ -275,15 +275,21 @@ struct Queue {
 }
 
 impl Queue {
+    fn recycle(&mut self, frame: OwnedFrame) {
+        if self.spare.len() < 2 {
+            self.spare.push(frame);
+        }
+    }
+
     /// Takes the newest frame due at `now`: older ones would be replaced
     /// before OBS's next tick anyway.
     fn take_due(&mut self, now: u64) -> Option<Frame> {
         let mut frame = None;
         while self.frames.front().is_some_and(|f| f.release <= now) {
-            if let Some(Frame { frame: old, .. }) =
-                frame.replace(self.frames.pop_front().expect("front"))
-            {
-                self.spare.push(old);
+            let due = self.frames.pop_front().expect("front");
+            self.bytes -= due.frame.allocated_bytes();
+            if let Some(old) = frame.replace(due) {
+                self.recycle(old.frame);
             }
         }
         frame
@@ -351,14 +357,19 @@ impl Pacer {
         if queue.stop {
             return;
         }
+        // Never evict a future head on every push: it could then never
+        // reach its tick. A single oversized frame can still make progress.
+        let bytes = owned.allocated_bytes();
+        if !queue.frames.is_empty()
+            && (queue.frames.len() >= MAX_QUEUED_FRAMES || queue.bytes + bytes > MAX_QUEUE_BYTES)
+        {
+            queue.recycle(owned);
+            return;
+        }
+        queue.bytes += bytes;
         let tick = display_tick(due, ticks, queue.last_tick);
         queue.last_tick = Some(tick);
         let release = release_for(tick, ticks);
-        if queue.frames.len() >= MAX_QUEUED_FRAMES
-            && let Some(old) = queue.frames.pop_front()
-        {
-            queue.spare.push(old.frame);
-        }
         queue.frames.push_back(Frame {
             release,
             timestamp: due,
@@ -376,8 +387,8 @@ impl Pacer {
         let mut queue = lock(&self.shared.queue);
         queue.epoch += 1;
         queue.last_tick = None;
-        let frames: Vec<Frame> = queue.frames.drain(..).collect();
-        queue.spare.extend(frames.into_iter().map(|f| f.frame));
+        queue.bytes = 0;
+        queue.frames.clear();
         drop(queue);
         self.shared.output.clear();
         drop(handing);
@@ -437,7 +448,7 @@ fn run(shared: &Shared) {
             }
         }
         queue = lock(&shared.queue);
-        queue.spare.push(frame.frame);
+        queue.recycle(frame.frame);
         queue.spare.truncate(MAX_QUEUED_FRAMES);
     }
 }
@@ -681,6 +692,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("timed out");
+    }
+
+    #[test]
+    fn one_frame_before_sampling_does_not_mute_a_live_audio_track() {
+        let mut timing = Timing::default();
+        assert_eq!(timing.video(0, 0, Basis::Picture, T), None);
+        assert_eq!(timing.audio(GIVE_UP_NS, Basis::Picture, T), Some(0));
+    }
+
+    #[test]
+    fn a_slow_start_followed_by_fast_delivery_keeps_the_next_frame_due() {
+        use media::{PixelFormat, Plane};
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder.clone());
+        let frame = FrameRef::new(
+            PixelFormat::Y800,
+            1,
+            1,
+            &[Plane {
+                data: &[9],
+                linesize: 1,
+            }],
+        )
+        .unwrap();
+        let delay = pick_delay(180 * MS, T);
+        // Delivery now takes only 5 ms. Eleven more frames can arrive
+        // before the first release, even at 60 fps.
+        for i in 0..12 {
+            *lock(&recorder.now) = i * T + 5 * MS;
+            pacer.video(&frame, i * T + delay, &color(), Transfer::Sdr);
+        }
+        *lock(&recorder.now) = 12 * T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| !lock(&recorder.shown).is_empty());
+        assert_eq!(lock(&recorder.shown)[0].1, delay);
     }
 
     #[test]
