@@ -1321,7 +1321,10 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         use std::time::{Duration, Instant};
 
         const NAME: &str = "  faster frame capture matches OBS's NV12";
+        // Wants FRAMES, but makes do with ENOUGH when OBS lags (a CI
+        // runner without a real GPU renders a few frames a second).
         const FRAMES: usize = 40;
+        const ENOUGH: usize = 20;
         const SETTLE: usize = 10;
         type GetVideoInfo = unsafe extern "C" fn(*mut VideoInfo) -> bool;
         type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
@@ -1545,8 +1548,16 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 discovery.clone(),
             )
             .map(|receiver| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while frames.0.lock().unwrap().hashes.len() < FRAMES && Instant::now() < deadline {
+                let start = Instant::now();
+                loop {
+                    let n = frames.0.lock().unwrap().hashes.len();
+                    let waited = start.elapsed();
+                    if n >= FRAMES
+                        || (n >= ENOUGH && waited >= Duration::from_secs(10))
+                        || waited >= Duration::from_secs(30)
+                    {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 drop(receiver);
@@ -1574,8 +1585,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 ));
             }
             let seen = std::mem::take(&mut *frames.0.lock().unwrap());
-            if seen.hashes.len() < FRAMES {
-                return Err(format!("{what}: {} frames", seen.hashes.len()));
+            if seen.hashes.len() < ENOUGH {
+                return Err(format!("{what}: {} frames in 30 s", seen.hashes.len()));
             }
             Ok(seen)
         };
