@@ -5,15 +5,12 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
-
-- With "Show frames as soon as they arrive", the source's sound no longer
-  makes OBS add 21–42 ms of audio buffering to every source.
-
 ## 1.7.0 (2026-12-11)
 
 - Video keeps playing when a slow start gives way to a fast connection.
   If video stalls during startup, audio can start after 3 seconds.
+- With "Show frames as soon as they arrive", the source's sound no longer
+  makes OBS add 21–42 ms of audio buffering to every source.
 - Extra canvases with long IDs are discoverable. Reconnecting to a saved
   stream skips addresses that now belong to a different sender.
 - Audio tracks release a removed picture source’s delay. Camera sync follows
