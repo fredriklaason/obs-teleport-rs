@@ -1,16 +1,24 @@
 //! Connection status and path changes shown in the source properties.
 
-use engine::Status;
 use engine::netinfo::{Link, Medium};
+use engine::pacer::Playback;
 use engine::proto::Codec;
+use engine::{AudioWanted, Stats, Status};
+use obs::InfoTable;
 
-/// The status line. `track` is the audio track an audio-track source plays
-/// (0..6), with the tracks the sender sends; `None` for the video source.
-pub(super) fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
+/// The current connection. `audio` pairs the requested track with the
+/// sender's available tracks. It can be absent during a receiver swap.
+pub(super) fn describe(
+    status: Option<&Status>,
+    audio: Option<(AudioWanted, u8)>,
+    stats: Option<&Stats>,
+    delay_ms: Option<u64>,
+) -> InfoTable {
+    let mut table = InfoTable::default();
     match status {
-        None => "Not receiving.".into(),
-        Some(Status::Searching) => "Looking for the sender…".into(),
-        Some(Status::Connecting(addr)) => format!("Connecting to {addr}…"),
+        None => table.row("Status", &["Select a stream and click OK to connect."]),
+        Some(Status::Searching) => table.row("Status", &["Looking for the sender…"]),
+        Some(Status::Connecting(addr)) => table.row("Connecting", &[&addr.to_string()]),
         Some(Status::Connected {
             addr,
             link,
@@ -19,72 +27,166 @@ pub(super) fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> Stri
             codec,
             encrypted,
             unwanted_video,
+            sends_video,
             failed_over,
             moved_from,
-            ..
         }) => {
-            let mut how = vec![];
-            if track.is_none() {
-                how.push(codec_name(codec).to_owned());
-            }
-            let moved = match (failed_over, moved_from) {
-                (Some(lost), _) => format!(" {}", failover_text(*lost, *link)),
-                (None, Some(from)) => format!(" {}", moved_up_text(*from, *link)),
-                (None, None) => String::new(),
+            table.row("Receiving", &[sender, &addr.to_string()]);
+            let security = if *encrypted {
+                "Encrypted"
+            } else {
+                "Unencrypted"
             };
-            let link = link.to_string();
-            if !link.is_empty() {
-                how.push(link);
-            }
-            how.push(
-                if *encrypted {
-                    "encrypted"
+            table.row("Network", &[&link.to_string(), security]);
+
+            let audio_only = matches!(audio, Some((AudioWanted::Only(_), _)));
+            if *sends_video && !audio_only {
+                let codec = codec_name(codec);
+                if let Some(s) = stats {
+                    table.row(
+                        "Video",
+                        &[
+                            codec,
+                            &format!("{:.0} fps", s.fps_out),
+                            &format!("{:.0} Mbit/s", s.mbit_per_s),
+                            &format!("{} dropped", s.dropped_frames),
+                        ],
+                    );
                 } else {
-                    "unencrypted"
+                    table.row("Video", &[codec]);
                 }
-                .to_owned(),
+            }
+            if let Some((wanted, available)) = audio {
+                match (wanted, wanted.playing(available)) {
+                    (_, Some(n)) => {
+                        let gaps = match stats {
+                            None => String::new(),
+                            Some(s) if s.audio_packets == 0 => "No audio".into(),
+                            Some(s) if s.audio_gaps == 1 => "1 gap".into(),
+                            Some(s) => format!("{} gaps", s.audio_gaps),
+                        };
+                        table.row("Audio", &[&format!("Track {}", n + 1), &gaps]);
+                    }
+                    (AudioWanted::Only(n), None) => table.row(
+                        "Audio",
+                        &[&format!(
+                            "Track {} unavailable. Enable it on the sender.",
+                            n + 1
+                        )],
+                    ),
+                    (AudioWanted::None, None) => table.row("Audio", &["Off"]),
+                    (AudioWanted::Track(_), None) => table.row("Audio", &["No audio"]),
+                }
+            }
+            let latency = stats.map(|s| format!("{:.1} ms latency", s.latency_p50_ms));
+            let delay = delay_ms.map(|ms| match ms {
+                0 => "Immediate playback".into(),
+                ms => format!("{ms} ms playback delay"),
+            });
+            table.row(
+                "Timing",
+                &[
+                    latency.as_deref().unwrap_or_default(),
+                    delay.as_deref().unwrap_or_default(),
+                ],
             );
-            let how = how.join(", ");
-            let blocked = match blocked_cable {
-                Some(_) => format!(
-                    " {} {}",
-                    engine::receiver::cable_blocked_text(sender),
-                    engine::receiver::BLOCKED_HOW
-                ),
-                None => String::new(),
-            };
-            let Some((track, sent)) = track else {
-                return format!("Receiving '{sender}' from {addr} ({how}).{moved}{blocked}");
-            };
-            let mut text = format!(
-                "Receiving track {} of '{sender}' from {addr} ({how}).{moved}{blocked}",
-                track + 1
-            );
-            if sent & (1 << track) == 0 {
-                text += &format!(
-                    " It does not send track {}; tick it in the sender's Teleport RS settings.",
-                    track + 1
+
+            if let Some(lost) = failed_over {
+                table.row("Route", &[&failover_text(*lost, *link)]);
+            } else if let Some(from) = moved_from {
+                table.row("Route", &[&moved_up_text(*from, *link)]);
+            }
+            if blocked_cable.is_some() {
+                table.row(
+                    "Cable",
+                    &[&format!(
+                        "{} {}",
+                        engine::receiver::cable_blocked_text(sender),
+                        engine::receiver::BLOCKED_HOW
+                    )],
                 );
             }
             if *unwanted_video {
-                text += " Its Teleport RS is older and sends its video here too: update it to save the bandwidth.";
+                table.row("Update", &["Update Teleport RS on the sender to save bandwidth. It still sends video to this audio track."]);
             }
-            text
         }
-        Some(Status::PairingRequired {
-            sender,
-            rejected: false,
-        }) => format!(
-            "'{sender}' needs a pairing code. Enter the code shown in its Teleport RS settings."
-        ),
-        Some(Status::PairingRequired {
-            sender,
-            rejected: true,
-        }) => format!(
-            "'{sender}' rejected the pairing code. Check it against its Teleport RS settings."
-        ),
-        Some(Status::Disconnected(reason)) => format!("Disconnected: {reason}. Retrying."),
+        Some(Status::PairingRequired { sender, rejected }) => {
+            let hint = if *rejected {
+                format!(
+                    "'{sender}' rejected the pairing code. Check it against its Teleport RS settings."
+                )
+            } else {
+                format!(
+                    "'{sender}' needs a pairing code. Enter the code shown in its Teleport RS settings."
+                )
+            };
+            table.row("Pairing", &[&hint]);
+        }
+        Some(Status::Disconnected(reason)) => {
+            table.row("Disconnected", &[&format!("{reason}. Retrying.")])
+        }
     }
+    table
+}
+
+/// Connection counters reset on reconnect. Source counters span reconnects.
+pub(super) fn details(stats: Option<&Stats>, submitted: u64, playback: Playback) -> String {
+    let mut table = InfoTable::default();
+    if let Some(s) = stats {
+        let rtt = s.rtt_ms.map(|ms| format!("{ms:.2} ms RTT"));
+        table.row(
+            "Latency",
+            &[
+                &format!("{:.1} ms median", s.latency_p50_ms),
+                &format!("{:.1} ms p95", s.latency_p95_ms),
+                rtt.as_deref().unwrap_or_default(),
+            ],
+        );
+        let encode = s.encode_ms.map(|ms| format!("{ms:.1} ms sender encode"));
+        table.row(
+            "Transit",
+            &[
+                &format!("{:.1} ms", s.transit_ms),
+                encode.as_deref().unwrap_or_default(),
+            ],
+        );
+        table.row(
+            "Receive",
+            &[
+                &format!("{:.1} ms", s.receive_ms),
+                &format!("{:.1} ms decode", s.decode_ms),
+            ],
+        );
+        table.row(
+            "Frame rate",
+            &[
+                &format!("{:.0} fps in", s.fps_in),
+                &format!("{:.0} fps decoded", s.fps_out),
+            ],
+        );
+        table.row(
+            "Connection",
+            &[
+                &format!("{} frames received", s.received_frames),
+                &format!("{} decoded", s.decoded_frames),
+            ],
+        );
+    }
+    table.row(
+        "Source",
+        &[
+            &format!("{submitted} frames sent to OBS"),
+            &format!("{} paced", playback.queued),
+        ],
+    );
+    table.row(
+        "Pacer",
+        &[
+            &format!("{} waiting", playback.depth),
+            &format!("{} dropped", playback.dropped),
+        ],
+    );
+    table.finish()
 }
 
 /// "Lost the wired path; now on Wi-Fi 866 Mbit/s.": the connection moved
@@ -156,14 +258,96 @@ mod tests {
             medium: Medium::Wired,
             mbps: Some(2500),
         };
-        assert_eq!(
-            describe(Some(&connected(wired, None)), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 2.5 Gbit/s, encrypted)."
+        let text = describe(Some(&connected(wired, None)), None, None, None).finish();
+        for part in [
+            "Studio",
+            "[fe80::1%7]:7000",
+            "JPEG",
+            "wired 2.5 Gbit/s",
+            "Encrypted",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        let audio = describe(
+            Some(&connected(Link::UNKNOWN, None)),
+            Some((AudioWanted::Only(0), 1)),
+            None,
+            Some(40),
+        )
+        .finish();
+        assert!(audio.contains("Track 1") && audio.contains("40 ms playback delay"));
+        assert!(!audio.contains("JPEG") && !audio.contains("fps"));
+    }
+
+    #[test]
+    fn video_shows_the_actual_mix_and_keeps_diagnostics_in_advanced() {
+        let stats = Stats {
+            latency_p50_ms: 20.9,
+            latency_p95_ms: 22.2,
+            transit_ms: 20.7,
+            receive_ms: 0.1,
+            decode_ms: 0.1,
+            encode_ms: Some(0.7),
+            sender_queue_ms: None,
+            rtt_ms: Some(0.03),
+            fps_in: 60.0,
+            fps_out: 60.0,
+            received_frames: 708,
+            decoded_frames: 708,
+            mbit_per_s: 68.0,
+            dropped_frames: 0,
+            audio_packets: 500,
+            audio_gaps: 0,
+        };
+        let status = connected(Link::UNKNOWN, None);
+        let text = describe(
+            Some(&status),
+            Some((AudioWanted::Track(4), 1)),
+            Some(&stats),
+            Some(40),
+        )
+        .finish();
+        for part in [
+            "Track 1",
+            "60 fps",
+            "68 Mbit/s",
+            "20.9 ms latency",
+            "40 ms playback delay",
+            "0 gaps",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        let advanced = details(
+            Some(&stats),
+            647,
+            Playback {
+                queued: 648,
+                depth: 1,
+                dropped: 0,
+            },
         );
-        assert_eq!(
-            describe(Some(&connected(Link::UNKNOWN, None)), Some((0, 1))),
-            "Receiving track 1 of 'Studio' from [fe80::1%7]:7000 (encrypted)."
-        );
+        for part in [
+            "22.2 ms p95",
+            "0.03 ms RTT",
+            "708 frames received",
+            "647 frames sent to OBS",
+            "648 paced",
+            "1 waiting",
+        ] {
+            assert!(!text.contains(part));
+            assert!(advanced.contains(part), "{advanced}");
+        }
+    }
+
+    #[test]
+    fn missing_tracks_and_senders_with_markup_are_readable() {
+        let mut status = connected(Link::UNKNOWN, None);
+        if let Status::Connected { sender, .. } = &mut status {
+            *sender = "A & <B>".into();
+        }
+        let text = describe(Some(&status), Some((AudioWanted::Only(1), 1)), None, None).finish();
+        assert!(text.contains("A &amp; &lt;B&gt;"));
+        assert!(text.contains("Track 2 unavailable"));
     }
 
     #[test]
@@ -180,10 +364,8 @@ mod tests {
         if let Status::Connected { failed_over, .. } = &mut status {
             *failed_over = Some(wired);
         }
-        assert_eq!(
-            describe(Some(&status), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, Wi-Fi 866 Mbit/s, encrypted). Lost the wired path; now on Wi-Fi 866 Mbit/s."
-        );
+        let text = describe(Some(&status), None, None, None).finish();
+        assert!(text.contains("Lost the wired path; now on Wi-Fi 866 Mbit/s."));
         assert_eq!(
             failover_text(Link::UNKNOWN, Link::UNKNOWN),
             "Lost the path it was on; now on another."
@@ -192,10 +374,8 @@ mod tests {
         if let Status::Connected { moved_from, .. } = &mut status {
             *moved_from = Some(wifi);
         }
-        assert_eq!(
-            describe(Some(&status), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 1 Gbit/s, encrypted). Moved from Wi-Fi to wired 1 Gbit/s."
-        );
+        let text = describe(Some(&status), None, None, None).finish();
+        assert!(text.contains("Moved from Wi-Fi to wired 1 Gbit/s."));
     }
 
     #[test]
@@ -207,10 +387,13 @@ mod tests {
         let text = describe(
             Some(&connected(wifi, Some("169.254.3.9:7000".parse().unwrap()))),
             None,
-        );
+            None,
+            None,
+        )
+        .finish();
         assert!(
-            text.ends_with(
-                "(JPEG, Wi-Fi 866 Mbit/s, encrypted). The direct cable to 'Studio' is blocked. On that PC, set the network to Private, or allow OBS Studio through the firewall on public networks."
+            text.contains(
+                "The direct cable to 'Studio' is blocked. On that PC, set the network to Private, or allow OBS Studio through the firewall on public networks."
             ),
             "{text}"
         );

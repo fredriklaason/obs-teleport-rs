@@ -60,6 +60,10 @@ pub struct Properties<S: 'static> {
 
 impl<S: 'static> Properties<S> {
     pub(crate) fn new(instance: &S) -> Self {
+        Self::with_instance(instance)
+    }
+
+    fn with_instance(instance: *const S) -> Self {
         // SAFETY: no preconditions.
         let raw = unsafe { sys::obs_properties_create() };
         let raw = NonNull::new(raw).expect("obs_properties_create returned NULL");
@@ -92,6 +96,34 @@ impl<S: 'static> Properties<S> {
             sys::obs_properties_set_flags(self.raw.as_ptr(), sys::OBS_PROPERTIES_DEFER_UPDATE)
         };
         self
+    }
+
+    /// A native, titled section. OBS still looks up settings by their
+    /// original names and passes the top-level view to callbacks.
+    pub fn add_group(
+        &mut self,
+        name: &CStr,
+        title: &str,
+        build: impl FnOnce(&mut Self),
+    ) -> Property<'_, S> {
+        let mut group = Self::with_instance(self.instance);
+        build(&mut group);
+        let title = cstring(title);
+        // SAFETY: parent and group are distinct, live properties objects.
+        // OBS copies both strings and owns the group only on success.
+        let raw = unsafe {
+            sys::obs_properties_add_group(
+                self.raw.as_ptr(),
+                name.as_ptr(),
+                title.as_ptr(),
+                sys::OBS_GROUP_NORMAL,
+                group.raw.as_ptr(),
+            )
+        };
+        if !raw.is_null() {
+            group.into_raw();
+        }
+        self.property(raw)
     }
 
     pub fn add_bool(&mut self, name: &CStr, description: &str) -> Property<'_, S> {
@@ -514,12 +546,49 @@ unsafe extern "C" fn clicked<S>(
     })
 }
 
+/// Compact rows for a single OBS info label. Keep the labels inside the
+/// wrapping field so they don't widen the whole dialog's label column.
+#[derive(Default)]
+pub struct InfoTable(String);
+
+impl InfoTable {
+    /// All input is plain text, including names supplied by a remote peer.
+    /// Qt interprets markup and enables links in OBS info labels.
+    pub fn row(&mut self, label: &str, values: &[&str]) {
+        let mut values = values.iter().filter(|v| !v.is_empty());
+        let Some(first) = values.next() else { return };
+        self.0
+            .push_str("<tr><td style=\"padding-right:16px; padding-bottom:4px\"><b>");
+        push_html_text(&mut self.0, label);
+        self.0.push_str("</b></td><td>");
+        push_html_text(&mut self.0, first);
+        for value in values {
+            self.0.push_str(" &nbsp;·&nbsp; ");
+            push_html_text(&mut self.0, value);
+        }
+        self.0.push_str("</td></tr>");
+    }
+
+    pub fn finish(self) -> String {
+        format!(
+            "<table cellspacing=\"0\" cellpadding=\"0\">{}</table>",
+            self.0
+        )
+    }
+}
+
 /// `text` as rich text, so Qt word-wraps the tooltip. Qt shows a plain-text
 /// tooltip as one unwrapped line, and a sentence or two of help is wider
 /// than the screen.
 fn wrapping_tooltip(text: &str) -> String {
     let mut html = String::with_capacity(text.len() + 16);
     html.push_str("<qt>");
+    push_html_text(&mut html, text);
+    html.push_str("</qt>");
+    html
+}
+
+fn push_html_text(html: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '&' => html.push_str("&amp;"),
@@ -529,13 +598,22 @@ fn wrapping_tooltip(text: &str) -> String {
             c => html.push(c),
         }
     }
-    html.push_str("</qt>");
-    html
 }
 
 #[cfg(test)]
-mod tooltip_tests {
-    use super::wrapping_tooltip;
+mod tests {
+    use super::{InfoTable, wrapping_tooltip};
+
+    #[test]
+    fn info_rows_escape_peer_text_and_skip_missing_values() {
+        let mut table = InfoTable::default();
+        table.row("Empty", &[""]);
+        table.row("Stream", &["A & <img>", "", "60 fps"]);
+        let html = table.finish();
+        assert!(!html.contains("Empty"));
+        assert!(html.contains("<b>Stream</b>"));
+        assert!(html.contains("A &amp; &lt;img&gt; &nbsp;·&nbsp; 60 fps"));
+    }
 
     #[test]
     fn a_tooltip_is_rich_text_with_its_markup_characters_escaped() {

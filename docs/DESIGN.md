@@ -295,14 +295,14 @@ for it with a Hello capability, as `VideoPart` is.
   the old one stopped: video at or before the last frame handed to the
   sink is left out (JPEG) or decoded and not shown (H.264/HEVC, from a
   keyframe), audio at or before the last packet played is left out, and
-  the picture source keeps the delay it picked. The status line says
+  the picture source keeps the delay it picked. The Connection section says
   "Moved from Wi-Fi to wired 1 Gbit/s." A path only faster on the same
   kind of link is not moved to, so two near-equal paths cannot take
   turns.
 - **Blocked cable.** A candidate that times out (not refused) at a
   link-local address, over a local wired interface that has only
   link-local addresses, is a direct cable the sender's firewall drops:
-  Windows files such a network as public. The status line says so and
+  Windows files such a network as public. The Connection section says so and
   what to change on the sender, whether or not another path connected.
 - **Remembered hosts.** The receiver stores the last-good address per sender `id`
   and tries it alongside what discovery has. Manual `host:port` entries take
@@ -392,7 +392,7 @@ The echo check matches addresses: a receiving source echoes when its
 sender's IP is also an IP the program sender sends audio to, and the
 source plays on one of those tracks (not out of the stream). Receiving a
 third PC's camera with its audio is intended and is not flagged. The Tools
-dialog lists echoing sources; each source's status line says so too.
+dialog lists echoing sources. Each source warns next to its monitoring control.
 
 ### JPEG path
 
@@ -526,7 +526,7 @@ out darker on the receiver.
   nearest capture + the connection's delay. Audio is stamped with the
   same delay and handed to OBS as it arrives, which holds it until then.
   The delay is picked once per connection, 1 s in, from how
-  late frames arrive, in 5 ms steps, and shown in the status line. A
+  late frames arrive, in 5 ms steps, and shown in the Timing row. A
   connection that took over from a quiet one (§5) picks it from 10 frames
   from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
   the one the receiver already had, and the first frame or two of any
@@ -540,7 +540,7 @@ out darker on the receiver.
   `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
   OBS's own buffering anchored on the first frame and grew by a
   frame interval at each late one, so it differed per connection.
-  "Show frames as soon as they arrive" plays at once instead, with no
+  "Show frames immediately" plays at once instead, with no
   delay.
 - **Audio sample count** (`engine::audio_timeline`). OBS plays a source's
   audio sample after sample while its timestamps stay within 70 ms, so a
@@ -576,9 +576,9 @@ out darker on the receiver.
 - **Latency readout.** At the decoder’s handoff to the receiver sink,
   `latency = now - (capture_ts + offset)`. Playback delay and OBS compositing
   are excluded. The stages include sender queue + encode, network + receive
-  queue, decode, and RTT. Shown as an info line in the source properties
-  (updated by its Refresh button: the properties API has no timer) and logged
-  every 60 s, with p50/p95 over that minute. The receiver shows no media until
+  queue, decode, and RTT. The source shows the median in Connection
+  and the breakdown under Show Advanced. Refresh updates both snapshots.
+  The log records p50/p95 every 60 s for that minute. The receiver shows no media until
   the first Pong, so every timestamp handed to OBS is mapped.
   Docs say exactly which interval it covers.
 - **Stats.** Receiver properties separate received and decoded frames per
@@ -610,7 +610,7 @@ out darker on the receiver.
   a minute over macOS loopback showed 2. About 14 KB per hour per side.
 - **Holding the last frame.** When a connection ends, the source keeps its
   last frame on screen instead of going black, and blanks only once
-  `ReceiverConfig::hold` (the "When the Sender Is Gone" setting, 5 s by
+  `ReceiverConfig::hold` (the "On disconnect" setting, 5 s by
   default) has passed with no new frame shown. The hold also covers a
   receiver that has not shown anything yet, so a restarted source lets go
   of a stale picture. A receiver that stops (deleted, or its settings
@@ -646,8 +646,8 @@ out darker on the receiver.
   over a fast link: socket buffers would otherwise hold seconds of video that
   nothing can skip. When the network is the bottleneck, the sender's queue
   limit above drops instead.
-- **Adaptive JPEG quality** (opt-in: the sender setting "Lower Quality When
-  the Network Is Busy", off by default; `SenderConfig::adaptive_quality`,
+- **Adaptive JPEG quality** (opt-in: the sender setting "Lower quality
+  to avoid drops", off by default; `SenderConfig::adaptive_quality`,
   `engine::governor`). One encode serves every receiver, so one governor
   per sender follows the busiest video receiver. The network is busy when
   a receiver's reports show its median transit over its floor by more than

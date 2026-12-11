@@ -100,13 +100,32 @@ fn module() -> MutexGuard<'static, Module> {
     MODULE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The "Help" button at the end of every settings view: opens the README's
+const ADVANCED: &std::ffi::CStr = c"advanced";
+const ADVANCED_GROUP: &std::ffi::CStr = c"advanced-settings";
+
+/// The same disclosure and saved preference in every properties view.
+fn advanced_group<S: 'static>(
+    props: &mut obs::Properties<S>,
+    build: impl FnOnce(&mut obs::Properties<S>),
+) {
+    props
+        .add_bool(ADVANCED, "Show Advanced")
+        .on_modified(|_, props, settings| {
+            if let Some(group) = props.get(ADVANCED_GROUP) {
+                group.set_visible(settings.bool(ADVANCED));
+            }
+            true
+        });
+    props.add_group(ADVANCED_GROUP, "Advanced settings", build);
+}
+
+/// The guide button at the end of every settings view: opens the README's
 /// usage section.
 fn help_link<S: 'static>(props: &mut obs::Properties<S>) {
     props
         .add_link(
             c"help",
-            "Help",
+            "Setup guide",
             "https://github.com/fredriklaason/obs-teleport-rs#use",
         )
         .long_description("Opens the Teleport RS guide in your browser.");

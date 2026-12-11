@@ -40,7 +40,9 @@ pub use guard::guard;
 pub use log::{Level, log};
 pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
 pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
-pub use properties::{InfoKind, Properties, PropertiesView, Property, PropertyView, TextKind};
+pub use properties::{
+    InfoKind, InfoTable, Properties, PropertiesView, Property, PropertyView, TextKind,
+};
 pub use readback::{MainReadback, ReadbackFormat, ReadbackPlane, ReadbackSink};
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{

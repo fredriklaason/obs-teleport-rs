@@ -8,12 +8,12 @@ use engine::media::{OwnedFrame, PixelFormat};
 use engine::proto::Codec;
 use engine::{PairingCode, Sender, SenderConfig};
 use obs::{
-    AudioFrame, ColorParams, DataRef, Filter, FilterKind, InfoKind, Level, Properties,
+    AudioFrame, ColorParams, DataRef, Filter, FilterKind, InfoKind, InfoTable, Level, Properties,
     ReadbackFormat, ReadbackPlane, SourceRef, SourceSignal, TextKind, VideoFrame,
 };
 
-use crate::bridge;
 use crate::lifecycle::Lifecycle;
+use crate::{ADVANCED, bridge};
 
 pub const FILTER_ID: &CStr = c"obs-teleport-rs-filter";
 pub const VIDEO_FILTER_ID: &CStr = c"obs-teleport-rs-video-filter";
@@ -22,12 +22,12 @@ const IDENTIFIER: &CStr = c"identifier";
 pub const QUALITY: &CStr = c"quality";
 const QUALITY_WARNING: &CStr = c"quality-warning";
 pub const ADAPTIVE_QUALITY: &CStr = c"adaptive-quality";
-pub const ADVANCED: &CStr = c"advanced";
 const PORT: &CStr = c"port";
 const INTERFACE: &CStr = c"interface";
 /// Stable sender id, generated once and kept in the settings.
 const SENDER_ID: &CStr = c"sender-id";
-pub const RECEIVERS: &CStr = c"receivers";
+const RECEIVERS: &CStr = c"receivers";
+const ECHO: &CStr = c"echo";
 const SECURITY: &CStr = c"security";
 const PAIRING_CODE: &CStr = c"pairing-code";
 const PAIRED: &str = "paired";
@@ -36,83 +36,110 @@ const OPEN: &str = "open";
 /// JPEG quality above which bandwidth grows a lot for little visible gain.
 const QUALITY_WARN_ABOVE: i64 = 90;
 
-/// Properties shared by the program sender and the filters.
-pub fn sender_properties<S: 'static>(props: &mut Properties<S>) {
-    props
-        .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
-        .long_description(
-            "The name receivers see in their Stream list. Leave blank to use the name people know this computer by: the Mac's name (as AirDrop shows it), or on Windows the device name, with a generated one such as DESKTOP-4F7G2K1 shown as \"<your first name>'s PC\".",
-        );
+/// Stream identity, pairing and current receivers. Refresh only reads the
+/// running sender, leaving any pending edits in the dialog alone.
+pub fn stream_properties<S: 'static>(
+    props: &mut Properties<S>,
+    source: &S,
+    status: fn(&S) -> String,
+    echo: Option<fn() -> String>,
+) {
+    props.add_group(c"stream-settings", "Stream", |props| {
+        props
+            .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
+            .long_description(
+                "Choose a name you'll recognize on the other PC, like Gaming PC or Webcam. Leave blank to use this computer's name.",
+            );
+        props
+            .add_list(SECURITY, "Security")
+            .item("Open — no encryption", OPEN)
+            .item("Paired — encrypted", PAIRED)
+            .long_description(
+                "Open lets anyone on your network connect. On a shared network, choose Paired and give the code only to your receivers.",
+            )
+            .on_modified(|_, props, settings| {
+                let paired = settings.string(SECURITY) != OPEN;
+                if let Some(code) = props.get(PAIRING_CODE) {
+                    code.set_visible(paired);
+                }
+                if paired {
+                    pairing_code(settings);
+                }
+                true
+            });
+        props
+            .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
+            .long_description(
+                "Copy this code to the receiving PC. Keep it off stream. Clearing it creates a new code and disconnects all receivers.",
+            )
+            .on_modified(|_, _, settings| {
+                let before = settings.string(PAIRING_CODE);
+                pairing_code(settings);
+                settings.string(PAIRING_CODE) != before
+            });
+        props.add_info(RECEIVERS, &status(source), InfoKind::Normal);
+        if let Some(echo) = echo {
+            let warning = echo();
+            props.add_info(ECHO, &warning, InfoKind::Warning).visible(!warning.is_empty());
+        }
+        props.add_button(c"refresh", "Refresh status", move |source, props| {
+            if let Some(info) = props.get(RECEIVERS) {
+                info.set_description(&status(source));
+            }
+            if let (Some(echo), Some(info)) = (echo, props.get(ECHO)) {
+                let warning = echo();
+                info.set_description(&warning);
+                info.set_visible(!warning.is_empty());
+            }
+            true
+        });
+    });
+}
+
+pub fn jpeg_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_int_slider(QUALITY, "JPEG Quality", 1, 100, 1)
         .long_description(
-            "Higher is sharper and uses more bandwidth. At 90 (the default), gameplay needs about 300 Mbit/s at 1080p60 and 500 Mbit/s at 1440p60: use wired gigabit Ethernet. 95 at 1440p60 (about 770 Mbit/s) and 4K60 want 2.5 GbE. Lower it for Wi-Fi.",
+            "Start at 90 on wired gigabit Ethernet. Lower it if frames drop or you're on Wi-Fi. Higher values look sharper but use more bandwidth.",
         )
-        .on_modified(|_, props, settings| {
-            let warn = settings.int(QUALITY) > QUALITY_WARN_ABOVE;
-            let Some(warning) = props.get(QUALITY_WARNING) else {
-                return false;
-            };
-            let changed = warning.is_visible() != warn;
-            warning.set_visible(warn);
-            changed
-        });
+        .on_modified(|_, props, settings| show_quality_warning(props, settings));
     props.add_info(
         QUALITY_WARNING,
-        "Quality above 90 costs much more bandwidth for little visible gain.",
+        "Above 90, small improvements in detail use much more bandwidth.",
         InfoKind::Warning,
     );
     props
-        .add_bool(ADAPTIVE_QUALITY, "Lower Quality When the Network Is Busy")
+        .add_bool(ADAPTIVE_QUALITY, "Lower quality to avoid drops")
         .long_description(
-            "Off by default. When on, JPEG Quality is the most the sender uses: when the network cannot keep up, it lowers the quality a few steps at a time (to 70 at the lowest) instead of dropping frames, and raises it again once the network has been clear for 5 seconds. Tools → Teleport RS shows the quality in use.",
+            "Temporarily lower JPEG quality to avoid dropped frames. Quality returns to your setting once the network clears.",
         );
-    props
-        .add_list(SECURITY, "Security")
-        .item("Open: no encryption, for your own network", OPEN)
-        .item("Paired: encrypted, receivers need the code", PAIRED)
-        .long_description(
-            "Open suits a home network you trust: any Teleport RS receiver on it can connect. Paired encrypts the stream and admits only receivers with the pairing code; use it on shared networks such as events, dorms or offices.",
-        )
-        .on_modified(|_, props, settings| {
-            let paired = settings.string(SECURITY) != OPEN;
-            if let Some(code) = props.get(PAIRING_CODE) {
-                code.set_visible(paired);
-            }
-            if paired {
-                pairing_code(settings);
-            }
-            true
-        });
-    props
-        .add_text(PAIRING_CODE, "Pairing Code", TextKind::Default)
-        .long_description(
-            "Enter this code once in each receiver's Pairing Code field. Clear the field for a new code; connected receivers are dropped and need the new one.",
-        )
-        .on_modified(|_, _, settings| {
-            let before = settings.string(PAIRING_CODE);
-            pairing_code(settings);
-            settings.string(PAIRING_CODE) != before
-        });
-    props
-        .add_bool(ADVANCED, "Show Advanced")
-        .on_modified(|_, props, settings| {
-            for name in [PORT, INTERFACE] {
-                if let Some(property) = props.get(name) {
-                    property.set_visible(settings.bool(ADVANCED));
-                }
-            }
-            crate::encoding::show_codec_settings(props, settings);
-            true
-        });
-    props
-        .add_int(PORT, "Port", 0, u16::MAX.into(), 1)
-        .long_description(
-            "TCP port receivers connect to. 0 (the default) picks a free one; receivers find it by themselves. Set a fixed port only for a firewall rule or a Manual Address.",
-        );
-    crate::interface_list(props, INTERFACE, "Network Interface", "All interfaces").long_description(
-        "Send only through this network interface, for example to keep the stream on Ethernet and off Wi-Fi.",
-    );
+}
+
+pub fn show_quality_warning(props: &obs::PropertiesView<'_>, settings: DataRef<'_>) -> bool {
+    let Some(warning) = props.get(QUALITY_WARNING) else {
+        return false;
+    };
+    let jpeg = props.get(QUALITY).is_some_and(|p| p.is_visible());
+    let warn = jpeg && settings.int(QUALITY) > QUALITY_WARN_ABOVE;
+    let changed = warning.is_visible() != warn;
+    warning.set_visible(warn);
+    changed
+}
+
+pub fn advanced_properties<S: 'static>(
+    props: &mut Properties<S>,
+    extra: impl FnOnce(&mut Properties<S>),
+) {
+    crate::advanced_group(props, |props| {
+        props
+            .add_int(PORT, "Port", 0, u16::MAX.into(), 1)
+            .long_description(
+                "Leave at 0 to choose a free TCP port. Set a fixed port if you use Manual Address or a firewall rule.",
+            );
+        crate::interface_list(props, INTERFACE, "Network Interface", "All interfaces")
+            .long_description("Choose a specific connection to send over, such as Ethernet.");
+        extra(props);
+    });
 }
 
 pub fn sender_defaults(settings: DataRef<'_>) {
@@ -245,45 +272,48 @@ impl Slot {
         Slot(RwLock::new(None))
     }
 
-    /// Who is connected, as one line per receiver.
-    pub fn receivers_text(&self) -> String {
+    /// One block per stream, including receivers that only take audio.
+    pub fn add_receivers(&self, table: &mut InfoTable) {
         let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let Some((config, sender)) = guard.as_ref() else {
-            return "Not sending.".into();
+            table.row("Status", &["Not sending"]);
+            return;
         };
         let receivers = sender.receivers();
+        table.row(
+            "Sending",
+            &[&config.name, &format!("Port {}", sender.port())],
+        );
         if receivers.is_empty() {
-            return format!(
-                "Sending '{}' on port {}. No receivers.",
-                config.name,
-                sender.port()
-            );
+            table.row("Status", &["Waiting for a receiver"]);
+            return;
         }
-        let mut text = format!("Sending '{}' on port {} to:", config.name, sender.port());
         for r in receivers {
-            text += &if r.video {
-                format!(
-                    "\n{} ({}): {} ms queued, {} dropped",
-                    r.name, r.addr, r.queued_ms, r.dropped_frames
-                )
+            table.row("Receiver", &[&r.name, &r.addr.to_string()]);
+            let video = if r.video {
+                format!("{} dropped", r.dropped_frames)
             } else {
-                format!(
-                    "\n{} ({}): audio only, {} ms queued",
-                    r.name, r.addr, r.queued_ms
-                )
+                "Audio only".into()
             };
-            if let Some(link) = r.link_text() {
-                text += &format!(", {link}");
-            }
+            table.row(
+                "",
+                &[
+                    &format!("{} ms queued", r.queued_ms),
+                    &video,
+                    &r.link_text().unwrap_or_default(),
+                ],
+            );
         }
         let quality = sender.quality();
         if config.adaptive_quality && config.codec == Codec::Jpeg && quality < config.quality {
-            text += &format!(
-                "\nJPEG quality {quality} of {}: lowered while the network is busy.",
-                config.quality
+            table.row(
+                "JPEG quality",
+                &[&format!(
+                    "{quality} of {} while the network is busy",
+                    config.quality
+                )],
             );
         }
-        text
     }
 
     /// (receiver address, audio tracks sent to it) for every receiver that
@@ -436,13 +466,13 @@ impl FilterSender {
         &self.slot
     }
 
-    /// Who is connected, as one line per receiver.
     pub fn receivers_text(&self) -> String {
-        if lock(&self.wanted).shown {
-            self.slot.receivers_text()
-        } else {
-            "Not sending while this filter is hidden.".into()
+        if !lock(&self.wanted).shown {
+            return "Not sending while this filter is hidden.".into();
         }
+        let mut table = InfoTable::default();
+        self.slot.add_receivers(&mut table);
+        table.finish()
     }
 }
 
@@ -598,8 +628,11 @@ impl Filter for SenderFilter {
     fn properties(&self, props: &mut Properties<Self>) {
         // Not `defer_update`: OBS's Filters dialog never applies a deferred
         // filter's settings, only saves them for the next start.
-        props.add_info(RECEIVERS, &self.sender.receivers_text(), InfoKind::Normal);
-        sender_properties(props);
+        stream_properties(props, self, |s| s.sender.receivers_text(), None);
+        if self.kind.has_video() {
+            props.add_group(c"video-settings", "Video", jpeg_properties);
+        }
+        advanced_properties(props, |_| {});
         crate::help_link(props);
     }
 
