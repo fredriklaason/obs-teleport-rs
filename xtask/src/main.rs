@@ -3054,14 +3054,19 @@ unsafe fn run_smoke(
             let total: Vec<f64> = (0..FRAMES)
                 .filter_map(|i| first[i].map(|(_, now)| ms(now as i64 - pushed[i] as i64)))
                 .collect();
-            // When each frame's sound starts in OBS's mix.
+            // When each frame's sound starts in OBS's mix. OBS rounds a
+            // source's place down to a sample of its mix (`mix_audio` in
+            // libobs), so sound played at its timestamp starts up to a
+            // sample (21 µs) before it; counted from its push only, all of
+            // it went unheard. A push counts from a millisecond before.
+            const EARLY_NS: u64 = 1_000_000;
             let mut sound = vec![None; FRAMES];
             for &(at, v) in &heard.lock().unwrap().1 {
                 if let Some(k) = audio_decode(v)
                     && let Some(i) = (0..FRAMES)
                         .rev()
-                        .find(|&i| i % LEVELS == k && pushed[i] <= at)
-                        .filter(|&i| at - pushed[i] < 600_000_000)
+                        .find(|&i| i % LEVELS == k && pushed[i] <= at + EARLY_NS)
+                        .filter(|&i| at + EARLY_NS - pushed[i] < 600_000_000)
                 {
                     sound[i].get_or_insert(at);
                 }
