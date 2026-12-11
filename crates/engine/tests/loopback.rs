@@ -1833,7 +1833,11 @@ fn a_receiver_shows_frames_in_parts_and_drops_one_missing_its_last_part() {
         );
     }
     send_parts(&mut stream, engine::clock::now(), &frame_parts(120));
-    std::thread::sleep(Duration::from_millis(20));
+    // The next frame goes once this one is shown. Sent while this one
+    // still decodes, as on a loaded machine, it can finish first, or find
+    // this one late (stamped before its encode) and have it given up:
+    // either way this one is rightly not shown.
+    sink.wait_for("the first frame", |e| !Recorder::videos(e).is_empty());
     send_parts(&mut stream, engine::clock::now(), &frame_parts(180));
 
     let events = sink.wait_for("two frames", |e| Recorder::videos(e).len() >= 2);
