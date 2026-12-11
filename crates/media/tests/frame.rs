@@ -93,3 +93,55 @@ fn a_packed_frame_filled_in_place_matches_one_copied_in() {
     assert!(filled.packed_mut(PixelFormat::Nv12, 33, 17).is_none());
     assert!(filled.packed_mut(PixelFormat::Bgra, 0, 17).is_none());
 }
+
+#[test]
+fn a_planar_frame_filled_in_place_matches_one_copied_in() {
+    use media::format::{plane_count, plane_rows, row_bytes};
+    for format in [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Bgra] {
+        let (w, h) = (34u32, 18u32);
+        let source = gradient(format, w, h, 5);
+        let source = source.frame();
+        let mut copied = OwnedFrame::new();
+        copied.copy_from(&source);
+
+        let mut filled = OwnedFrame::new();
+        let planes = filled.planes_mut(format, w, h).unwrap();
+        for (index, (data, linesize)) in planes.into_iter().enumerate() {
+            if index >= plane_count(format) {
+                assert!(data.is_empty(), "{format:?} plane {index}");
+                continue;
+            }
+            let (row, rows) = (row_bytes(format, w, index), plane_rows(format, h, index));
+            assert!(
+                linesize % 32 == 0 && linesize >= row,
+                "{format:?} plane {index}"
+            );
+            assert!(data.len() >= linesize * rows, "{format:?} plane {index}");
+            let src = source.planes()[index];
+            for y in 0..rows {
+                data[y * linesize..][..row].copy_from_slice(&src.data[y * src.linesize..][..row]);
+            }
+        }
+        let (a, b) = (
+            copied.as_frame_ref().unwrap(),
+            filled.as_frame_ref().unwrap(),
+        );
+        assert_eq!((b.format(), b.width(), b.height()), (format, w, h));
+        for index in 0..plane_count(format) {
+            let (pa, pb) = (a.planes()[index], b.planes()[index]);
+            let row = row_bytes(format, w, index);
+            for y in 0..plane_rows(format, h, index) {
+                assert_eq!(
+                    &pa.data[y * pa.linesize..][..row],
+                    &pb.data[y * pb.linesize..][..row],
+                    "{format:?} plane {index} row {y}"
+                );
+            }
+        }
+    }
+    assert!(
+        OwnedFrame::new()
+            .planes_mut(PixelFormat::Nv12, 0, 18)
+            .is_none()
+    );
+}

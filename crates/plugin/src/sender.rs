@@ -5,11 +5,11 @@ use std::ffi::CStr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use engine::media::{OwnedFrame, PixelFormat};
-use engine::proto::{Codec, ColorInfo};
+use engine::proto::Codec;
 use engine::{PairingCode, Sender, SenderConfig};
 use obs::{
-    AudioFrame, DataRef, Filter, FilterKind, InfoKind, Level, Properties, SourceRef, TextKind,
-    VideoFrame,
+    AudioFrame, ColorParams, DataRef, Filter, FilterKind, InfoKind, Level, Properties,
+    ReadbackFormat, ReadbackPlane, SourceRef, TextKind, VideoFrame,
 };
 
 use crate::bridge;
@@ -369,12 +369,12 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
     }
 }
 
-/// Faster Frame Capture's sink: each frame is read back from the canvas
-/// (packed BGRX) straight into `frame`, which the sender then takes without
-/// copying it again; its JPEG is made with `color`'s matrix (JFIF's).
+/// Faster Frame Capture's sink: each frame is read back (NV12 converted on
+/// the GPU, or the canvas as packed BGRX) straight into `frame`, which the
+/// sender then takes without copying it again, stamped with the colour the
+/// readback reports.
 pub struct ReadbackPush<F> {
     frame: OwnedFrame,
-    color: ColorInfo,
     /// Runs its argument with the sender, if one runs.
     with_sender: F,
 }
@@ -383,10 +383,9 @@ impl<F> ReadbackPush<F>
 where
     F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
 {
-    pub fn new(color: ColorInfo, with_sender: F) -> Self {
+    pub fn new(with_sender: F) -> Self {
         ReadbackPush {
             frame: OwnedFrame::new(),
-            color,
             with_sender,
         }
     }
@@ -396,17 +395,34 @@ impl<F> obs::ReadbackSink for ReadbackPush<F>
 where
     F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
 {
-    fn buffer(&mut self, width: u32, height: u32) -> Option<(&mut [u8], usize)> {
-        self.frame.packed_mut(PixelFormat::BgrxJfif, width, height)
+    fn buffer(
+        &mut self,
+        format: ReadbackFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<[ReadbackPlane<'_>; 2]> {
+        let format = match format {
+            ReadbackFormat::Nv12 => PixelFormat::Nv12,
+            ReadbackFormat::Bgrx => PixelFormat::BgrxJfif,
+        };
+        let [(first, first_linesize), (second, second_linesize), ..] =
+            self.frame.planes_mut(format, width, height)?;
+        Some([
+            ReadbackPlane {
+                data: first,
+                linesize: first_linesize,
+            },
+            ReadbackPlane {
+                data: second,
+                linesize: second_linesize,
+            },
+        ])
     }
 
-    fn filled(&mut self, timestamp: u64) {
-        let ReadbackPush {
-            frame,
-            color,
-            with_sender,
-        } = self;
-        with_sender(&mut |sender| sender.push_owned_video(frame, timestamp, color));
+    fn filled(&mut self, timestamp: u64, color: &ColorParams) {
+        let ReadbackPush { frame, with_sender } = self;
+        let color = bridge::color_info(color);
+        with_sender(&mut |sender| sender.push_owned_video(frame, timestamp, &color));
     }
 }
 

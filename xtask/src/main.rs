@@ -1235,6 +1235,407 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         ))
     }
 
+    /// Faster Frame Capture against OBS's own NV12: with a still test
+    /// picture on the program, the program is sent as JPEG at quality 100
+    /// through OBS's raw output, then with Faster Frame Capture, unscaled
+    /// and scaled with each of OBS's scale filters. Each pair must decode to
+    /// the same pixels: the readback scaled and converted exactly as OBS
+    /// does for its raw output.
+    ///
+    /// # Safety
+    /// As [`program_fast_capture`]; OBS's video is reset to other output
+    /// sizes and back.
+    #[cfg(target_os = "macos")]
+    unsafe fn fast_capture_matches(api: &Api, lib: &libloading::Library) -> Result<String, String> {
+        use engine::media::{FrameRef, PixelFormat, Plane};
+        use engine::proto::{Codec, ColorInfo, Transfer};
+        use engine::{
+            AudioFrame, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig, Status, Target,
+        };
+        use std::hash::{DefaultHasher, Hasher};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "  faster frame capture matches OBS's NV12";
+        const FRAMES: usize = 40;
+        const SETTLE: usize = 10;
+        type GetVideoInfo = unsafe extern "C" fn(*mut VideoInfo) -> bool;
+        type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
+        // SAFETY: the symbols' signatures in the OBS 32 headers.
+        let (reset_video, get_video_info, set_output_source): (
+            ResetVideo,
+            GetVideoInfo,
+            SetOutputSource,
+        ) = unsafe {
+            (
+                func(lib, b"obs_reset_video")?,
+                func(lib, b"obs_get_video_info")?,
+                func(lib, b"obs_set_output_source")?,
+            )
+        };
+        // SAFETY: an all-zero `obs_video_info` is valid to be written over.
+        let mut original: VideoInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: `original` is a valid out-pointer.
+        if !unsafe { get_video_info(&mut original) } {
+            return Ok(format!("{NAME}: skipped, OBS has no video"));
+        }
+        let (w, h) = (original.base_width as usize, original.base_height as usize);
+
+        // The picture: ramps, edges at every phase and fine checks in luma,
+        // and chroma that changes along both axes, so a filter, a matrix or
+        // chroma siting that differs from OBS's shows.
+        let luma: Vec<u8> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let v = if y < h / 2 {
+                        x * 219 / (w - 1)
+                    } else if x < w / 2 {
+                        let cell = x / (w / 8) + 1;
+                        if (x / cell + y / cell) % 2 == 0 {
+                            30
+                        } else {
+                            200
+                        }
+                    } else {
+                        (x * x + y * y * 3) / 97 % 219
+                    };
+                    16 + v as u8
+                })
+            })
+            .collect();
+        let (cw, ch) = (w / 2, h / 2);
+        let cb: Vec<u8> = (0..ch)
+            .flat_map(|y| (0..cw).map(move |x| (16 + (y * 224 / ch + x / 7 % 3 * 20) % 225) as u8))
+            .collect();
+        let cr: Vec<u8> = (0..ch)
+            .flat_map(|y| {
+                (0..cw).map(move |x| (16 + (x * 224 / cw + (x + y) % 11 * 9) % 225) as u8)
+            })
+            .collect();
+        let color = ColorInfo {
+            matrix: [
+                1.164_384, 0.0, 1.792_741, -0.972_945, 1.164_384, -0.213_249, -0.532_909,
+                0.301_483, 1.164_384, 2.112_402, 0.0, -1.133_402, 0.0, 0.0, 0.0, 1.0,
+            ],
+            range_min: [16.0 / 255.0; 3],
+            range_max: [235.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0],
+            full_range: false,
+        };
+        let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        let picture = Sender::start(
+            SenderConfig {
+                id: "smoke-picture".into(),
+                name: "smoke picture".into(),
+                port: 0,
+                bind: None,
+                pairing: None,
+                codec: Codec::Jpeg,
+                quality: 95,
+                adaptive_quality: false,
+                has_video: true,
+                audio_tracks: 0,
+            },
+            &discovery,
+            |_| {},
+        )
+        .map_err(|e| format!("{NAME}: picture sender: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let address = CString::new(format!("127.0.0.1:{}", picture.port())).expect("no NUL");
+        let pusher = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let planes = [
+                    Plane {
+                        data: &luma,
+                        linesize: w,
+                    },
+                    Plane {
+                        data: &cb,
+                        linesize: cw,
+                    },
+                    Plane {
+                        data: &cr,
+                        linesize: cw,
+                    },
+                ];
+                let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
+                    .expect("valid frame");
+                while !stop.load(Ordering::Relaxed) {
+                    picture.push_video(&frame, engine::clock::now(), &color);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            })
+        };
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let source = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_string)(settings, c"manual-address".as_ptr(), address.as_ptr());
+            (api.data_set_bool)(settings, c"unbuffered".as_ptr(), true);
+            let source = (api.create_private)(
+                c"obs-teleport-rs-source".as_ptr(),
+                c"smoke picture receiver".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            set_output_source(0, source);
+            source
+        };
+
+        /// Each frame's planes hashed, and the first measured frame's
+        /// planes kept to say how a pair differs.
+        #[derive(Default)]
+        struct Seen {
+            hashes: Vec<u64>,
+            size: (u32, u32),
+            format: Option<PixelFormat>,
+            kept: Option<[Vec<u8>; 3]>,
+        }
+        #[derive(Default)]
+        struct Frames(Mutex<Seen>);
+        impl FrameSink for Frames {
+            fn video(&self, frame: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                let (fw, fh) = (frame.width() as usize, frame.height() as usize);
+                let rows = |i: usize| {
+                    let (row, n) = if i == 0 {
+                        (fw, fh)
+                    } else {
+                        (fw.div_ceil(2), fh.div_ceil(2))
+                    };
+                    let plane = frame.planes()[i];
+                    (0..n)
+                        .flat_map(|y| &plane.data[y * plane.linesize..y * plane.linesize + row])
+                        .copied()
+                        .collect::<Vec<u8>>()
+                };
+                let mut seen = self.0.lock().unwrap();
+                seen.size = (frame.width(), frame.height());
+                seen.format = Some(frame.format());
+                if frame.format() != PixelFormat::I420 {
+                    seen.hashes.push(0);
+                    return;
+                }
+                let planes = [rows(0), rows(1), rows(2)];
+                let mut hasher = DefaultHasher::new();
+                for plane in &planes {
+                    hasher.write(plane);
+                }
+                seen.hashes.push(hasher.finish());
+                if seen.hashes.len() == SETTLE + 1 {
+                    seen.kept = Some(planes);
+                }
+            }
+            fn audio(&self, _: &AudioFrame<'_>) {}
+            fn clear(&self) {}
+            fn status(&self, _: &Status) {}
+        }
+
+        // Sends the program once, raw or read back, and returns what the
+        // receiver decoded after it settled.
+        let send = |fast: bool| -> Result<Seen, String> {
+            let what = if fast {
+                "faster frame capture"
+            } else {
+                "OBS's raw output"
+            };
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .and_then(|l| l.local_addr())
+                .map_err(|e| format!("no free port: {e}"))?
+                .port();
+            let from = obslog::len();
+            // SAFETY: as above.
+            let (program, settings) = unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_bool)(settings, c"enabled".as_ptr(), true);
+                (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+                (api.data_set_bool)(settings, c"track-1".as_ptr(), false);
+                (api.data_set_int)(settings, c"quality".as_ptr(), 100);
+                (api.data_set_bool)(settings, c"adaptive-quality".as_ptr(), false);
+                (api.data_set_bool)(settings, c"fast-capture".as_ptr(), fast);
+                (api.data_set_int)(settings, c"fast-capture-after-ms".as_ptr(), 2);
+                let program = (api.create_private)(
+                    c"obs-teleport-rs-settings".as_ptr(),
+                    c"smoke fast capture match".as_ptr(),
+                    settings,
+                );
+                if program.is_null() {
+                    (api.data_release)(settings);
+                    return Err("could not create the program settings source".into());
+                }
+                (api.source_update)(program, settings);
+                (program, settings)
+            };
+            let frames = Arc::new(Frames::default());
+            let received = Receiver::start(
+                ReceiverConfig {
+                    id: "smoke-fast-capture-match".into(),
+                    name: "smoke fast capture match".into(),
+                    target: Target::Manual(format!("127.0.0.1:{port}")),
+                    bind: None,
+                    pairing: None,
+                    video: true,
+                    audio: engine::AudioWanted::None,
+                    hold: Duration::ZERO,
+                },
+                frames.clone(),
+                discovery.clone(),
+            )
+            .map(|receiver| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while frames.0.lock().unwrap().hashes.len() < FRAMES && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(receiver);
+            })
+            .map_err(|e| format!("{what}: receiver: {e}"));
+            // SAFETY: as above; turning the sender off stops the capture.
+            unsafe {
+                (api.data_set_bool)(settings, c"enabled".as_ptr(), false);
+                (api.source_update)(program, settings);
+                (api.data_release)(settings);
+                (api.source_release)(program);
+            }
+            received?;
+            if fast
+                && !obslog::since(from)
+                    .iter()
+                    .any(|(_, l)| l.contains("faster frame capture on (NV12"))
+            {
+                return Err(format!(
+                    "{what} did not say it converts to NV12 on the GPU: {:?}",
+                    obslog::since(from)
+                        .iter()
+                        .filter(|(_, l)| l.contains("faster frame capture"))
+                        .collect::<Vec<_>>()
+                ));
+            }
+            let seen = std::mem::take(&mut *frames.0.lock().unwrap());
+            if seen.hashes.len() < FRAMES {
+                return Err(format!("{what}: {} frames", seen.hashes.len()));
+            }
+            Ok(seen)
+        };
+
+        // (output size, scale filter, what OBS scales with there).
+        let cases: [((u32, u32), c_int, &str); 6] = [
+            ((original.base_width, original.base_height), 2, "unscaled"),
+            ((1280, 720), 2, "bicubic"),
+            ((1280, 720), 3, "bilinear"),
+            ((1280, 720), 4, "lanczos"),
+            ((1280, 720), 5, "area"),
+            ((640, 360), 2, "bilinear low resolution"),
+        ];
+        let mut checked = Vec::new();
+        let mut result = Ok(());
+        for ((ow, oh), scale_type, label) in cases {
+            let mut video = VideoInfo {
+                output_width: ow,
+                output_height: oh,
+                scale_type,
+                ..original
+            };
+            // SAFETY: `video` is valid and outlives the call; nothing is
+            // output, so OBS can reset.
+            let reset = unsafe { reset_video(&mut video) };
+            if reset != 0 {
+                result = Err(format!(
+                    "{NAME}: obs_reset_video to {ow}x{oh} returned {reset}"
+                ));
+                break;
+            }
+            // The picture source shows its next frame on the new canvas.
+            std::thread::sleep(Duration::from_millis(500));
+            let pair = send(false).and_then(|raw| send(true).map(|fast| (raw, fast)));
+            let (raw, fast) = match pair {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(format!("{NAME}, {ow}x{oh} {label}: {e}"));
+                    break;
+                }
+            };
+            let mut failed = None;
+            for (what, seen) in [("OBS's raw output", &raw), ("faster frame capture", &fast)] {
+                if seen.size != (ow, oh) || seen.format != Some(PixelFormat::I420) {
+                    failed = Some(format!(
+                        "{what} sent {}x{} {:?}, expected {ow}x{oh} I420",
+                        seen.size.0, seen.size.1, seen.format
+                    ));
+                } else if seen.hashes[SETTLE..]
+                    .iter()
+                    .any(|&x| x != seen.hashes[SETTLE])
+                {
+                    failed = Some(format!(
+                        "the picture was not still through {what}: {} different frames",
+                        seen.hashes[SETTLE..]
+                            .iter()
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                    ));
+                }
+            }
+            // A blank canvas would match trivially: the picture must be
+            // there, luma from dark to bright and chroma off grey.
+            if failed.is_none() {
+                let Some([y, cb, _]) = &raw.kept else {
+                    unreachable!("kept with the hash");
+                };
+                let (lo, hi) = (y.iter().min().copied(), y.iter().max().copied());
+                let coloured = cb.iter().filter(|&&c| c.abs_diff(128) > 20).count();
+                if lo.zip(hi).is_none_or(|(lo, hi)| hi - lo < 150) || coloured < cb.len() / 4 {
+                    failed = Some(format!(
+                        "the test picture is not on the canvas: luma {lo:?}..{hi:?}, {coloured} of {} chroma samples coloured",
+                        cb.len()
+                    ));
+                }
+            }
+            if failed.is_none() && raw.hashes[SETTLE] != fast.hashes[SETTLE] {
+                let (Some(a), Some(b)) = (&raw.kept, &fast.kept) else {
+                    unreachable!("kept with the hash");
+                };
+                let differ: Vec<String> = ["Y", "Cb", "Cr"]
+                    .iter()
+                    .zip(a.iter().zip(b))
+                    .map(|(name, (a, b))| {
+                        let (n, max) = a.iter().zip(b).fold((0, 0), |(n, max), (x, y)| {
+                            let d = x.abs_diff(*y);
+                            (n + usize::from(d > 0), max.max(d))
+                        });
+                        format!("{name} {n} of {} differ, by up to {max}", a.len())
+                    })
+                    .collect();
+                failed = Some(format!(
+                    "decoded differently from OBS's raw output: {}",
+                    differ.join(", ")
+                ));
+            }
+            if let Some(why) = failed {
+                result = Err(format!("{NAME}, {ow}x{oh} {label}: {why}"));
+                break;
+            }
+            checked.push(format!("{ow}x{oh} {label}"));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = pusher.join();
+        // SAFETY: as above; the source is ours to release.
+        unsafe {
+            set_output_source(0, std::ptr::null_mut());
+            (api.source_release)(source);
+        }
+        let mut video = VideoInfo { ..original };
+        // SAFETY: as above.
+        let reset = unsafe { reset_video(&mut video) };
+        result?;
+        if reset != 0 {
+            return Err(format!("{NAME}: obs_reset_video back returned {reset}"));
+        }
+        Ok(format!(
+            "{NAME}: decoded the same as OBS's raw output at quality 100, {}",
+            checked.join(", ")
+        ))
+    }
+
     /// The echo check and the Play Only on This PC box. An audio-track
     /// source receives from a tone sender on 127.0.0.1 while the program
     /// sender sends track 1 to a receiver on 127.0.0.1: the source's audio
@@ -3302,6 +3703,18 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     #[cfg(not(target_os = "macos"))]
                     {
                         Ok(String::from("  faster frame capture: macOS only"))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        fast_capture_matches(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from(
+                            "  faster frame capture matches OBS's NV12: macOS only",
+                        ))
                     }
                 }))
                 .chain(std::iter::once_with(|| {

@@ -248,6 +248,43 @@ impl OwnedFrame {
         Some((buf, linesize))
     }
 
+    /// Shapes this frame as `width`×`height` of `format` and returns each of
+    /// its planes with their linesize, for the caller to fill in place of
+    /// [`copy_from`](Self::copy_from), keeping the allocation as it does;
+    /// planes the format does not have are empty. Each plane's linesize is
+    /// its row size rounded up to 32 bytes. `None` for a size
+    /// [`FrameRef::new`] rejects.
+    pub fn planes_mut(
+        &mut self,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<[(&mut [u8], usize); MAX_PLANES]> {
+        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+            return None;
+        }
+        let count = format::plane_count(format);
+        let mut layout = [PlaneLayout::default(); MAX_PLANES];
+        let mut total = 0;
+        for (index, slot) in layout.iter_mut().enumerate().take(count) {
+            let linesize = format::row_bytes(format, width, index).next_multiple_of(OWNED_ALIGN);
+            *slot = PlaneLayout {
+                offset: total,
+                linesize,
+            };
+            total += linesize * format::plane_rows(format, height, index);
+        }
+        let mut rest = self.prepare(format, width, height, layout, total);
+        let mut planes: [(&mut [u8], usize); MAX_PLANES] = Default::default();
+        for (index, (plane, slot)) in planes.iter_mut().zip(layout).enumerate().take(count) {
+            let len = slot.linesize * format::plane_rows(format, height, index);
+            let (this, tail) = std::mem::take(&mut rest).split_at_mut(len);
+            *plane = (this, slot.linesize);
+            rest = tail;
+        }
+        Some(planes)
+    }
+
     /// Sets the shape and plane layout and returns the whole buffer, at least
     /// `len` bytes and large enough for every plane's rows.
     pub(crate) fn prepare(

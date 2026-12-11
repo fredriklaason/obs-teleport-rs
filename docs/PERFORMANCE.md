@@ -343,14 +343,17 @@ back instead of starting OBS's raw output (`obs::MainReadback`):
   default) after staging, copies the frame out under the graphics context,
   leaves it, and pushes the copy stamped with its tick, as OBS stamps a
   raw output's frame.
-- JPEG codes these frames as YCbCr 4:2:0 with JFIF's matrix (BT.601, full
-  range), not as RGB 4:4:4 like other packed RGB frames, so they cost the
-  same on the wire as OBS's own NV12 output; the sender states that
-  matrix with them, so receivers convert back to the same RGB.
-- It falls back to the raw output, logging why, when the output is scaled
-  from the canvas or the canvas is not 8-bit. If the canvas size changes
-  while it runs (OBS allows a video reset, as no output is active), it
-  reads back the new size.
+- Before staging, the callback scales the canvas to the output size when
+  the output is scaled, with OBS's scale filter, and converts it to NV12
+  with OBS's own `format_conversion.effect`, the passes and parameters
+  libobs uses for its raw output. So the frames are what OBS's raw NV12
+  output would carry for the same tick, stamped with OBS's output colour
+  (see "NV12 from the GPU" below). If that effect cannot be loaded, the
+  canvas is read back as BGRX instead, coded as YCbCr 4:2:0 with JFIF's
+  matrix (BT.601, full range), which works only unscaled.
+- It falls back to the raw output, logging why, when the canvas is not
+  8-bit. If the canvas or output size changes while it runs (OBS allows a
+  video reset, as no output is active), it reads back the new size.
 - Once a minute, and when it stops, it logs one line: frames read back,
   tick → frame in memory, waiting for and holding the graphics context,
   the time it adds to OBS's render, skipped ticks, failed maps, and OBS's
@@ -396,6 +399,45 @@ CPU. The smoke's tick → decoded spread (6.2-7.8 ms p50 over seven runs)
 is wider than the 1080p saving, so one run cannot show it: after the
 change it measured 6.7 / 7.5 ms p50 / p95 (8.2-8.9 ms p95 before), the
 graphics context held 0.2 / 0.3 ms (max 1.3), 0 lagged frames.
+
+**NV12 from the GPU** (2026-12-11). The readback read the canvas back as
+BGRA, 8.3 MB a frame at 1080p, and the JPEG encoder converted it to
+YCbCr on the CPU; it also could not work with a scaled output. Now the
+rendered callback scales and converts the canvas on the GPU as libobs
+does for its raw output (`render_output_texture` and
+`render_convert_texture` in `obs-video.c`): OBS's scale effect for its
+scale filter into a texture of the output size, then the `NV12_Y` and
+`NV12_UV` techniques of OBS's `format_conversion.effect`, loaded once,
+with the colour vectors libobs derives from the output's colour space and
+range (`set_video_matrix` in `obs.c`). It stages an R8 and an R8G8
+texture, 3.1 MB at 1080p, and restores OBS's render target, viewport,
+projection, blend and sRGB state after.
+
+- **The same pixels as OBS's raw output.** `cargo xtask smoke` puts a
+  still test picture (ramps, edges, fine checks, chroma that changes in
+  both directions) on the program and sends it as JPEG at quality 100,
+  through OBS's raw NV12 output and then with Faster Frame Capture, at
+  1920×1080 unscaled and scaled to 1280×720 with bicubic, bilinear,
+  Lanczos and area, and to 640×360 (OBS's bilinear low-resolution
+  effect). Each pair decodes to identical frames.
+- **Encode, the sender's CPU** (`Encoder::encode_parts` at quality 90, a
+  noisy gradient, strips as the sender codes them, M5 Pro under other
+  load, three rounds): 600 encodes took 2.85-2.88 s of CPU from BGRX and
+  2.34-2.43 s from NV12 at 1080p, 11.3-11.5 s and 9.2-9.7 s at 4K: about
+  0.8 ms of CPU per frame at 1080p and 3 ms at 4K, 5 % and 19 % of a core
+  at 60 fps. Wall time per frame, interleaved: 1080p 1.87-1.96 → 1.62-1.70
+  ms p50, 1440p 2.8-3.4 → 2.4-2.8 ms, 4K 4.5-4.7 → 4.0-4.1 ms. Strips
+  code in parallel, so the wall time gains less than the CPU.
+- **Inside OBS's render** (smoke, 1080p60, OpenGL, one run each): the
+  callback took 0.5 / 0.7 ms p50 / p95 at 1080p unscaled (0.3 / 0.3 ms
+  staging BGRA before) and 0.3-0.4 / 0.6-1.0 ms scaled to 1280×720.
+  Graphics context held by the reader: 0.2 / 0.4 ms (max 0.9) at 1080p,
+  0.1-0.2 / 0.9-2.1 ms scaled. No lagged frames. Tick → decoded at the
+  receiver 7.5 / 8.8 ms p50 / p95, inside the 6.2-7.8 ms p50 spread of
+  earlier runs, as expected for a saving this size.
+- Still to measure: Windows (Direct3D 11) on a gaming PC under a game's
+  load, where the conversion passes and two maps instead of one may wait
+  on the GPU differently, and OBS's Metal renderer on macOS.
 
 ## Log
 

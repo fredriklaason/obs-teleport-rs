@@ -41,7 +41,7 @@ pub use log::{Level, log};
 pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
 pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
 pub use properties::{InfoKind, Properties, PropertiesView, Property, PropertyView, TextKind};
-pub use readback::{MainReadback, ReadbackSink, jfif_color, main_texture_size};
+pub use readback::{MainReadback, ReadbackFormat, ReadbackPlane, ReadbackSink};
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{
     InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,
