@@ -1,0 +1,497 @@
+//! Keeps the audio a source hands OBS in step with its timestamps, so the
+//! sound stays at the connection's delay however far the two PCs' clocks
+//! are apart. OBS-free: the plugin calls it for every packet.
+//!
+//! OBS plays a source's audio sample after sample: a packet whose timestamp
+//! is within 70 ms of where the samples before it end plays there, not at
+//! its timestamp (`source_output_audio_data` in libobs). Counted on the
+//! receiving PC's clock, a sender makes a few samples a second too many or
+//! too few (its clock runs tens of ppm fast or slow), so the sound slid
+//! against the picture: later and later until OBS jumped it 70 ms back, or
+//! earlier and earlier until OBS ran out of audio and moved the source
+//! later, losing some (docs/PERFORMANCE.md, "Sound against picture when the
+//! PCs' clocks differ").
+//!
+//! OBS also mixes in 1024-sample windows, and a window it mixes before a
+//! source's audio for all of it is there skips the source but moves the
+//! source's place on by the window (`discard_audio` in libobs): the late
+//! samples then play a window (21.3 ms) late, and every packet after them
+//! too, for good. A network or scheduling hiccup longer than the delay's
+//! headroom did that, and each one added another window.
+//!
+//! [`AudioTimeline`] follows OBS's rules to know where each packet will
+//! play: where the samples before it end, plus a window for each window
+//! OBS mixed past the audio it had ([`Mixed`]). It adds or removes a sample
+//! or a few so that the next packet plays at its timestamp, or after a long
+//! stall leaves packets out until OBS places one at its timestamp. [`stretch`]
+//! spreads them over a short stretch in the middle of the packet, so
+//! nothing clicks and the rest is untouched.
+
+/// OBS plays a packet where the samples before it end while its timestamp
+/// is closer than this (`TS_SMOOTHING_THRESHOLD`), and at its timestamp
+/// otherwise.
+pub const OBS_SMOOTHING_NS: u64 = 70_000_000;
+/// Error left alone, either way: a sample is 21 µs at 48 kHz.
+pub const DEADBAND_NS: u64 = 500_000;
+/// Samples added or removed per packet: one per half millisecond of error,
+/// at least one and at most this many. One per 1024-sample packet follows a
+/// clock 977 ppm off; eight catch up 7.8 ms a second, after a delay change.
+pub const MAX_STEP: u32 = 8;
+/// Samples each added or removed one is spread over.
+pub const SPAN_PER_STEP: usize = 64;
+/// OBS playing the audio this much late or more (two windows: a stall of
+/// 40 ms or so past the delay's headroom), packets are left out until OBS
+/// places one at its timestamp, which ends the lateness at once. Less, one
+/// window, is taken out a few samples a packet, in under 3 s.
+pub const SKIP_FROM_NS: u64 = 40_000_000;
+/// OBS places a packet at its timestamp only this far or more past where
+/// it has mixed; one it places in the past makes it add audio buffering,
+/// a delay on every source in OBS for the rest of the session
+/// (`add_audio_buffering` in libobs), so such a packet is left out.
+pub const PLACE_AHEAD_NS: u64 = 2_000_000;
+
+/// How far OBS's mixer has got: the end of the last window it mixed, and a
+/// window's length, both in ns on OBS's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mixed {
+    pub until: u64,
+    pub window: u64,
+}
+
+/// Where OBS will play a source's next audio sample, as OBS works it out.
+/// One per source, for its whole life: OBS keeps its own across
+/// reconnects, and a new connection's timestamps carry on from it or jump.
+#[derive(Debug, Default)]
+pub struct AudioTimeline {
+    /// Where the samples handed so far end, by OBS's sample-after-sample
+    /// count (`next_audio_ts_min` in libobs).
+    next: Option<u64>,
+    /// How much later than that OBS plays them: a window for each window
+    /// it mixed before they were there.
+    late: u64,
+}
+
+impl AudioTimeline {
+    pub fn new() -> AudioTimeline {
+        AudioTimeline::default()
+    }
+
+    /// For a packet of `frames` samples at `rate` stamped `timestamp` (ns,
+    /// on OBS's clock), handed over when OBS has mixed up to `mixed`: how
+    /// many samples to add to it (negative: remove) before handing it to OBS
+    /// stamped `timestamp`, or `None` to leave it out. Records where OBS
+    /// will then play the next sample, so call it once per packet, in order,
+    /// and hand OBS every packet it does not leave out. `mixed` is `None`
+    /// where audio is handed over late on purpose ("Show frames as soon as
+    /// they arrive"), and windows mixed past it are not counted.
+    pub fn adjust(
+        &mut self,
+        timestamp: u64,
+        frames: u32,
+        rate: u32,
+        mixed: Option<Mixed>,
+    ) -> Option<i32> {
+        if rate == 0 || frames == 0 {
+            return Some(0);
+        }
+        let plays_at = match self.next {
+            Some(next) if next.abs_diff(timestamp) < OBS_SMOOTHING_NS => {
+                // Windows OBS mixed past the audio it had: each moved the
+                // source on a window, with nothing played.
+                if let Some(mixed) = mixed.filter(|m| m.window > 0) {
+                    let had = next + self.late;
+                    if mixed.until > had {
+                        self.late += (mixed.until - had).div_ceil(mixed.window) * mixed.window;
+                    }
+                }
+                if self.late >= SKIP_FROM_NS {
+                    return None;
+                }
+                next
+            }
+            // OBS places the packet at its timestamp, which ends any
+            // lateness too, unless its time has passed.
+            _ => {
+                if mixed.is_some_and(|m| timestamp < m.until + PLACE_AHEAD_NS) {
+                    return None;
+                }
+                self.late = 0;
+                timestamp
+            }
+        };
+        // Positive: the packet would play before its time, so it needs
+        // samples in front of the next one.
+        let error = i128::from(timestamp) - i128::from(plays_at) - i128::from(self.late);
+        let room = (frames as usize / SPAN_PER_STEP) as u32;
+        let step = if error.unsigned_abs() <= u128::from(DEADBAND_NS) {
+            0
+        } else {
+            let wanted = (error.unsigned_abs() / 500_000).clamp(1, u128::from(MAX_STEP)) as u32;
+            wanted.min(room) as i32 * error.signum() as i32
+        };
+        let out = u64::from(frames.saturating_add_signed(step));
+        // OBS's own arithmetic: `util_mul_div64(frames, 1e9, rate)`.
+        self.next = Some(plays_at + out * 1_000_000_000 / u64::from(rate));
+        Some(step)
+    }
+}
+
+/// `plane` with `step` samples added (negative: removed), written to `out`:
+/// a stretch of `SPAN_PER_STEP × |step|` samples in the middle is
+/// resampled linearly to its new length, keeping its first and last sample,
+/// so it joins its neighbours without a step and the rest is unchanged.
+pub fn stretch(plane: &[f32], step: i32, out: &mut Vec<f32>) {
+    out.clear();
+    let n = plane.len();
+    let k = step.unsigned_abs() as usize;
+    let span = (SPAN_PER_STEP * k).min(n);
+    if step == 0 || span < k + 2 {
+        out.extend_from_slice(plane);
+        return;
+    }
+    let start = (n - span) / 2;
+    let input = &plane[start..start + span];
+    let len = span
+        .checked_add_signed(step as isize)
+        .expect("span covers the step");
+    out.extend_from_slice(&plane[..start]);
+    let scale = (span - 1) as f64 / (len - 1) as f64;
+    out.extend((0..len).map(|j| {
+        let x = j as f64 * scale;
+        let i = (x as usize).min(span - 2);
+        let f = (x - i as f64) as f32;
+        input[i] + (input[i + 1] - input[i]) * f
+    }));
+    out.extend_from_slice(&plane[start + span..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const FRAMES: u32 = 1024;
+    const MS: f64 = 1e6;
+
+    /// OBS's rule for where a source's audio packet plays, kept apart from
+    /// the code under test.
+    #[derive(Default)]
+    struct Obs {
+        next: Option<u64>,
+    }
+
+    impl Obs {
+        fn play(&mut self, timestamp: u64, frames: u32, rate: u32) -> u64 {
+            let at = match self.next {
+                Some(next) if next.abs_diff(timestamp) < 70_000_000 => next,
+                _ => timestamp,
+            };
+            self.next = Some(at + u64::from(frames) * 1_000_000_000 / u64::from(rate));
+            at
+        }
+    }
+
+    /// A sender whose clock runs `ppm` fast sends `FRAMES`-sample packets
+    /// whose timestamps, on the receiver's clock, step by a packet's time
+    /// less `ppm`. Returns the largest |played − stamped| after `settle_s`
+    /// and the number of times OBS played a packet at its timestamp after
+    /// the first.
+    fn run(ppm: f64, seconds: f64, settle_s: f64, jump: Option<(f64, i64)>) -> (f64, usize) {
+        let mut timeline = AudioTimeline::new();
+        let mut obs = Obs::default();
+        let packet_ns = f64::from(FRAMES) * 1e9 / f64::from(RATE) / (1.0 + ppm * 1e-6);
+        let t0 = 10_000_000_000u64;
+        let (mut worst, mut retimed) = (0.0f64, 0usize);
+        let packets = (seconds * 1e9 / packet_ns) as u64;
+        for i in 0..packets {
+            let t = i as f64 * packet_ns;
+            let shift = jump.map_or(0, |(at_s, by)| if t >= at_s * 1e9 { by } else { 0 });
+            let timestamp = (t0 as i64 + t as i64 + shift) as u64;
+            let step = timeline
+                .adjust(timestamp, FRAMES, RATE, None)
+                .expect("never left out");
+            let frames = FRAMES.saturating_add_signed(step);
+            let expected_next = obs.next;
+            let played = obs.play(timestamp, frames, RATE);
+            if i > 0 && expected_next != Some(played) {
+                retimed += 1;
+            }
+            if t >= settle_s * 1e9 {
+                worst = worst.max((played as f64 - timestamp as f64).abs());
+            }
+        }
+        (worst, retimed)
+    }
+
+    #[test]
+    fn exact_timestamps_are_left_alone() {
+        let mut timeline = AudioTimeline::new();
+        for i in 0..10_000u64 {
+            let timestamp = 1_000_000_000 + i * u64::from(FRAMES) * 1_000_000_000 / u64::from(RATE);
+            assert_eq!(
+                timeline.adjust(timestamp, FRAMES, RATE, None),
+                Some(0),
+                "packet {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn eight_hours_of_a_clock_off_keep_the_sound_on_its_timestamps() {
+        for ppm in [100.0, -100.0, 500.0, -500.0, 900.0, -900.0] {
+            let (worst, retimed) = run(ppm, 8.0 * 3600.0, 0.0, None);
+            assert!(worst < 0.6 * MS, "{ppm:+} ppm: worst {:.3} ms", worst / MS);
+            assert_eq!(retimed, 0, "{ppm:+} ppm: OBS jumped the sound");
+        }
+    }
+
+    #[test]
+    fn uncorrected_a_fast_clock_makes_obs_jump_the_sound() {
+        // What the plugin did before: the model shows the bug it fixes.
+        let mut obs = Obs::default();
+        let packet_ns = f64::from(FRAMES) * 1e9 / f64::from(RATE) / (1.0 + 500e-6);
+        let mut worst = 0.0f64;
+        for i in 0..(200e9 / packet_ns) as u64 {
+            let timestamp = 10_000_000_000 + (i as f64 * packet_ns) as u64;
+            let played = obs.play(timestamp, FRAMES, RATE);
+            worst = worst.max(played as f64 - timestamp as f64);
+        }
+        assert!(worst > 60.0 * MS, "worst {:.1} ms", worst / MS);
+    }
+
+    #[test]
+    fn a_delay_change_under_70_ms_is_caught_up_in_seconds() {
+        // OBS would smooth a 30 ms step away for good; corrected, the sound
+        // reaches the new delay within 5 s and stays there.
+        let (worst, retimed) = run(100.0, 60.0, 15.0, Some((10.0, 30_000_000)));
+        assert!(
+            worst < 0.6 * MS,
+            "worst {:.3} ms from 5 s after",
+            worst / MS
+        );
+        assert_eq!(retimed, 0);
+    }
+
+    #[test]
+    fn a_jump_obs_takes_is_followed_not_corrected() {
+        // A sender gone 2 s: OBS plays the next packet at its timestamp, and
+        // so does the timeline, with nothing to add.
+        let mut timeline = AudioTimeline::new();
+        let packet = u64::from(FRAMES) * 1_000_000_000 / u64::from(RATE);
+        for i in 0..100 {
+            timeline.adjust(1_000_000_000 + i * packet, FRAMES, RATE, None);
+        }
+        assert_eq!(
+            timeline.adjust(
+                1_000_000_000 + 100 * packet + 2_000_000_000,
+                FRAMES,
+                RATE,
+                None
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            timeline.adjust(
+                1_000_000_000 + 101 * packet + 2_000_000_000,
+                FRAMES,
+                RATE,
+                None
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn short_packets_are_not_stretched_past_their_length() {
+        let mut timeline = AudioTimeline::new();
+        timeline.adjust(1_000_000_000, 32, RATE, None);
+        // 5 ms early, but 32 samples have no room for a 64-sample stretch.
+        assert_eq!(timeline.adjust(1_005_666_667, 32, RATE, None), Some(0));
+        assert!(timeline.adjust(1_005_666_667 + 666_666, 128, RATE, None) > Some(0));
+    }
+
+    /// One source in OBS's mixer, as libobs works: a packet within 70 ms
+    /// of where the queued samples end goes on the end of the source's
+    /// queue, one further off is placed at its timestamp; each 1024-sample
+    /// window plays the front of the queue from where the source is, or,
+    /// when the queue does not hold all of the window, plays nothing and
+    /// moves the source on a window.
+    #[derive(Default)]
+    struct Mixer {
+        next: Option<u64>,
+        at: Option<u64>,
+        /// Each queued sample's intended time.
+        queue: std::collections::VecDeque<f64>,
+        /// The end of the last window mixed.
+        mixed: u64,
+        /// Packets placed before `mixed`, each of which makes OBS add
+        /// audio buffering for every source.
+        placed_late: u32,
+    }
+
+    impl Mixer {
+        fn output(&mut self, timestamp: u64, intended: impl Iterator<Item = f64>) {
+            let before = self.queue.len();
+            self.queue.extend(intended);
+            let frames = (self.queue.len() - before) as u64;
+            let label = match self.next {
+                Some(next) if next.abs_diff(timestamp) < 70_000_000 => next,
+                _ => {
+                    if timestamp < self.mixed {
+                        self.placed_late += 1;
+                    }
+                    self.queue.drain(..before);
+                    self.at = Some(timestamp);
+                    timestamp
+                }
+            };
+            self.next = Some(label + frames * 1_000_000_000 / u64::from(RATE));
+        }
+
+        /// Mixes the window `start..end`; the worst |played − intended| of
+        /// what it played.
+        fn mix(&mut self, start: u64, end: u64) -> f64 {
+            self.mixed = end;
+            let Some(at) = self.at.filter(|&at| at < end) else {
+                return 0.0;
+            };
+            let from = at.max(start);
+            let need = (((end - from) * u64::from(RATE) + 500_000_000) / 1_000_000_000) as usize;
+            self.at = Some(end);
+            if self.queue.len() < need {
+                return 0.0;
+            }
+            (0..need)
+                .map(|j| {
+                    let intended = self.queue.pop_front().expect("queued");
+                    let played = from as f64 + j as f64 * 1e9 / f64::from(RATE);
+                    (played - intended).abs()
+                })
+                .fold(0.0, f64::max)
+        }
+    }
+
+    /// Packets of `FRAMES` samples from a sender `ppm` fast, each arriving
+    /// 17 ms before its timestamp except during `stalls` (start s, length
+    /// s), whose packets all arrive at the stall's end; OBS mixes each
+    /// window 0.5 ms after it ends. Returns the worst |played − intended|
+    /// from `from_s` on. `count` passes OBS's progress to the timeline.
+    fn mixed_run(ppm: f64, seconds: f64, stalls: &[(f64, f64)], count: bool, from_s: f64) -> f64 {
+        let t0 = 10_000_000_000u64;
+        let packet_ns = f64::from(FRAMES) * 1e9 / f64::from(RATE) / (1.0 + ppm * 1e-6);
+        let window = |k: u64| t0 - 5_000_000 + k * 1024 * 1_000_000_000 / u64::from(RATE);
+        let mut timeline = AudioTimeline::new();
+        let mut mixer = Mixer::default();
+        let (mut packet, mut k, mut worst) = (0u64, 1u64, 0.0f64);
+        let mut mixed_until = window(0);
+        loop {
+            let timestamp = t0 + (packet as f64 * packet_ns) as u64;
+            let mut arrives = timestamp as f64 - 17e6;
+            for &(at, length) in stalls {
+                let (at, end) = (t0 as f64 + at * 1e9, t0 as f64 + (at + length) * 1e9);
+                if (at..end).contains(&arrives) {
+                    arrives = end;
+                }
+            }
+            let mix_at = window(k) as f64 + 0.5e6;
+            if mix_at <= arrives {
+                let w = mixer.mix(window(k - 1), window(k));
+                if window(k) as f64 >= t0 as f64 + from_s * 1e9 {
+                    worst = worst.max(w);
+                }
+                mixed_until = window(k);
+                k += 1;
+                continue;
+            }
+            if timestamp as f64 > t0 as f64 + seconds * 1e9 {
+                assert_eq!(mixer.placed_late, 0, "OBS would add audio buffering");
+                return worst;
+            }
+            let mixed = count.then_some(Mixed {
+                until: mixed_until,
+                window: window(1) - window(0),
+            });
+            let Some(step) = timeline.adjust(timestamp, FRAMES, RATE, mixed) else {
+                packet += 1;
+                continue;
+            };
+            let out = FRAMES.saturating_add_signed(step);
+            let spacing = f64::from(FRAMES) / f64::from(out) * 1e9 / f64::from(RATE);
+            mixer.output(
+                timestamp,
+                (0..out).map(|j| timestamp as f64 + f64::from(j) * spacing),
+            );
+            packet += 1;
+        }
+    }
+
+    #[test]
+    fn uncorrected_a_stall_makes_obs_play_the_sound_late_for_good() {
+        // What the plugin did before: 60 ms without audio puts it a window
+        // (21.3 ms) behind, 150 ms several.
+        let one = mixed_run(0.0, 30.0, &[(10.0, 0.06)], false, 12.0);
+        assert!((20.0 * MS..23.0 * MS).contains(&one), "{:.1} ms", one / MS);
+        let more = mixed_run(0.0, 30.0, &[(10.0, 0.15)], false, 12.0);
+        assert!(more > 40.0 * MS, "{:.1} ms", more / MS);
+    }
+
+    #[test]
+    fn after_a_stall_the_sound_returns_to_its_timestamps() {
+        for (ppm, stalls) in [
+            (0.0, vec![(10.0, 0.06)]),
+            (0.0, vec![(10.0, 0.15)]),
+            (300.0, vec![(10.0, 0.06), (20.0, 0.1)]),
+            (-300.0, vec![(10.0, 0.04), (20.0, 0.2)]),
+        ] {
+            let before = mixed_run(ppm, 9.9, &[], true, 2.0);
+            assert!(
+                before < 0.6 * MS,
+                "{ppm:+} ppm before: {:.3} ms",
+                before / MS
+            );
+            let after = mixed_run(ppm, 40.0, &stalls, true, stalls.last().unwrap().0 + 6.0);
+            assert!(
+                after < 0.6 * MS,
+                "{ppm:+} ppm {stalls:?}: {:.3} ms",
+                after / MS
+            );
+        }
+    }
+
+    #[test]
+    fn audio_that_arrives_in_time_counts_no_window() {
+        let worst = mixed_run(100.0, 600.0, &[], true, 2.0);
+        assert!(worst < 0.6 * MS, "{:.3} ms", worst / MS);
+    }
+
+    #[test]
+    fn stretch_changes_only_the_middle_and_keeps_its_ends() {
+        let plane: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut out = Vec::new();
+        for step in [1, 3, 8, -1, -3, -8] {
+            stretch(&plane, step, &mut out);
+            assert_eq!(out.len() as i32, 1024 + step);
+            let span = SPAN_PER_STEP * step.unsigned_abs() as usize;
+            let start = (1024 - span) / 2;
+            assert_eq!(out[..=start], plane[..=start], "step {step}");
+            let tail = 1024 - start - span;
+            assert_eq!(
+                out[out.len() - tail - 1..],
+                plane[1024 - tail - 1..],
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn stretch_keeps_a_constant_constant_and_a_ramp_rising() {
+        let mut out = Vec::new();
+        stretch(&[0.25; 800], 2, &mut out);
+        assert!(out.iter().all(|&v| (v - 0.25).abs() < 1e-6));
+        let ramp: Vec<f32> = (0..800).map(|i| i as f32).collect();
+        stretch(&ramp, -2, &mut out);
+        assert!(out.windows(2).all(|w| w[1] > w[0]));
+        stretch(&ramp, 0, &mut out);
+        assert_eq!(out, ramp);
+    }
+}

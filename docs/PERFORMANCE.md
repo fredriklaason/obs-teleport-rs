@@ -310,9 +310,37 @@ an hour.
   every 3 minutes at 100 ppm.
 - The picture does not drift: the source shows each frame at its own
   mapped timestamp plus the delay.
-- Not fixed yet. The plugin would have to keep the samples it hands OBS
-  in step with their timestamps (drop or repeat one now and then, or
-  resample by the clock error).
+
+**A stall past the delay's headroom** (same smoke, a third run: sender
+clock exact, the stream held 60 ms at 20 s and 150 ms at 40 s, every
+frame held up pushed at once after, as a network or scheduling hiccup
+would deliver it). OBS mixes 1024-sample windows; one it mixes before a
+source's audio for all of it is there skips the source but moves its
+place on, so the late samples and everything after them play a window
+(21.3 ms) late, for good. Placing a packet whose time has passed makes OBS
+add audio buffering instead: a delay on every source until it restarts.
+An unrelated hiccup in one of the drift runs above did the first: push →
+sound stepped from 20 to 42 ms at 88 s and stayed.
+
+| Stall | Push → sound after it, before | OBS log, before |
+|---|---|---|
+| 60 ms | 63 ms for good (two windows late) | – |
+| 150 ms | 20 ms by OBS's mix timestamps, but | "adding 128 milliseconds of audio buffering" for every source |
+
+**Fixed** (`engine::audio_timeline`, measured 2026-12-11 the same way):
+the source follows OBS's rules to know where each packet will play, from
+a tap on OBS's mix that says how far it has mixed, and adds or removes a
+few samples per packet so the next one plays at its timestamp. After a
+stall that left OBS two windows or more behind it leaves packets out until
+OBS places an on-time one at its timestamp, and never lets OBS place one
+in the past.
+
+| Run | Push → sound, median per 10 s | Heard | OBS log |
+|---|---|---|---|
+| 500 ppm fast, 180 s | 20 ms in all 18 windows, no jump | 10 742 / 10 805 | no audio buffering |
+| 500 ppm slow, 180 s | 19 ms in 17 windows, 20 in one, no jump | 10 730 / 10 794 | no audio buffering |
+| stalls of 60 and 150 ms, 60 s | 20 ms in all 6 windows | 3 523 / 3 600 (the frames held up in the stalls left out) | no audio buffering |
+| exact clock, the round trips through OBS | – | 94 / 94 packets back unchanged, twice | – |
 
 ### Reading the frame back sooner (prototype)
 

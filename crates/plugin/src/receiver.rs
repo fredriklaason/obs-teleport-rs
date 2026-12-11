@@ -6,7 +6,7 @@
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
@@ -15,13 +15,14 @@ use engine::netinfo::{Link, Medium};
 use engine::proto::{Codec, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{
-    DataRef, InfoKind, InputSource, Level, Monitoring, Properties, SourceRef, SourceSignal,
-    TextKind, sys,
+    DataRef, InfoKind, InputSource, Level, Monitoring, Properties, RawAudioTap, SourceRef,
+    SourceSignal, TextKind, sys,
 };
 
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
+use engine::audio_timeline::{AudioTimeline, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -308,6 +309,11 @@ struct Sink {
     key: Mutex<String>,
     /// This connection's delay.
     timing: Mutex<Timing>,
+    /// Where OBS plays this source's next audio sample. Never reset: OBS
+    /// keeps its own for the source's life, across connections.
+    timeline: Mutex<AudioTimeline>,
+    /// How far OBS's mixer has got, for `timeline`.
+    mixer: MixerWatch,
     pacer: Pacer,
     /// Whether OBS shows a frame of ours: the last one is held while the
     /// sender is gone.
@@ -318,6 +324,47 @@ struct Sink {
     /// The microphone and camera of this PC that play this delay too; a
     /// picture source's only.
     sync: Lineup,
+}
+
+/// How far OBS's mixer has got, from a tap on track 1's mix: the end of
+/// the last window it mixed and a window's length. Each source holds its
+/// own, so it goes with the source, before the plugin unloads.
+struct MixerWatch {
+    until: Arc<AtomicU64>,
+    window: Arc<AtomicU64>,
+    _tap: Option<RawAudioTap>,
+}
+
+impl MixerWatch {
+    /// A mixer that has said nothing for this long is not running (OBS's
+    /// audio stopped or reset), and its last window is not used.
+    const STALE_NS: u64 = 1_000_000_000;
+
+    fn new() -> MixerWatch {
+        let (until, window) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let tap = {
+            let (until, window) = (until.clone(), window.clone());
+            RawAudioTap::new(0, move |mixed| {
+                let rate = u64::from(mixed.info().sample_rate);
+                if let Some(length) = (u64::from(mixed.frames()) * 1_000_000_000).checked_div(rate)
+                {
+                    window.store(length, Ordering::Relaxed);
+                    until.store(mixed.timestamp() + length, Ordering::Release);
+                }
+            })
+        };
+        MixerWatch {
+            until,
+            window,
+            _tap: tap,
+        }
+    }
+
+    fn get(&self, now: u64) -> Option<Mixed> {
+        let until = self.until.load(Ordering::Acquire);
+        let window = self.window.load(Ordering::Relaxed);
+        (until > 0 && window > 0 && now < until + Self::STALE_NS).then_some(Mixed { until, window })
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -338,6 +385,8 @@ impl Sink {
             sends_video: AtomicBool::new(true),
             key: Mutex::new(String::new()),
             timing: Mutex::new(Timing::default()),
+            timeline: Mutex::new(AudioTimeline::new()),
+            mixer: MixerWatch::new(),
             pacer: Pacer::new(SourceOutput { source, video }),
             showing: AtomicBool::new(false),
             status: Mutex::new(None),
@@ -418,13 +467,14 @@ impl FrameSink for Sink {
         let now = obs::os_gettime_ns();
         match self.timed(|timing, basis, interval| timing.audio(now, basis, interval)) {
             None => {}
-            // Handed over now: OBS holds it until its timestamp.
+            // Handed over now: OBS holds it until its timestamp. With no
+            // delay it comes after its timestamp on purpose, so OBS's
+            // windows mixed past it are not counted against it.
             Some(delay) => bridge::output_audio(
                 self.source,
-                audio.data,
-                audio.channels,
-                audio.frames,
-                audio.sample_rate,
+                &mut lock(&self.timeline),
+                (delay > 0).then(|| self.mixer.get(now)).flatten(),
+                audio,
                 audio.timestamp_ns.saturating_add(delay),
             ),
         }
