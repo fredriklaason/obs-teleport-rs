@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Sound keeps its timing when the network is too slow for the video: the
+  sender now sends each audio packet ahead of the video waiting for that
+  receiver. 4K60 over gigabit, where video backs up by up to 250 ms, had
+  its sound arrive as late; it now arrives within about 30 ms.
 - Faster Frame Capture copies each frame once instead of twice: the frame
   read back from the GPU goes straight into the sender's own frame. That
   saves about 0.2 ms per frame at 1080p and 0.9 ms at 4K, in both latency

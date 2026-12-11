@@ -588,6 +588,12 @@ out darker on the receiver.
   video apart from the audio beside it), not packet count. When it is exceeded:
   JPEG drops video frames and keeps audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
   cache. Logged once per episode, not per packet.
+- Pongs go first, then audio: a packet joins the queue after the control
+  messages and audio already in it, ahead of the video behind them, never
+  between one frame's parts. Behind a link too slow for the video, audio
+  would otherwise wait as long as the video, and the receiving OBS moves a
+  source's sound later for good when it arrives after its mixing window.
+  Everything else keeps its order.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`.
 - The receiver never waits for busy decoders. It keeps reading and drops video
