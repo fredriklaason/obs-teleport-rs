@@ -44,7 +44,12 @@ fn packet(n: u64) -> [Vec<f32>; CHANNELS] {
 /// returns when each was pushed, on [`engine::clock`].
 pub fn send(sender: &Sender, track: u8) -> Vec<u64> {
     let start = Instant::now();
-    let t0 = engine::clock::now();
+    // This round trip checks every sample through the source and filter.
+    // Send the tone 300 ms ahead of playback so a scheduling stall does
+    // not make OBS mix past it and trigger the receiver's time correction.
+    // The latency smoke sends at playback time to measure no-delay audio.
+    const PREROLL_NS: u64 = 300_000_000;
+    let t0 = engine::clock::now() + PREROLL_NS;
     let mut pushed = Vec::with_capacity(PACKETS as usize);
     for n in 0..PACKETS {
         let due = start + Duration::from_nanos(offset_ns(n));
