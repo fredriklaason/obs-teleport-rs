@@ -298,6 +298,19 @@ it: a 1440p frame takes 9 ms to cross gigabit Ethernet and under 4 ms on
 - **4K60 with JPEG**: needs 2.5 GbE, or lower JPEG Quality.
 - **Wi-Fi, powerline or 100 Mbit**: use HEVC or H.264.
 
+2.5 GbE also leaves room for a higher JPEG Quality. The same game scene
+over 2.5 GbE (p50 / p95, bandwidth, PSNR):
+
+| Stream | Quality 90 | Quality 95 | Quality 100 |
+|---|---|---|---|
+| 1080p60 | 2.9 / 3.1 ms, 321 Mbit/s, 35.8 dB | 4.0 / 4.3 ms, 472 Mbit/s, 39.4 dB | 7.0 / 7.6 ms, 855 Mbit/s, 53.1 dB |
+| 1440p60 | 4.4 / 4.7 ms, 509 Mbit/s, 36.5 dB | 6.4 / 6.7 ms, 753 Mbit/s, 39.8 dB | 11.2 / 11.7 ms, 1408 Mbit/s, 53.2 dB |
+| 4K60 | 8.2 / 8.7 ms, 968 Mbit/s, 37.4 dB | 12.3 / 13.0 ms, 1511 Mbit/s, 40.4 dB | does not fit (needs more than 2350 Mbit/s) |
+
+Quality 100 is close to indistinguishable from the source, at about twice
+the bandwidth and delay of 95. On gigabit it fits only at 1080p60 (855
+Mbit/s, 17.7 ms p95, no room for other traffic).
+
 2.5 GbE is cheap: many gaming motherboards have it, and a USB or PCIe
 adapter costs about €20–30. You don't need a 2.5 GbE switch. A cable
 straight between the two PCs works, with nothing to set up: keep each
