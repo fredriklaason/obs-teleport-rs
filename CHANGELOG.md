@@ -5,7 +5,7 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
+## 1.6.4 (2026-12-11)
 
 - Sound no longer drifts against the picture over long streams when the
   two PCs' clocks differ; it used to slip up to 70 ms and glitch every few minutes.
