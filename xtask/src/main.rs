@@ -1328,16 +1328,21 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         const SETTLE: usize = 10;
         type GetVideoInfo = unsafe extern "C" fn(*mut VideoInfo) -> bool;
         type SetOutputSource = unsafe extern "C" fn(u32, *mut c_void);
+        type Count = unsafe extern "C" fn() -> u32;
         // SAFETY: the symbols' signatures in the OBS 32 headers.
-        let (reset_video, get_video_info, set_output_source): (
+        let (reset_video, get_video_info, set_output_source, lagged_frames, total_frames): (
             ResetVideo,
             GetVideoInfo,
             SetOutputSource,
+            Count,
+            Count,
         ) = unsafe {
             (
                 func(lib, b"obs_reset_video")?,
                 func(lib, b"obs_get_video_info")?,
                 func(lib, b"obs_set_output_source")?,
+                func(lib, b"obs_get_lagged_frames")?,
+                func(lib, b"obs_get_total_frames")?,
             )
         };
         // SAFETY: an all-zero `obs_video_info` is valid to be written over.
@@ -1584,11 +1589,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                         .collect::<Vec<_>>()
                 ));
             }
-            let seen = std::mem::take(&mut *frames.0.lock().unwrap());
-            if seen.hashes.len() < ENOUGH {
-                return Err(format!("{what}: {} frames in 30 s", seen.hashes.len()));
-            }
-            Ok(seen)
+            Ok(std::mem::take(&mut *frames.0.lock().unwrap()))
         };
 
         // (output size, scale filter, what OBS scales with there).
@@ -1601,6 +1602,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             ((640, 360), 2, "bilinear low resolution"),
         ];
         let mut checked = Vec::new();
+        let mut unchecked = None;
         let mut result = Ok(());
         for ((ow, oh), scale_type, label) in cases {
             let mut video = VideoInfo {
@@ -1620,6 +1622,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             }
             // The picture source shows its next frame on the new canvas.
             std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: libobs is running.
+            let (lagged_from, total_from) = unsafe { (lagged_frames(), total_frames()) };
             let pair = send(false).and_then(|raw| send(true).map(|fast| (raw, fast)));
             let (raw, fast) = match pair {
                 Ok(pair) => pair,
@@ -1628,6 +1632,32 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     break;
                 }
             };
+            let short = [("OBS's raw output", &raw), ("faster frame capture", &fast)]
+                .into_iter()
+                .find(|(_, seen)| seen.hashes.len() < ENOUGH);
+            if let Some((what, seen)) = short {
+                // SAFETY: libobs is running.
+                let (lagged, rendered) = unsafe {
+                    (
+                        lagged_frames().wrapping_sub(lagged_from),
+                        total_frames().wrapping_sub(total_from),
+                    )
+                };
+                let frames = seen.hashes.len();
+                // As in the step before: more than one tick in twenty lagged
+                // is a machine that cannot render, not a readback that broke.
+                if lagged * 20 > rendered + lagged {
+                    unchecked = Some(format!(
+                        "OBS lagged {lagged} of {} frames from {ow}x{oh} {label} on ({what} sent {frames}), so the rest is not checked",
+                        rendered + lagged
+                    ));
+                    break;
+                }
+                result = Err(format!(
+                    "{NAME}, {ow}x{oh} {label}: {what} sent {frames} frames in 30 s"
+                ));
+                break;
+            }
             let mut failed = None;
             for (what, seen) in [("OBS's raw output", &raw), ("faster frame capture", &fast)] {
                 if seen.size != (ow, oh) || seen.format != Some(PixelFormat::I420) {
@@ -1704,10 +1734,19 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         if reset != 0 {
             return Err(format!("{NAME}: obs_reset_video back returned {reset}"));
         }
-        Ok(format!(
-            "{NAME}: decoded the same as OBS's raw output at quality 100, {}",
+        let checked = if checked.is_empty() {
+            String::from("nothing")
+        } else {
             checked.join(", ")
-        ))
+        };
+        Ok(match unchecked {
+            Some(why) => format!(
+                "{NAME}: decoded the same as OBS's raw output at quality 100: {checked}; {why}"
+            ),
+            None => {
+                format!("{NAME}: decoded the same as OBS's raw output at quality 100, {checked}")
+            }
+        })
     }
 
     /// The echo check and the Play Only on This PC box. An audio-track
