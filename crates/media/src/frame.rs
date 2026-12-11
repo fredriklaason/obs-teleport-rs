@@ -221,6 +221,11 @@ impl OwnedFrame {
         let buf = self.prepare(format, frame.width(), frame.height(), layout, total);
         for (index, slot) in layout.iter().enumerate().take(format::plane_count(format)) {
             let (src, row_bytes, rows) = frame.plane(index);
+            if src.linesize == row_bytes && slot.linesize == row_bytes {
+                let bytes = row_bytes * rows;
+                buf[slot.offset..slot.offset + bytes].copy_from_slice(&src.data[..bytes]);
+                continue;
+            }
             for y in 0..rows {
                 let start = slot.offset + y * slot.linesize;
                 buf[start..start + row_bytes].copy_from_slice(src.row(y, row_bytes));
