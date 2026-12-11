@@ -177,7 +177,9 @@ Each sender has these settings:
 Paired mode, paste the sender's pairing code. The source's properties show
 the codec, whether the link is encrypted, the measured latency, and how
 long after capture picture and sound play, for example "Picture and sound
-play 45 ms after capture". "Audio Track" picks which of the sender's
+play 45 ms after capture". Latency measures capture through decoding.
+The source also counts frames handed to OBS and frames dropped by the
+playback queue. "Audio Track" picks which of the sender's
 tracks to play. "Show frames as soon as they arrive" skips that delay: a
 little sooner, but motion can stutter and the delay moves with the
 network, so leave it off for streaming.

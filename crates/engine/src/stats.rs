@@ -321,7 +321,7 @@ impl Recorder {
         report
     }
 
-    /// One frame handed to OBS at `now`. Times are on the local clock;
+    /// One decoded frame reaching the sink at `now`. Times are on the local clock;
     /// `capture` is the sender's capture time mapped onto it.
     pub(crate) fn presented(&mut self, now: u64, capture: u64, arrived: u64, decode_ns: u64) {
         self.session.shown += 1;

@@ -145,3 +145,22 @@ fn a_planar_frame_filled_in_place_matches_one_copied_in() {
             .is_none()
     );
 }
+
+#[test]
+fn tightly_packed_and_padded_planes_copy_the_same_pixels() {
+    for format in [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Bgra] {
+        let mut packed = OwnedFrame::new();
+        let mut padded = OwnedFrame::new();
+        packed.copy_from(&gradient(format, 128, 48, 0).frame());
+        padded.copy_from(&gradient(format, 128, 48, 13).frame());
+        for (a, b) in packed
+            .as_frame_ref()
+            .unwrap()
+            .planes()
+            .iter()
+            .zip(padded.as_frame_ref().unwrap().planes())
+        {
+            assert_eq!(a.data, b.data);
+        }
+    }
+}
