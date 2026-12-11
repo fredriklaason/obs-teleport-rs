@@ -471,7 +471,8 @@ pub struct Live {
 
 impl Live {
     /// Starts a sender and a receiver for `scenario`, through a link at
-    /// `link_mbps` if given (with `faults`, always: chaos needs one).
+    /// `link_mbps` if given (always with `chaos`), with [`Live::faults`]
+    /// whenever there is a link.
     pub fn start(
         scenario: &Scenario,
         discovery: &Arc<Discovery>,
@@ -521,7 +522,13 @@ impl Live {
             live.other_path = live.announce_other_path(&faults, mbps)?;
             live.faults = Some(faults);
         } else if let Some(mbps) = link_mbps {
-            live.link = Some(Link::start(upstream, mbps).map_err(|e| format!("link: {e}"))?);
+            // Through `faults` too, so a soak can drift the sender's clock.
+            let faults = Faults::new(upstream);
+            live.link = Some(
+                Link::with_faults(faults.clone(), mbps, "127.0.0.1:0")
+                    .map_err(|e| format!("link: {e}"))?,
+            );
+            live.faults = Some(faults);
         }
         live.start_receiver()?;
         live.open_encoder()?;

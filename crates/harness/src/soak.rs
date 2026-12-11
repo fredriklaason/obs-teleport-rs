@@ -42,6 +42,13 @@ pub const AV_DRIFT_LIMIT_MS: f64 = 1.0;
 /// Consecutive audio packets' mapped timestamps step at most this much
 /// beyond their spacing (the scenario check's bound).
 pub const AUDIO_STEP_LIMIT_MS: f64 = 1.0;
+/// Over a link the sender's clock runs this many parts per million fast
+/// for the whole run, as two PCs' clocks do: quartz is off by tens of ppm.
+/// A receiver that played by the sender's clock uncorrected would fall
+/// 360 ms further behind every hour; the clock offset check holds the
+/// receiver's estimate to [`CLOCK_OFFSET_LIMIT_MS`] instead, so the delay
+/// each connection picks stays where it was picked.
+pub const DRIFT_PPM: f64 = 100.0;
 
 /// `--fast` starts at the scenario's rate and moves the rate once a
 /// second: up by this factor while CPU and the sender's queue have room ...
@@ -151,6 +158,8 @@ pub struct SoakReport {
     pub scenario: Scenario,
     pub commit: Option<String>,
     pub link_mbps: Option<f64>,
+    /// The sender's clock error, over a link.
+    pub drift_ppm: Option<f64>,
     pub busy_cores: usize,
     pub seconds: f64,
     pub totals: Totals,
@@ -274,6 +283,7 @@ pub fn run(
         scenario: scenario.clone(),
         commit,
         link_mbps,
+        drift_ppm: None,
         busy_cores,
         seconds: duration.as_secs_f64(),
         totals: Totals::default(),
@@ -319,6 +329,10 @@ fn stream(
     writeln!(csv, "{CSV_HEADER}").map_err(|e| e.to_string())?;
 
     let mut live = Live::start(scenario, discovery, link_mbps, false, false)?;
+    if let Some(faults) = &live.faults {
+        faults.set_drift_ppm(DRIFT_PPM);
+        report.drift_ppm = Some(DRIFT_PPM);
+    }
     live.wait_connected(Duration::from_secs(10))?;
     // What the handshake wait saw is not part of the first minute.
     live.sink.take_window();
@@ -648,8 +662,9 @@ fn checks(scenario: &Scenario, r: &SoakReport) -> Vec<Check> {
         "clock offset estimate stays bounded",
         t.clock_offset_max_abs_ms <= CLOCK_OFFSET_LIMIT_MS,
         format!(
-            "largest error {:.3} ms (limit {CLOCK_OFFSET_LIMIT_MS} ms)",
-            t.clock_offset_max_abs_ms
+            "largest error {:.3} ms (limit {CLOCK_OFFSET_LIMIT_MS} ms), sender clock {}",
+            t.clock_offset_max_abs_ms,
+            r.drift_ppm.map_or("exact".into(), |p| format!("{p:+} ppm"))
         ),
     );
     check(
@@ -678,7 +693,7 @@ fn opt(v: Option<f64>) -> String {
 pub fn summary_markdown(r: &SoakReport) -> String {
     let t = &r.totals;
     let mut s = format!(
-        "## Soak{}: {} for {}\n\n{} · commit {} · {} busy core(s) · link {}\n\n",
+        "## Soak{}: {} for {}\n\n{} · commit {} · {} busy core(s) · link {} · sender clock {}\n\n",
         r.fast.as_ref().map_or(String::new(), |f| format!(
             " (fast, CPU ≤ {:.0} %)",
             f.cpu_budget_percent
@@ -690,6 +705,8 @@ pub fn summary_markdown(r: &SoakReport) -> String {
         r.busy_cores,
         r.link_mbps
             .map_or("localhost".into(), |m| format!("{m} Mbit/s")),
+        r.drift_ppm
+            .map_or("exact (no link)".into(), |p| format!("{p:+} ppm")),
     );
     s += &crate::report::checks_markdown(&r.checks);
     s += &format!(
