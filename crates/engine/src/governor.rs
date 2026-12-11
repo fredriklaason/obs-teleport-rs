@@ -1,4 +1,4 @@
-//! Adaptive JPEG quality (docs/plans/rate-control.md, phase 2): lower the
+//! Adaptive JPEG quality: lower the
 //! quality while the network is busy, before the sender's queue limit has
 //! to drop video, and raise it again once the network is clear.
 //!

@@ -2516,7 +2516,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         Ok(lines.join("\n"))
     }
 
-    /// A sender reachable over two paths (docs/plans/standby-path.md):
+    /// A sender reachable over two paths:
     /// a picture source streams over one, the path goes silent both
     /// ways, closing nothing, as a pulled cable does, and OBS's raw output
     /// shows how long the picture had no new frame, everything included:

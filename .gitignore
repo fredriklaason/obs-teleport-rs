@@ -1,4 +1,29 @@
+# Build output
 /target*
-.DS_Store
 /dist
 /harness-report
+
+# AI agents: plans, memory, settings and worktrees
+/docs/plans/
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.cursor/
+.cursorrules
+.windsurf/
+.aider*
+.codex/
+.continue/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Local secrets
+.env
+.env.*
