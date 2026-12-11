@@ -2539,6 +2539,43 @@ fn own(id: &str) -> String {
     format!("{id}-{}", std::process::id())
 }
 
+// The relay announces this sender only when the test makes the
+// alternate path available. Its Hello must match that announcement.
+fn path_sender(id: &str, name: &str, adaptive_quality: bool) -> Sender {
+    Sender::listen(
+        SenderConfig {
+            id: own(id),
+            name: name.into(),
+            port: 0,
+            bind: None,
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            adaptive_quality,
+            has_video: true,
+            audio_tracks: 0b11,
+        },
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_reused_port_cannot_substitute_another_sender() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let other = path_sender("different", "other", false);
+    let sink = Arc::new(Recorder::default());
+    let _receiver = path_receiver(
+        &discovery,
+        "expected",
+        ([127, 0, 0, 1], other.port()).into(),
+        sink.clone(),
+    );
+    let events = sink.wait_for("wrong sender", |events| events.iter().any(|e| matches!(e, Event::Status(Status::Disconnected(reason)) if reason.contains("another sender"))));
+    assert!(connections(&events).is_empty());
+    assert_eq!(other.receiver_count(), 0);
+}
+
 /// A receiver of the sender announced as `id`, which it last reached at
 /// `remembered`.
 fn path_receiver(
@@ -2660,7 +2697,7 @@ fn wait_for_frame_over_connection(sink: &Recorder, nth: usize) -> Vec<Event> {
 #[test]
 fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "failover");
+    let sender = path_sender("failover-paths", "failover", false);
     let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
     // Discovery does not know the sender's other addresses yet, so the
@@ -2718,7 +2755,7 @@ fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
 #[test]
 fn a_receiver_that_moves_to_a_slower_path_keeps_its_estimate_of_the_senders_clock() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "keeps clock");
+    let sender = path_sender("keeps-clock-paths", "keeps clock", false);
     let upstream = ([127, 0, 0, 1], sender.port()).into();
     let wired = Path::to(upstream);
     // The sender's video and pongs arrive 40 ms late over the other path,
@@ -2790,7 +2827,7 @@ fn a_receiver_that_moves_to_a_slower_path_keeps_its_estimate_of_the_senders_cloc
 #[test]
 fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "one path");
+    let sender = path_sender("one-path-only", "one path", false);
     let only = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
     let receiver = path_receiver(&discovery, "one-path-only", only.addr, sink.clone());
@@ -2823,7 +2860,7 @@ fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
 #[test]
 fn both_ends_of_a_silent_path_stop_promptly() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "silent stop");
+    let sender = path_sender("silent-stop", "silent stop", false);
     let path = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
     let receiver = path_receiver(&discovery, "silent-stop", path.addr, sink.clone());
@@ -2854,7 +2891,7 @@ fn both_ends_of_a_silent_path_stop_promptly() {
 #[test]
 fn a_path_quiet_for_a_moment_is_kept() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "quiet");
+    let sender = path_sender("quiet-paths", "quiet", false);
     let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
     let id = "quiet-paths";
@@ -2932,7 +2969,7 @@ fn engine_log(names: &[&str]) -> String {
 fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
     keep_engine_log();
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = sender(&discovery, "comes back");
+    let sender = path_sender("comes-back-paths", "comes back", false);
     // Loopback ranks below every other link, so the sender's addresses on
     // this machine's network rank better than the path it starts on.
     let worse = Path::to(([127, 0, 0, 1], sender.port()).into());
@@ -3059,23 +3096,7 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
 #[test]
 fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = Sender::start(
-        SenderConfig {
-            id: "test-sender-left-behind".into(),
-            name: "left behind".into(),
-            port: 0,
-            bind: None,
-            pairing: None,
-            codec: Codec::Jpeg,
-            quality: 90,
-            adaptive_quality: true,
-            has_video: true,
-            audio_tracks: 0b11,
-        },
-        &discovery,
-        |_| {},
-    )
-    .expect("sender starts");
+    let sender = path_sender("left-behind-paths", "left behind", true);
     let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
     let id = "left-behind-paths";

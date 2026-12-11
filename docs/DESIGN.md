@@ -219,6 +219,10 @@ for it with a Hello capability, as `VideoPart` is.
   `codecs=hevc,jpeg`, `video=0|1`, `audio=0|1`, `ver`.
 - **Names.** Each start of a sender announces as instance `<id>-<port>` on
   host `obs-teleport-rs-<id prefix>-<port>.local.`, without probing.
+  Long canvas IDs use a digest of the complete ID in the instance label
+  to fit the 63-byte limit. TXT and Hello retain the original ID. Every
+  discovered connection checks Hello against the selected ID, including
+  remembered addresses and alternate paths. Manual addresses accept any ID.
   Restarted under the old names, its records matched the old ones but for
   the port, so the old one's goodbye and mdns-sd's once-a-second multicast
   limit hid the new port from receivers. Receivers keep one entry per `id`,
@@ -527,6 +531,10 @@ out darker on the receiver.
   from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
   the one the receiver already had, and the first frame or two of any
   connection come late, which is what the 100 ms leaves out.
+  After 3 s without usable video samples, sound starts with zero delay.
+  The pacer takes ownership of decoded buffers and returns reusable storage.
+  It keeps up to 240 frames or 192 MiB per source, allowing a single larger
+  frame. At capacity it rejects arrivals to preserve the next release.
   Audio-track sources play at the delay of the picture source of the same
   sender and follow it when it picks again. A sender that lists
   `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
@@ -565,15 +573,17 @@ out darker on the receiver.
   settings), so the user's own offset and any delay they add to the
   filter are kept, and microphone and camera keep their relation. The
   changes run as OBS UI tasks; removing the source takes them back.
-- **Latency readout.** At hand-off to OBS: `latency = now - (capture_ts + offset)`.
-  This is capture to receiver output, and it excludes only OBS's own compositing on
-  the receiver. Break it down into sender queue + encode, network + receive
+- **Latency readout.** At the decoder’s handoff to the receiver sink,
+  `latency = now - (capture_ts + offset)`. Playback delay and OBS compositing
+  are excluded. The stages include sender queue + encode, network + receive
   queue, decode, and RTT. Shown as an info line in the source properties
   (updated by its Refresh button: the properties API has no timer) and logged
   every 60 s, with p50/p95 over that minute. The receiver shows no media until
   the first Pong, so every timestamp handed to OBS is mapped.
   Docs say exactly which interval it covers.
-- **Stats.** Receiver: fps in/out, dropped frames, bitrate, decode backend
+- **Stats.** Receiver properties separate received and decoded frames per
+  connection from pacing, queue depth, pacer drops and OBS submissions for
+  the life of the source. Logs include frame rates, drops, bitrate and decode backend
   (hardware/software/JPEG). Sender (Tools dialog, per receiver): address, codec,
   queue depth, drops, and the link estimate from the receiver's reports (§4).
 - **Field log.** For reports after a stream, OBS's log gets one line per

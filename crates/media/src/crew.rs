@@ -12,7 +12,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// One call's work: `count` indices, each claimed once.
 struct Batch {
@@ -96,7 +96,43 @@ impl Batch {
     }
 }
 
+/// Workers share the queue, while the module owns their join handles.
+/// The owner signals shutdown under the queue lock before joining.
+pub(crate) struct Pool<T> {
+    pub shared: Arc<T>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + Sync + 'static> Pool<T> {
+    pub fn start(state: T, prefix: &str, count: usize, serve: fn(&T)) -> Self {
+        let shared = Arc::new(state);
+        let handles = (0..count)
+            .filter_map(|i| {
+                let state = shared.clone();
+                std::thread::Builder::new()
+                    .name(format!("{prefix}-{i}"))
+                    .spawn(move || serve(&state))
+                    .ok()
+            })
+            .collect();
+        Self { shared, handles }
+    }
+
+    pub fn count(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn join(self) {
+        for handle in self.handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+static CREW: Mutex<Option<Pool<Crew>>> = Mutex::new(None);
+
 pub(crate) struct Crew {
+    stopping: AtomicBool,
     queue: Mutex<VecDeque<Arc<Batch>>>,
     work_ready: Condvar,
     helpers: AtomicUsize,
@@ -109,24 +145,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Crew {
     /// The process's crew of `helpers` threads, started on first use. None
     /// when no thread could start.
-    pub(crate) fn get(helpers: usize) -> Option<&'static Crew> {
-        static CREW: OnceLock<Option<&'static Crew>> = OnceLock::new();
-        *CREW.get_or_init(|| {
-            let crew: &'static Crew = Box::leak(Box::new(Crew {
+    pub(crate) fn get(helpers: usize) -> Option<Arc<Crew>> {
+        let mut slot = lock(&CREW);
+        let pool = slot.get_or_insert_with(|| {
+            let crew = Crew {
                 queue: Mutex::new(VecDeque::new()),
                 work_ready: Condvar::new(),
                 helpers: AtomicUsize::new(0),
-            }));
-            for i in 0..helpers {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("teleport-jpeg-{i}"))
-                    .spawn(move || crew.serve());
-                if spawned.is_ok() {
-                    crew.helpers.fetch_add(1, Ordering::Relaxed);
-                }
+                stopping: AtomicBool::new(false),
+            };
+            let pool = Pool::start(crew, "teleport-jpeg", helpers, Crew::serve);
+            pool.shared.helpers.store(pool.count(), Ordering::Relaxed);
+            pool
+        });
+        (pool.count() > 0).then(|| pool.shared.clone())
+    }
+
+    pub(crate) fn shutdown() {
+        let pool = lock(&CREW).take();
+        if let Some(pool) = pool {
+            {
+                let _queue = lock(&pool.shared.queue);
+                pool.shared.stopping.store(true, Ordering::Relaxed);
+                pool.shared.work_ready.notify_all();
             }
-            (crew.helpers.load(Ordering::Relaxed) > 0).then_some(crew)
-        })
+            pool.join();
+        }
     }
 
     /// Threads besides a caller.
@@ -145,6 +189,9 @@ impl Crew {
                     }
                     if let Some(batch) = queue.front() {
                         break batch.clone();
+                    }
+                    if self.stopping.load(Ordering::Relaxed) {
+                        return;
                     }
                     queue = self
                         .work_ready
@@ -264,6 +311,7 @@ mod tests {
         let crew = Crew::get(3).unwrap();
         std::thread::scope(|scope| {
             for t in 0..4 {
+                let crew = crew.clone();
                 scope.spawn(move || {
                     for _ in 0..200 {
                         let sum = AtomicUsize::new(0);
@@ -386,6 +434,7 @@ mod tests {
         let crew = Crew::get(3).unwrap();
         std::thread::scope(|scope| {
             for t in 0..4 {
+                let crew = crew.clone();
                 scope.spawn(move || {
                     for round in 0..100 {
                         let worked: Vec<AtomicUsize> =

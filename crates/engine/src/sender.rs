@@ -174,6 +174,31 @@ impl Sender {
         discovery: &Discovery,
         on_receivers: impl Fn(Receivers) + Send + Sync + 'static,
     ) -> io::Result<Sender> {
+        let mut sender = Self::listen(config, on_receivers)?;
+        let shared = &sender.shared;
+        let port = sender.port;
+        let config_bind = shared.config.bind;
+        let announce = Announce {
+            id: shared.config.id.clone(),
+            name: shared.config.name.clone(),
+            protocol: PROTOCOL_VERSION,
+            auth: auth(&shared.config),
+            codecs: vec![shared.config.codec],
+            has_audio: shared.config.audio_tracks != 0,
+            has_video: shared.config.has_video,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        sender.announcer = Some(discovery.announce(&announce, port, config_bind)?);
+        log::info!("sender '{}' listening on port {port}", announce.name);
+        Ok(sender)
+    }
+
+    /// Starts TCP without advertising it. Useful when a relay advertises
+    /// its own endpoints and clients must always go through that relay.
+    pub fn listen(
+        config: SenderConfig,
+        on_receivers: impl Fn(Receivers) + Send + Sync + 'static,
+    ) -> io::Result<Sender> {
         let config = SenderConfig {
             name: crate::util::fit_name(config.name),
             ..config
@@ -224,27 +249,13 @@ impl Sender {
             })?);
         }
 
-        let config_bind = shared.config.bind;
-        let announce = Announce {
-            id: shared.config.id.clone(),
-            name: shared.config.name.clone(),
-            protocol: PROTOCOL_VERSION,
-            auth: auth(&shared.config),
-            codecs: vec![shared.config.codec],
-            has_audio: shared.config.audio_tracks != 0,
-            has_video: shared.config.has_video,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        };
-        let mut sender = Sender {
+        Ok(Sender {
             shared,
             jobs: Some(jobs_tx),
             threads,
             announcer: None,
             port,
-        };
-        sender.announcer = Some(discovery.announce(&announce, port, config_bind)?);
-        log::info!("sender '{}' listening on port {port}", announce.name);
-        Ok(sender)
+        })
     }
 
     /// The TCP port actually bound.
@@ -358,6 +369,11 @@ impl Sender {
         if !shared.config.has_video || shared.config.codec == Codec::Jpeg {
             return;
         }
+        let mut bytes = Vec::new();
+        if let Err(e) = proto::encode_video(&mut bytes, timestamp_ns, keyframe, false, data, &[]) {
+            log::warn!("{}: packet not sent: {e}", shared.context());
+            return;
+        }
         let mut stream = lock(&shared.stream);
         let changed = stream.as_ref().and_then(|info| info.video.as_ref()) != Some(video);
         if changed {
@@ -365,12 +381,12 @@ impl Sender {
         }
         {
             let mut gop = lock(&shared.gop);
-            if keyframe {
+            if keyframe || changed {
                 gop.clear();
             }
             // Before the first keyframe nothing decodes; keep nothing.
             if keyframe || !gop.packets.is_empty() {
-                if gop.bytes + data.len() > MAX_GOP_BYTES {
+                if gop.bytes + bytes.len() > MAX_GOP_BYTES {
                     log::warn!(
                         "{}: group of pictures over {} MiB; late joiners wait for a keyframe",
                         shared.context(),
@@ -378,23 +394,23 @@ impl Sender {
                     );
                     gop.clear();
                 } else {
-                    gop.bytes += data.len();
-                    gop.packets.push(CachedPacket {
-                        timestamp_ns,
-                        keyframe,
-                        data: data.into(),
-                    });
+                    // Cache wire-ready packets. A join or a retry only clones
+                    // Arc handles while the live stream is locked.
+                    let mut replay = Vec::with_capacity(bytes.len());
+                    if proto::encode_video(&mut replay, timestamp_ns, keyframe, true, data, &[])
+                        .is_ok()
+                    {
+                        gop.bytes += replay.len();
+                        let mut item = Item::video(timestamp_ns, keyframe, Arc::new(replay));
+                        item.catch_up = true;
+                        gop.packets.push(item);
+                    }
                 }
             }
         }
-        let mut bytes = Vec::new();
-        match proto::encode_video(&mut bytes, timestamp_ns, keyframe, false, data, &[]) {
-            Ok(()) => shared
-                .broadcast_to(Item::video(timestamp_ns, keyframe, Arc::new(bytes)), |c| {
-                    c.video
-                }),
-            Err(e) => log::warn!("{}: packet not sent: {e}", shared.context()),
-        }
+        shared.broadcast_to(Item::video(timestamp_ns, keyframe, Arc::new(bytes)), |c| {
+            c.video
+        });
     }
 
     /// Queues one audio packet of `track` (OBS mix index, 0..6): `planes`
@@ -553,20 +569,7 @@ impl Shared {
             *last = Some(Instant::now());
         }
         for packet in &lock(&self.gop).packets {
-            let mut bytes = Vec::new();
-            let encoded = proto::encode_video(
-                &mut bytes,
-                packet.timestamp_ns,
-                packet.keyframe,
-                true,
-                &packet.data,
-                &[],
-            );
-            if encoded.is_ok() {
-                let mut item = Item::video(packet.timestamp_ns, packet.keyframe, Arc::new(bytes));
-                item.catch_up = true;
-                conn.push(item, self.context());
-            }
+            conn.push(packet.clone(), self.context());
         }
     }
 
@@ -665,9 +668,13 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                 let in_parts = parts && !frame.format().has_alpha();
                 jpeg.clear();
                 let encoded = if in_parts {
-                    encoder.encode_parts(&frame, quality, &mut jpeg, &mut |part| {
-                        shared.send_part(job.timestamp_ns, part)
-                    })
+                    let mut send =
+                        |part: media::jpeg::Part<'_>| shared.send_part(job.timestamp_ns, part);
+                    if whole {
+                        encoder.encode_parts(&frame, quality, &mut jpeg, &mut send)
+                    } else {
+                        encoder.stream_parts(&frame, quality, &mut jpeg, &mut send)
+                    }
                 } else {
                     encoder.encode(&frame, quality, &mut jpeg)
                 };
@@ -1117,7 +1124,7 @@ fn bye(reason: ByeReason) -> Message {
 /// Packets since the last keyframe, keyframe first.
 #[derive(Default)]
 struct Gop {
-    packets: Vec<CachedPacket>,
+    packets: Vec<Item>,
     bytes: usize,
 }
 
@@ -1126,12 +1133,6 @@ impl Gop {
         self.packets.clear();
         self.bytes = 0;
     }
-}
-
-struct CachedPacket {
-    timestamp_ns: u64,
-    keyframe: bool,
-    data: Box<[u8]>,
 }
 
 #[derive(Clone)]

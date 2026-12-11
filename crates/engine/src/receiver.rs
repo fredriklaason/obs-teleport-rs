@@ -1,7 +1,7 @@
 //! Receiver: finds and connects to one sender, decodes in parallel and hands
 //! frames to OBS in order through a [`FrameSink`] (docs/DESIGN.md §5, §8, §9).
 //!
-//! Threads: one connection thread (connect, handshake, read), one JPEG and
+//! Threads: one connection thread (connect, handshake, read). Video adds a JPEG and
 //! one H.264/HEVC decode thread. A JPEG frame that arrives in parts decodes
 //! strip by strip as its parts arrive, on `media::jpeg`'s decode threads, and
 //! is shown from the one that finishes it. While a connection streams, a
@@ -18,8 +18,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver as Rx, Sender as Tx, TrySendError, bounded};
-use media::jpeg::{Canceller, PartDecoder, PartedFrame};
-use media::video::{VideoCodec, VideoDecoder};
+mod jpeg;
+mod video;
+use jpeg::{Parts, decode_worker};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::Auth;
 use proto::clock::{ClockEstimator, Exchange};
@@ -29,6 +30,7 @@ use proto::{
     Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Subscribe,
     Transfer, Video, VideoPart,
 };
+use video::{close_decoder, send_unless_stopped, stream_decode_worker, warm_up_decoder};
 
 use crate::clock;
 use crate::discovery::{Discovery, is_link_local};
@@ -232,10 +234,13 @@ pub enum Status {
 /// Why a session ended, as the status to show until the next attempt.
 /// Boxed: a [`Status`] is large, and this is the error of every step of a
 /// session.
-struct Ended(Box<Status>);
+enum Ended {
+    Status(Box<Status>),
+    WrongSender,
+}
 
 fn ended(status: Status) -> Ended {
-    Ended(Box::new(status))
+    Ended::Status(Box::new(status))
 }
 
 impl From<io::Error> for Ended {
@@ -250,6 +255,19 @@ pub trait FrameSink: Send + Sync + 'static {
     /// One frame to show at `timestamp_ns` (local clock), with the colour
     /// matrix and transfer function (SDR, PQ or HLG) to show it with.
     fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo, transfer: Transfer);
+    /// Sinks that queue frames may swap this buffer for a spare. Other
+    /// sinks borrow the decoder's pixels for the duration of the call.
+    fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        if let Some(view) = frame.as_frame_ref() {
+            self.video(&view, timestamp_ns, color, transfer);
+        }
+    }
     fn audio(&self, audio: &AudioFrame<'_>);
     /// Stop showing anything: no frame was shown for
     /// [`ReceiverConfig::hold`] after the connection ended. Until then the
@@ -384,14 +402,14 @@ impl Shared {
     /// Hands a decoded frame to the sink, on the thread that decoded it.
     /// `None` (a failed decode) counts as dropped. Frames from an older
     /// connection and catch-up frames are not shown.
-    fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&OwnedFrame>) {
+    fn present(&self, meta: Meta, decode_ns: u64, frame: Option<&mut OwnedFrame>) {
         if meta.catch_up
             || meta.generation != self.generation.load(Ordering::Acquire)
             || self.shown_before(meta.generation, meta.timestamp_ns, false)
         {
             return;
         }
-        let shown = frame.and_then(OwnedFrame::as_frame_ref);
+        let shown = frame.filter(|f| f.format().is_some());
         let (Some(frame), Some(capture)) = (shown, self.to_local(meta.timestamp_ns)) else {
             lock(&self.stats).dropped();
             return;
@@ -404,9 +422,9 @@ impl Shared {
             )
         };
         self.held_since.store(0, Ordering::Relaxed);
-        self.sink.video(&frame, capture, &color, transfer);
-        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         let now = clock::now();
+        self.sink.video_owned(frame, capture, &color, transfer);
+        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
         self.caught_up(now);
     }
@@ -417,7 +435,7 @@ impl Shared {
     /// finish out of order. The check and the hand-off happen under one
     /// lock, so frames never go backwards; a larger step back is a source
     /// whose timestamps restarted, and is shown.
-    fn present_jpeg(&self, meta: Meta, decode_ns: u64, frame: &OwnedFrame) {
+    fn present_jpeg(&self, meta: Meta, decode_ns: u64, frame: &mut OwnedFrame) {
         let mut newest = lock(&self.newest_jpeg);
         let (generation, timestamp_ns) = *newest;
         let behind = timestamp_ns.saturating_sub(meta.timestamp_ns);
@@ -641,13 +659,11 @@ impl Receiver {
         let (jobs_tx, jobs_rx) = bounded::<Job>(JPEG_QUEUE);
         let (stream_tx, stream_rx) = bounded::<Job>(STREAM_QUEUE);
         let mut threads = Vec::new();
-        {
-            let shared = shared.clone();
+        if shared.config.video {
+            let jpeg = shared.clone();
             threads.push(spawn("teleport-decode", move || {
-                crate::util::keep_running("JPEG decoder", || decode_worker(&shared, &jobs_rx))
+                crate::util::keep_running("JPEG decoder", || decode_worker(&jpeg, &jobs_rx))
             })?);
-        }
-        {
             let shared = shared.clone();
             threads.push(spawn("teleport-video-decode", move || {
                 crate::util::keep_running("video decoder", || {
@@ -733,11 +749,19 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
     // A path that answered while the last connection was quiet: the next
     // session runs over it, with no race of its own.
     let mut handover: Option<Handover> = None;
+    // Do not repeatedly choose a fast stale address over the real sender.
+    let mut mismatches = Vec::new();
     while !shared.stop.load(Ordering::Acquire) {
         let (opening, route) = match handover.take() {
             Some(Handover { conn, route }) => (Opening::Handshaken(Box::new(conn)), route),
             None => {
-                let candidates = reachable(shared, resolve(shared));
+                let mut candidates = reachable(shared, resolve(shared));
+                candidates.retain(|a| !mismatches.contains(a));
+                if candidates.is_empty() && !mismatches.is_empty() {
+                    mismatches.clear();
+                    shared.idle(RECONNECT_DELAY);
+                    continue;
+                }
                 if candidates.is_empty() {
                     report(Status::Searching);
                     shared.idle(retry(quick_until, SEARCH_RETRY));
@@ -828,7 +852,15 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 handover = Some(next);
                 status
             }
-            Ok(Err(Ended(status))) => *status,
+            Ok(Err(Ended::Status(status))) => *status,
+            Ok(Err(Ended::WrongSender)) => {
+                mismatches.push(addr);
+                report(Status::Disconnected(format!(
+                    "{addr} belongs to another sender"
+                )));
+                lock(&shared.socket).take();
+                continue;
+            }
             // A panic costs the connection, not the receiver (docs/DESIGN.md
             // D7). Shutting the socket down ends the session's pinger.
             Err(_) => {
@@ -842,6 +874,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 Status::Disconnected("internal error".into())
             }
         };
+        mismatches.clear();
         let tcp = lock(&shared.socket).as_ref().and_then(crate::tcpinfo::read);
         if let Some(summary) = lock(&shared.stats).session_summary(clock::now(), tcp) {
             log::info!("{}: {summary}", shared.config.name);
@@ -1172,6 +1205,7 @@ fn session(
 /// path can be tried on a thread that holds nothing of the receiver's.
 #[derive(Clone)]
 struct Asks {
+    expected_id: Option<String>,
     hello: Hello,
     pairing: Option<PairingCode>,
     subscribe: Subscribe,
@@ -1180,6 +1214,10 @@ struct Asks {
 impl Asks {
     fn of(config: &ReceiverConfig) -> Asks {
         Asks {
+            expected_id: match &config.target {
+                Target::Manual(_) => None,
+                Target::Discovered { id, .. } => Some(id.clone()),
+            },
             hello: Hello {
                 protocol: PROTOCOL_VERSION,
                 plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1257,6 +1295,9 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
             )));
         }
     };
+    if asks.expected_id.as_ref().is_some_and(|id| *id != sender.id) {
+        return Err(Ended::WrongSender);
+    }
     let encrypted = sender.auth == Auth::Paired;
     let liveness = Arc::new(Liveness::default());
     let watched = |socket: &TcpStream| -> io::Result<BufReader<Watched<TcpStream>>> {
@@ -2433,9 +2474,18 @@ fn read_media(
     decoders: &Decoders,
     liveness: &Liveness,
 ) -> io::Result<()> {
-    let mut parts = Parts::new(shared, generation);
-    let result = read_messages(shared, stream, generation, decoders, &mut parts, liveness);
-    parts.finish(shared);
+    let mut parts = shared.config.video.then(|| Parts::new(shared, generation));
+    let result = read_messages(
+        shared,
+        stream,
+        generation,
+        decoders,
+        parts.as_mut(),
+        liveness,
+    );
+    if let Some(parts) = parts {
+        parts.finish(shared);
+    }
     result
 }
 
@@ -2444,7 +2494,7 @@ fn read_messages(
     stream: &mut dyn Read,
     generation: u64,
     decoders: &Decoders,
-    parts: &mut Parts,
+    mut parts: Option<&mut Parts>,
     liveness: &Liveness,
 ) -> io::Result<()> {
     let mut last_log = clock::now();
@@ -2541,7 +2591,11 @@ fn read_messages(
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
-            Message::VideoPart(part) => parts.add(shared, part),
+            Message::VideoPart(part) => {
+                if let Some(parts) = parts.as_deref_mut() {
+                    parts.add(shared, part);
+                }
+            }
             Message::Audio(audio) => {
                 let available = lock(&shared.stream).audio_tracks;
                 if shared.config.audio.playing(available) != Some(audio.track)
@@ -2612,60 +2666,6 @@ fn read_error(e: proto::ReadError) -> io::Error {
     }
 }
 
-/// Decodes JPEG frames in arrival order and shows each as soon as it is done.
-fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
-    let mut decoder = match media::jpeg::Decoder::new() {
-        Ok(decoder) => decoder,
-        Err(e) => {
-            log::error!("JPEG decoder unavailable: {e}");
-            return;
-        }
-    };
-    // The sink copies what it is shown, so one frame is reused.
-    let mut frame = OwnedFrame::new();
-    for job in jobs.iter() {
-        if job.generation != shared.generation.load(Ordering::Acquire)
-            || shared.skip_late(&job, jobs)
-        {
-            continue;
-        }
-        let started = Instant::now();
-        // A panic costs the frame, not the receiver (docs/DESIGN.md D7).
-        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decoder.decode(&job.data, &mut frame)?;
-            // Bad alpha costs the transparency, not the frame.
-            if !job.alpha.is_empty()
-                && let Err(e) = decoder.decode_alpha(&job.alpha, &mut frame)
-            {
-                shared
-                    .decode_errors
-                    .hit(format_args!("{}: alpha: {e}", shared.config.name));
-                decoder.decode(&job.data, &mut frame)?;
-            }
-            Ok(())
-        }))
-        .unwrap_or_else(|_| {
-            if let Ok(fresh) = media::jpeg::Decoder::new() {
-                decoder = fresh;
-            }
-            Err(media::jpeg::Error::Codec("decoder panicked".into()))
-        });
-        let decode_ns = started.elapsed().as_nanos() as u64;
-        match decoded {
-            Ok(()) => {
-                shared.decode_errors.clear(&shared.config.name);
-                shared.present_jpeg(job.meta(), decode_ns, &frame);
-            }
-            Err(e) => {
-                shared
-                    .decode_errors
-                    .hit(format_args!("{}: {e}", shared.config.name));
-                shared.present(job.meta(), decode_ns, None);
-            }
-        }
-    }
-}
-
 /// Codecs this receiver can decode, best first, then the capability to
 /// take JPEG frames in parts.
 fn decodable() -> Vec<Codec> {
@@ -2678,460 +2678,6 @@ fn decodable() -> Vec<Codec> {
     };
     codecs.push(Codec::JpegStrips);
     codecs
-}
-
-/// Frame buffers for JPEG frames in parts: one can finish decoding while
-/// the next arrives. A frame that starts while both decode is dropped.
-const PART_FRAMES: usize = 2;
-
-/// JPEG frames arriving in parts, on the connection thread: each part goes
-/// to its strip's decoder at once, and the decode thread that finishes a
-/// frame shows it.
-struct Parts {
-    decoder: Option<PartDecoder>,
-    /// Frame buffers not decoding.
-    free: (Tx<OwnedFrame>, Rx<OwnedFrame>),
-    /// The frame whose parts are arriving.
-    current: Option<Incoming>,
-    /// The last frame whose parts all arrived, by timestamp, while it may
-    /// still be decoding: given up if it is late once the next one has
-    /// arrived too, as a late whole frame is when a newer one waits.
-    previous: Option<(u64, Canceller)>,
-    /// The frame whose bytes are being counted.
-    tally: Option<Tally>,
-    generation: u64,
-}
-
-/// A frame arriving in parts, for the stats.
-struct Tally {
-    timestamp_ns: u64,
-    /// Bytes of its first part and of every part since.
-    first_bytes: usize,
-    bytes: usize,
-    /// When its first part arrived.
-    first_at: u64,
-}
-
-struct Incoming {
-    timestamp_ns: u64,
-    frame: PartedFrame,
-    /// When its last part arrived, for the stats.
-    arrived: Arc<AtomicU64>,
-}
-
-impl Parts {
-    fn new(shared: &Shared, generation: u64) -> Parts {
-        let decoder = PartDecoder::new()
-            .inspect_err(|e| {
-                log::error!(
-                    "{}: JPEG decoder for parts unavailable: {e}",
-                    shared.config.name
-                )
-            })
-            .ok();
-        let free = bounded(PART_FRAMES);
-        for _ in 0..PART_FRAMES {
-            let _ = free.0.try_send(OwnedFrame::new());
-        }
-        Parts {
-            decoder,
-            free,
-            current: None,
-            previous: None,
-            tally: None,
-            generation,
-        }
-    }
-
-    fn add(&mut self, shared: &Arc<Shared>, part: VideoPart) {
-        let now = clock::now();
-        match &mut self.tally {
-            Some(tally) if tally.timestamp_ns == part.timestamp_ns => {
-                tally.bytes += part.data.len();
-            }
-            tally => {
-                *tally = Some(Tally {
-                    timestamp_ns: part.timestamp_ns,
-                    first_bytes: part.data.len(),
-                    bytes: part.data.len(),
-                    first_at: now,
-                });
-                shared.first_part(now, part.timestamp_ns);
-            }
-        }
-        if part.last
-            && let Some(tally) = self.tally.take()
-        {
-            lock(&shared.stats).arrived(now, tally.bytes);
-            lock(&shared.stats).train(
-                now,
-                tally.bytes - tally.first_bytes,
-                now.saturating_sub(tally.first_at),
-            );
-        }
-        if part.index == 0 {
-            self.start(shared, part, now);
-            return;
-        }
-        // Its frame was dropped at its first part, already counted.
-        let Some(incoming) = self.current.as_mut() else {
-            return;
-        };
-        if incoming.timestamp_ns != part.timestamp_ns {
-            self.abandon(shared, "a part of another frame arrived before the last");
-            return;
-        }
-        let timestamp_ns = incoming.timestamp_ns;
-        if part.last {
-            incoming.arrived.store(now, Ordering::Relaxed);
-        }
-        if let Err(e) = incoming.frame.add(part.index, part.last, part.data) {
-            self.abandon(shared, &e.to_string());
-            return;
-        }
-        if part.last {
-            let incoming = self.current.take().expect("checked above");
-            self.arrived(shared, timestamp_ns, incoming.frame.canceller());
-        }
-    }
-
-    /// A frame's last part was added: the frame before it, if late and
-    /// still decoding, gives way to it.
-    fn arrived(&mut self, shared: &Shared, timestamp_ns: u64, frame: Canceller) {
-        if let Some((before, canceller)) = self.previous.replace((timestamp_ns, frame))
-            && shared.late(before)
-            && canceller.cancel()
-        {
-            shared.dropped_behind(before);
-        }
-    }
-
-    fn start(&mut self, shared: &Arc<Shared>, part: VideoPart, now: u64) {
-        if self.current.is_some() {
-            self.abandon(shared, "a frame ended without its last part");
-        }
-        let (Some(decoder), Ok(frame)) = (self.decoder.as_mut(), self.free.1.try_recv()) else {
-            // Both frame buffers are decoding: never wait (docs/DESIGN.md §8).
-            shared.dropped_behind(part.timestamp_ns);
-            return;
-        };
-        let meta = Meta {
-            generation: self.generation,
-            timestamp_ns: part.timestamp_ns,
-            arrived: now,
-            catch_up: false,
-        };
-        let arrived = Arc::new(AtomicU64::new(now));
-        let done = {
-            let (shared, free, arrived) = (shared.clone(), self.free.0.clone(), arrived.clone());
-            move |frame: OwnedFrame, result: Result<Duration, media::jpeg::Error>| {
-                let meta = Meta {
-                    arrived: arrived.load(Ordering::Relaxed),
-                    ..meta
-                };
-                // A panic costs the frame, not its buffer (docs/DESIGN.md D7).
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match result {
-                    // Counted where it was given up.
-                    Err(media::jpeg::Error::Abandoned) => {}
-                    Err(e) => {
-                        shared
-                            .decode_errors
-                            .hit(format_args!("{}: {e}", shared.config.name));
-                        shared.present(meta, 0, None);
-                    }
-                    Ok(decode) => {
-                        shared.decode_errors.clear(&shared.config.name);
-                        shared.present_jpeg(meta, decode.as_nanos() as u64, &frame);
-                    }
-                }));
-                let _ = free.try_send(frame);
-            }
-        };
-        let Some(frame) = decoder.start(part.data, part.last, frame, done) else {
-            return;
-        };
-        if part.last {
-            self.arrived(shared, part.timestamp_ns, frame.canceller());
-        } else {
-            self.current = Some(Incoming {
-                timestamp_ns: part.timestamp_ns,
-                frame,
-                arrived,
-            });
-        }
-    }
-
-    /// Gives up the frame whose parts are arriving, and counts it dropped.
-    fn abandon(&mut self, shared: &Shared, why: &str) {
-        if self.current.take().is_some() {
-            lock(&shared.stats).dropped();
-            shared.decode_errors.hit(format_args!(
-                "{}: incomplete frame: {why}",
-                shared.config.name
-            ));
-        }
-    }
-
-    /// Gives up the frame still arriving and waits until no frame is
-    /// decoding, so none is shown after the session ends.
-    fn finish(mut self, shared: &Shared) {
-        self.current = None;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        for _ in 0..PART_FRAMES {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if self.free.1.recv_timeout(left).is_err() {
-                log::warn!(
-                    "{}: a frame in parts never finished decoding",
-                    shared.config.name
-                );
-                return;
-            }
-        }
-    }
-}
-
-/// Paces keyframe requests after decode errors. A receiver that cannot decode
-/// a stream would otherwise ask every ping, and each answer resends a whole
-/// group of pictures. The first request goes at once, later ones at doubling
-/// intervals up to [`KeyframeAsk::MAX`]; a good decode resets the pace.
-struct KeyframeAsk {
-    next: Option<Instant>,
-    interval: Duration,
-}
-
-impl KeyframeAsk {
-    const FIRST: Duration = Duration::from_secs(1);
-    const MAX: Duration = Duration::from_secs(30);
-
-    fn new() -> Self {
-        KeyframeAsk {
-            next: None,
-            interval: Self::FIRST,
-        }
-    }
-
-    /// A decode failed at `now`: whether to ask the sender for a keyframe.
-    fn failed(&mut self, now: Instant) -> bool {
-        if self.next.is_some_and(|next| now < next) {
-            return false;
-        }
-        self.next = Some(now + self.interval);
-        self.interval = (self.interval * 2).min(Self::MAX);
-        true
-    }
-
-    fn decoded(&mut self) {
-        *self = Self::new();
-    }
-}
-
-/// The open H.264/HEVC decoder and what it was opened for.
-struct OpenDecoder {
-    generation: u64,
-    codec: Codec,
-    extradata: Arc<Vec<u8>>,
-    decoder: VideoDecoder,
-}
-
-/// Decodes H.264/HEVC packets in order with one decoder per stream. After an
-/// error it drops packets until a keyframe and asks the sender for the
-/// current group of pictures.
-/// Decodes H.264/HEVC packets in order and shows each picture as soon as it
-/// is out.
-/// Asks the H.264/HEVC decoder to open for the stream as described, before
-/// its first packet: a hardware decoder can take a few hundred milliseconds
-/// to open (about 230 ms for NVDEC through VA-API).
-fn warm_up_decoder(shared: &Shared, decoders: &Decoders, generation: u64) {
-    // A full queue means the decoder is already busy with this stream.
-    if let Some(job) = stream_control(shared, generation, Work::WarmUp) {
-        let _ = decoders.stream.try_send(job);
-    }
-}
-
-/// Releases the H.264/HEVC decoder of a connection that ended. Without this
-/// an idle receiver keeps it, and a hardware decoder's GPU surfaces, until
-/// the next H.264/HEVC stream.
-fn close_decoder(shared: &Shared, decoders: &Decoders) {
-    let generation = shared.generation.load(Ordering::Acquire);
-    // Waits behind the ended stream's queued packets, which the decoder
-    // skips; it is gone only if the receiver is stopping.
-    if let Some(job) = stream_control(shared, generation, Work::Close) {
-        let _ = send_unless_stopped(shared, &decoders.stream, job);
-    }
-}
-
-/// Waits for room in a decoder's queue, but gives up once the receiver is
-/// stopping: OBS's thread is then waiting to join this one.
-fn send_unless_stopped(shared: &Shared, decoder: &Tx<Job>, mut job: Job) -> Result<(), Job> {
-    loop {
-        match decoder.send_timeout(job, Duration::from_millis(50)) {
-            Ok(()) => return Ok(()),
-            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => {
-                if shared.stop.load(Ordering::Acquire) {
-                    return Err(back);
-                }
-                job = back;
-            }
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(back)) => return Err(back),
-        }
-    }
-}
-
-/// A job without a picture for the H.264/HEVC decoder; `None` when the
-/// stream is not H.264/HEVC.
-fn stream_control(shared: &Shared, generation: u64, work: Work) -> Option<Job> {
-    let (codec, extradata) = {
-        let stream = lock(&shared.stream);
-        (stream.codec, stream.extradata.clone())
-    };
-    matches!(codec, Codec::H264 | Codec::Hevc).then(|| Job {
-        generation,
-        timestamp_ns: 0,
-        arrived: clock::now(),
-        codec,
-        extradata,
-        keyframe: false,
-        catch_up: true,
-        data: Vec::new(),
-        alpha: Vec::new(),
-        work,
-    })
-}
-
-fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
-    let mut open: Option<OpenDecoder> = None;
-    let mut awaiting_keyframe = true;
-    let mut ask = KeyframeAsk::new();
-    // The stream a decoder last failed to open for: retried on its next
-    // keyframe, not on every packet.
-    let mut failed_open: Option<(u64, Codec, Arc<Vec<u8>>)> = None;
-    // The sink copies what it is shown, so one frame is reused.
-    let mut picture = OwnedFrame::new();
-    for job in jobs.iter() {
-        if job.work == Work::Close {
-            open = None;
-            failed_open = None;
-            awaiting_keyframe = true;
-            continue;
-        }
-        let mut shown = false;
-        // Decoded, but the decoder holds the picture back for now (opening,
-        // or a packet with no picture): neither shown nor dropped.
-        let mut held = false;
-        let mut decode_ns = 0;
-        // Jobs from an older connection are neither shown nor counted.
-        let current = job.generation == shared.generation.load(Ordering::Acquire);
-        if current {
-            let reusable = open.as_ref().is_some_and(|o| {
-                o.generation == job.generation
-                    && o.codec == job.codec
-                    && o.extradata == job.extradata
-            });
-            if job.work == Work::WarmUp {
-                if !reusable {
-                    // Close the old decoder before opening the next.
-                    drop(open.take());
-                    awaiting_keyframe = true;
-                    open = open_decoder(shared, &job);
-                    failed_open = open
-                        .is_none()
-                        .then(|| (job.generation, job.codec, job.extradata.clone()));
-                }
-                continue;
-            }
-            if !reusable {
-                open = None;
-                awaiting_keyframe = true;
-                let stream = (job.generation, job.codec, job.extradata.clone());
-                if job.keyframe || failed_open.as_ref() != Some(&stream) {
-                    open = open_decoder(shared, &job);
-                    failed_open = open.is_none().then_some(stream);
-                }
-            }
-            if let Some(o) = open.as_mut()
-                && (job.keyframe || !awaiting_keyframe)
-            {
-                awaiting_keyframe = false;
-                let started = Instant::now();
-                let mut out = false;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    o.decoder.decode(&job.data, &mut |decoded| {
-                        if job.catch_up {
-                            return;
-                        }
-                        picture.copy_from(decoded);
-                        out = true;
-                    })
-                }));
-                decode_ns = started.elapsed().as_nanos() as u64;
-                match result {
-                    Ok(Ok(_)) => {
-                        if jobs.is_empty() {
-                            shared
-                                .stream_started
-                                .store(job.generation, Ordering::Release);
-                        }
-                        shared.decode_errors.clear(&shared.config.name);
-                        ask.decoded();
-                        shown = out;
-                        held = !out;
-                    }
-                    Ok(Err(e)) => {
-                        shared
-                            .decode_errors
-                            .hit(format_args!("{}: {e}", shared.config.name));
-                        o.decoder.flush();
-                        awaiting_keyframe = true;
-                        if ask.failed(Instant::now()) {
-                            shared.keyframe_wanted.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    Err(_) => {
-                        log::error!("{}: video decoder panicked", shared.config.name);
-                        open = None;
-                        if ask.failed(Instant::now()) {
-                            shared.keyframe_wanted.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        }
-        // Later packets reference this one, so it is always decoded; when
-        // it is late it is just not shown.
-        if current && !held && !shared.skip_late(&job, jobs) {
-            shared.present(job.meta(), decode_ns, shown.then_some(&picture));
-        }
-    }
-}
-
-fn open_decoder(shared: &Shared, job: &Job) -> Option<OpenDecoder> {
-    let codec = match job.codec {
-        Codec::H264 => VideoCodec::H264,
-        Codec::Hevc => VideoCodec::Hevc,
-        _ => return None,
-    };
-    match VideoDecoder::new(codec, &job.extradata, true) {
-        Ok(decoder) => {
-            let how = if decoder.is_hardware() {
-                "hardware"
-            } else {
-                "software"
-            };
-            log::info!("{}: decoding {codec:?} in {how}", shared.config.name);
-            Some(OpenDecoder {
-                generation: job.generation,
-                codec: job.codec,
-                extradata: job.extradata.clone(),
-                decoder,
-            })
-        }
-        Err(e) => {
-            shared
-                .decode_errors
-                .hit(format_args!("{}: {e}", shared.config.name));
-            None
-        }
-    }
 }
 
 /// BT.709 limited range, used only if a sender sends video before StreamInfo.
@@ -3147,34 +2693,6 @@ const DEFAULT_COLOR: ColorInfo = ColorInfo {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(name.to_owned()).spawn(f)
-}
-
-#[cfg(test)]
-mod keyframe_ask_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_decode_errors_ask_for_keyframes_ever_more_rarely() {
-        let start = Instant::now();
-        let mut ask = KeyframeAsk::new();
-        // Errors every 100 ms for two minutes.
-        let asked: Vec<u64> = (0..1200u64)
-            .filter(|i| ask.failed(start + Duration::from_millis(i * 100)))
-            .map(|i| i / 10)
-            .collect();
-        // Seconds 0, 1, 3, 7, 15, 31, then every 30.
-        assert_eq!(asked, [0, 1, 3, 7, 15, 31, 61, 91]);
-    }
-
-    #[test]
-    fn a_good_decode_lets_the_next_error_ask_at_once() {
-        let start = Instant::now();
-        let mut ask = KeyframeAsk::new();
-        assert!(ask.failed(start));
-        assert!(!ask.failed(start + Duration::from_millis(500)));
-        ask.decoded();
-        assert!(ask.failed(start + Duration::from_millis(600)));
-    }
 }
 
 #[cfg(test)]

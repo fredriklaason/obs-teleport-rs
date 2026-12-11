@@ -13,13 +13,13 @@ const MINUTE: u64 = 60 * SECOND;
 /// A snapshot for the source's properties and the minute log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stats {
-    /// Capture on the sender to hand-off to OBS on the receiver, over the
+    /// Capture to the receiver sink, before pacing or OBS, over the
     /// last minute.
     pub latency_p50_ms: f64,
     pub latency_p95_ms: f64,
     /// Median of capture to arrival: sender queue, encode and network.
     pub transit_ms: f64,
-    /// Median of arrival to hand-off: receive queue, decode and ordering.
+    /// Median of arrival to the sink: receive queue, decode and ordering.
     pub receive_ms: f64,
     /// Median JPEG decode time.
     pub decode_ms: f64,
@@ -30,7 +30,10 @@ pub struct Stats {
     /// Fastest clock-sync round trip.
     pub rtt_ms: Option<f64>,
     pub fps_in: f64,
+    /// Decoded frames handed to the sink per second, before pacing.
     pub fps_out: f64,
+    pub received_frames: u64,
+    pub decoded_frames: u64,
     pub mbit_per_s: f64,
     /// Frames lost on the receiver plus frames the sender dropped for it.
     pub dropped_frames: u64,
@@ -63,7 +66,7 @@ impl Stats {
             line += &format!(", RTT {rtt:.2}");
         }
         line += &format!(
-            " · {:.0} fps in, {:.0} out · {:.0} Mbit/s · {} dropped",
+            " · {:.0} fps in, {:.0} decoded · {:.0} Mbit/s · {} dropped",
             self.fps_in, self.fps_out, self.mbit_per_s, self.dropped_frames
         );
         line += &if self.audio_packets == 0 {
@@ -318,7 +321,7 @@ impl Recorder {
         report
     }
 
-    /// One frame handed to OBS at `now`. Times are on the local clock;
+    /// One decoded frame reaching the sink at `now`. Times are on the local clock;
     /// `capture` is the sender's capture time mapped onto it.
     pub(crate) fn presented(&mut self, now: u64, capture: u64, arrived: u64, decode_ns: u64) {
         self.session.shown += 1;
@@ -383,7 +386,7 @@ impl Recorder {
             .and_then(|t| t.receiver_text())
             .map_or(String::new(), |tcp| format!(", {tcp}"));
         Some(format!(
-            "session {}: {} frames shown of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average, {audio}{tcp}",
+            "session {}: {} frames decoded of {} received, {dropped} dropped, worst minute p95 {worst:.1} ms, {:.0} Mbit/s average, {audio}{tcp}",
             crate::util::duration(now.saturating_sub(started)),
             session.shown,
             session.received,
@@ -414,6 +417,8 @@ impl Recorder {
             sender_queue_ms: self.sender.map(|s| s.queued_ms),
             rtt_ms: self.rtt_ns.map(ms),
             fps_in: self.arrivals.iter().filter(|(at, _)| recent(*at)).count() as f64,
+            received_frames: self.session.received,
+            decoded_frames: self.session.shown,
             fps_out: self.presented.iter().filter(|p| recent(p.at)).count() as f64,
             mbit_per_s: bytes as f64 * 8.0 / 1e6,
             dropped_frames: self.dropped + self.sender.map_or(0, |s| s.dropped_frames),
@@ -455,7 +460,7 @@ mod tests {
         assert_eq!(
             recorder.session_summary(2 * MINUTE, None).as_deref(),
             Some(
-                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio"
+                "session 2m00s: 7199 frames decoded of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio"
             )
         );
         let tcp = TcpInfo {
@@ -467,7 +472,7 @@ mod tests {
         assert_eq!(
             recorder.session_summary(2 * MINUTE, Some(tcp)).as_deref(),
             Some(
-                "session 2m00s: 7199 frames shown of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio, TCP srtt 0.42 ms"
+                "session 2m00s: 7199 frames decoded of 7200 received, 1 dropped, worst minute p95 2.0 ms, 48 Mbit/s average, no audio, TCP srtt 0.42 ms"
             )
         );
     }

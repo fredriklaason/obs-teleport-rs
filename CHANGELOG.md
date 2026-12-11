@@ -10,6 +10,21 @@ the commit message. -->
 - With "Show frames as soon as they arrive", the source's sound no longer
   makes OBS add 21–42 ms of audio buffering to every source.
 
+## 1.7.0 (2026-12-11)
+
+- Video keeps playing when a slow start gives way to a fast connection.
+  If video stalls during startup, audio can start after 3 seconds.
+- Extra canvases with long IDs are discoverable. Reconnecting to a saved
+  stream skips addresses that now belong to a different sender.
+- Audio tracks release a removed picture source’s delay. Camera sync follows
+  its own filter even after a rename.
+- H.264 and HEVC handle software fallback more reliably. JPEG workers stop
+  when the plugin unloads.
+- Playback reuses video and audio buffers. Audio-only sources start fewer
+  threads, and Faster Frame Capture skips stale frames under load.
+- Source properties show frames received, decoded, queued, dropped during
+  playback and handed to OBS separately.
+
 ## 1.6.4 (2026-12-11)
 
 - Sound no longer drifts against the picture over long streams when the

@@ -30,6 +30,8 @@ const MIC_ADDED_TO: &CStr = c"sync-mic-added-to";
 const CAMERA_ADDED: &CStr = c"sync-camera-added-ms";
 const CAMERA_ADDED_TO: &CStr = c"sync-camera-added-to";
 
+const FILTER_UUID: &CStr = c"sync-camera-filter-uuid";
+
 /// OBS's Video Delay (Async) filter and its setting (obs-filters).
 const DELAY_FILTER: &CStr = c"async_delay_filter";
 const DELAY_MS: &CStr = c"delay_ms";
@@ -48,6 +50,7 @@ struct State {
     mic_added_to: String,
     camera_added: i64,
     camera_added_to: String,
+    filter_uuid: String,
     /// What the last change did, for the status line.
     note: String,
     /// Removed with the picture source: take back what it added.
@@ -69,6 +72,7 @@ impl Lineup {
             state.mic_added_to = settings.string(MIC_ADDED_TO);
             state.camera_added = settings.int(CAMERA_ADDED);
             state.camera_added_to = settings.string(CAMERA_ADDED_TO);
+            state.filter_uuid = settings.string(FILTER_UUID);
         }
         sync.choose(settings);
         sync
@@ -118,6 +122,7 @@ impl Lineup {
         settings.set_string(MIC_ADDED_TO, &state.mic_added_to);
         settings.set_int(CAMERA_ADDED, state.camera_added);
         settings.set_string(CAMERA_ADDED_TO, &state.camera_added_to);
+        settings.set_string(FILTER_UUID, &state.filter_uuid);
     }
 
     /// What the last change did, for the status line; empty for nothing.
@@ -195,36 +200,38 @@ impl Lineup {
         let camera_target = state.delay.map(|d| (d / 1_000_000) as i64);
         if state.camera_added_to != camera {
             if let Some(old) = SourceHandle::by_uuid(&state.camera_added_to)
-                && let Some(filter) = old.source().filter_by_name(FILTER_NAME)
+                && let Some(filter) = owned_filter(old.source(), state)
             {
                 old.source().remove_filter(filter.source());
             }
             state.camera_added = 0;
             state.camera_added_to.clear();
+            state.filter_uuid.clear();
         }
         if let Some(found) = SourceHandle::by_uuid(&camera) {
             let source = found.source();
             let target = camera_target.unwrap_or(state.camera_added);
-            match source.filter_by_name(FILTER_NAME) {
+            let filter = match owned_filter(source, state) {
                 Some(filter) => {
-                    let filter = filter.source();
-                    let current = filter.settings().view().int(DELAY_MS);
-                    // Keeps what the user added to our filter's delay.
+                    let current = filter.source().settings().view().int(DELAY_MS);
                     let wanted = (current - state.camera_added + target).max(0);
                     if wanted != current {
-                        set_delay(filter, wanted);
+                        set_delay(filter.source(), wanted);
                     }
+                    Some(filter)
                 }
                 None if target > 0 => add_filter(source, target),
-                None => {}
-            }
-            state.camera_added = target;
-            state.camera_added_to = camera.clone();
-            if let Some(filter) = source.filter_by_name(FILTER_NAME) {
+                None => None,
+            };
+            if let Some(filter) = filter {
+                state.filter_uuid = filter.source().uuid();
+                state.camera_added = target;
+                state.camera_added_to = camera.clone();
                 let ms = filter.source().settings().view().int(DELAY_MS);
                 notes.push(format!(
-                    "'{}' shows {ms} ms later: its {FILTER_NAME} filter.",
-                    source.name()
+                    "'{}' shows {ms} ms later: its {} filter.",
+                    source.name(),
+                    filter.source().name()
                 ));
             } else if state.delay.is_none() {
                 notes.push(format!(
@@ -250,18 +257,37 @@ fn set_delay(filter: obs::SourceRef, ms: i64) {
     filter.update(&settings);
 }
 
-fn add_filter(camera: obs::SourceRef, ms: i64) {
+fn owned_filter(camera: obs::SourceRef, state: &State) -> Option<SourceHandle> {
+    let filter = if state.filter_uuid.is_empty() {
+        // Migrate only a saved, positive contribution on this exact camera
+        // from releases that did not persist the filter UUID.
+        if state.camera_added <= 0 || state.camera_added_to != camera.uuid() {
+            return None;
+        }
+        let old = camera.filter_by_name(FILTER_NAME)?;
+        if old.source().settings().view().int(DELAY_MS) < state.camera_added {
+            return None;
+        }
+        old
+    } else {
+        camera.filter_by_uuid(&state.filter_uuid)?
+    };
+    (filter.source().kind().as_bytes() == DELAY_FILTER.to_bytes()).then_some(filter)
+}
+
+fn add_filter(camera: obs::SourceRef, ms: i64) -> Option<SourceHandle> {
     let settings = Data::new();
     settings.view().set_int(DELAY_MS, ms);
-    match SourceHandle::create(DELAY_FILTER, FILTER_NAME, Some(&settings)) {
-        // The camera keeps its own reference.
-        Some(filter) => camera.add_filter(filter.source()),
-        None => obs::log!(
-            obs::Level::Warning,
-            "no Video Delay (Async) filter in this OBS; '{}' is not delayed",
-            camera.name()
-        ),
+    let mut name = FILTER_NAME.to_string();
+    for suffix in 2.. {
+        if camera.filter_by_name(&name).is_none() {
+            break;
+        }
+        name = format!("{FILTER_NAME} {suffix}");
     }
+    let filter = SourceHandle::create(DELAY_FILTER, &name, Some(&settings))?;
+    camera.add_filter(filter.source());
+    camera.filter_by_uuid(&filter.source().uuid())
 }
 
 /// Source types that capture a microphone: Audio Input Capture on Windows,

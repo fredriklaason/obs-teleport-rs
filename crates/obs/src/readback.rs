@@ -580,7 +580,7 @@ struct Samples {
     held: Vec<u64>,
     /// Time the rendered callback took inside OBS's render.
     stage: Vec<u64>,
-    /// Ticks not staged because every surface was still being read.
+    /// Ticks skipped for lack of a surface or superseded before mapping.
     skipped: u32,
     /// Maps that failed.
     failed: u32,
@@ -597,6 +597,7 @@ struct Shape {
     out: (u32, u32),
 }
 
+#[derive(Default)]
 struct State {
     /// `None` reads the canvas back as BGRX.
     converter: Option<Converter>,
@@ -619,6 +620,47 @@ struct State {
 // SAFETY: the graphics pointers are only dereferenced by libobs, under the
 // graphics context; the state itself is behind a mutex.
 unsafe impl Send for State {}
+
+impl State {
+    fn release_surface(&mut self, job: &Job) {
+        if let Some(surface) = self
+            .surfaces
+            .iter_mut()
+            .chain(&mut self.retired)
+            .find(|s| s.planes[0] == job.planes[0])
+        {
+            surface.busy = false;
+        }
+    }
+
+    /// Keep a newer stage in flight until it has had its full GPU wait.
+    /// Once multiple frames are due, map only the latest of them.
+    fn next_due(&mut self, now: u64, map_after: u64) -> Result<Option<Job>, Duration> {
+        let Some(first) = self.pending.front() else {
+            return Ok(None);
+        };
+        let due = first.staged.saturating_add(map_after);
+        if now < due {
+            return Err(Duration::from_nanos(due - now));
+        }
+        while self
+            .pending
+            .get(1)
+            .is_some_and(|job| job.staged.saturating_add(map_after) <= now)
+        {
+            let stale = self.pending.pop_front().expect("two pending stages");
+            self.release_surface(&stale);
+            self.samples.skipped += 1;
+        }
+        Ok(self.pending.pop_front())
+    }
+
+    fn free_surface(&self) -> Option<usize> {
+        (0..self.surfaces.len())
+            .map(|offset| (self.next + offset) % self.surfaces.len())
+            .find(|&index| !self.surfaces[index].busy)
+    }
+}
 
 struct Shared {
     state: Mutex<State>,
@@ -717,17 +759,7 @@ impl MainReadback {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 converter,
-                targets: None,
-                color: None,
-                surfaces: Vec::new(),
-                surfaces_for: None,
-                retired: Vec::new(),
-                next: 0,
-                last_tick: 0,
-                pending: VecDeque::new(),
-                samples: Samples::default(),
-                shape: Shape::default(),
-                stop: false,
+                ..State::default()
             }),
             wake: Condvar::new(),
             jfif,
@@ -926,11 +958,10 @@ unsafe fn stage(shared: &Shared) {
             state.surfaces_for = Some((format, size));
             state.next = 0;
         }
-        let i = state.next;
-        if state.surfaces[i].busy {
+        let Some(i) = state.free_surface() else {
             state.samples.skipped += 1;
             return;
-        }
+        };
         let planes = state.surfaces[i].planes;
         match (&state.converter, &state.targets, &state.color) {
             (Some(converter), Some(targets), Some(output)) => {
@@ -974,12 +1005,14 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
                     report.log(name, shared, true);
                     return;
                 }
-                if let Some(job) = state.pending.pop_front() {
-                    break Some(job);
-                }
+                let wait = match state.next_due(crate::os_gettime_ns(), map_after) {
+                    Ok(Some(job)) => break Some(job),
+                    Ok(None) => Duration::from_secs(1),
+                    Err(wait) => wait,
+                };
                 state = shared
                     .wake
-                    .wait_timeout(state, Duration::from_secs(1))
+                    .wait_timeout(state, wait)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
                 // Idle (no receiver takes video, or OBS stalled): still
@@ -993,11 +1026,6 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
             report.log(name, shared, false);
             continue;
         };
-        let due = job.staged.saturating_add(map_after);
-        let now = crate::os_gettime_ns();
-        if now < due {
-            std::thread::sleep(Duration::from_nanos(due - now));
-        }
         let shape = job.format.planes(job.size.0, job.size.1);
         // Asked for before entering graphics, so nothing of the sink's runs
         // while OBS cannot render. A buffer too small is skipped like `None`.
@@ -1040,16 +1068,7 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
         let done = crate::os_gettime_ns();
         {
             let mut state = shared.lock();
-            let State {
-                surfaces, retired, ..
-            } = &mut *state;
-            if let Some(surface) = surfaces
-                .iter_mut()
-                .chain(retired.iter_mut())
-                .find(|s| s.planes[0] == job.planes[0])
-            {
-                surface.busy = false;
-            }
+            state.release_surface(&job);
             let samples = &mut state.samples;
             match mapped {
                 Some((entered, true)) => {
@@ -1175,4 +1194,51 @@ fn spread(mut ns: Vec<u64>) -> String {
         at(95),
         ns[ns.len() - 1] as f64 / 1e6
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapper_releases_only_superseded_surfaces_and_respects_the_gpu_wait() {
+        let mut state = State::default();
+        for tick in [10, 20, 30] {
+            // Opaque identifiers used only for equality, never dereferenced.
+            let planes = [
+                std::ptr::without_provenance_mut(tick as usize),
+                std::ptr::null_mut(),
+            ];
+            let surface = Surface { planes, busy: true };
+            if tick == 10 {
+                state.retired.push(surface);
+            } else {
+                state.surfaces.push(surface);
+            }
+            state.pending.push_back(Job {
+                planes,
+                tick,
+                staged: tick,
+                format: ReadbackFormat::Bgrx,
+                size: (2, 2),
+                color: ColorParams {
+                    matrix: [0.; 16],
+                    range_min: [0.; 3],
+                    range_max: [1.; 3],
+                    full_range: true,
+                },
+            });
+        }
+        assert!(matches!(state.next_due(12, 5), Err(wait) if wait == Duration::from_nanos(3)));
+        let job = state.next_due(30, 5).unwrap().unwrap();
+        assert_eq!(job.tick, 20);
+        assert!(!state.retired[0].busy);
+        assert_eq!(state.samples.skipped, 1);
+        assert_eq!(state.free_surface(), None);
+        state.release_surface(&job);
+        state.next = 1;
+        assert_eq!(state.free_surface(), Some(0));
+        assert_eq!(state.next_due(35, 5).unwrap().unwrap().tick, 30);
+        assert!(state.next_due(36, 5).unwrap().is_none());
+    }
 }
