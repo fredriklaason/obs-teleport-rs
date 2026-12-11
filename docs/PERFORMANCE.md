@@ -368,9 +368,42 @@ The smoke now credits a push from 1 ms before it.
 | first audio packet held 25 ms (debug hook), so OBS adds buffering | 0 / 300 | 300 / 300 | −0.004 ms |
 | five plain runs after the change | – | 300 in all five | 21.3 ms (no buffering) |
 
-Still open: whenever a packet lands behind the mix, OBS adds that buffering
-to every source in OBS until it restarts. A real sender's packets
-(1024 samples, sent after their last sample) always land behind it.
+That left the buffering itself. Whenever a packet lands behind the mix,
+OBS adds it to every source in OBS until OBS restarts. libobs 33.0.3's
+`audio_callback` adds buffering whenever a source that has audio ready
+starts before the window it is about to mix (`calc_min_ts`, then
+`add_audio_buffering`), and that window ends at about the time it is mixed,
+less any buffering already added. Audio with no delay arrives after its own
+timestamp, so a packet stamped there can land behind the mix. A real
+sender's packets (1024 samples, stamped at their first sample, sent after
+their last) always do.
+
+So audio with no delay is now stamped a little after its timestamp: by how
+late the connection's first packet is handed over, less how far behind the
+time OBS mixes (from the tap on OBS's mix, the least over the last second
+or two), plus 5 ms. That is 2 ms for OBS's own rule, 1 ms for its audio
+thread waking late and 2 ms for jitter. The lead then moves only when two
+one-second spans in a row want at least 1 ms more, or three want at least
+3 ms less. The audio timeline now also gets OBS's progress, so a window
+mixed past the audio is counted and taken out as in buffered mode. Before,
+the sound played a window (21.3 ms) late, or on time with 21–42 ms of
+buffering on all of OBS. Now it plays about 5 ms after it arrives, with
+OBS left alone. In the smoke that is about 7 ms after its push; a real
+sender's 1024-sample packets arrive a window after their timestamp, so
+there it is about 27 ms plus the network.
+
+| Five plain runs, 2026-12-11 | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
+|---|---|---|---|---|---|
+| "adding … audio buffering" lines in OBS's log | 0 | 0 | 0 | 0 | 0 |
+| Heard | 300 / 300 | 300 / 300 | 300 / 300 | 300 / 300 | 300 / 300 |
+| Push → sound, p50 / p95 ms | 7.2 / 7.2 | 6.7 / 6.7 | 8.0 / 8.0 | 7.1 / 7.1 | 7.4 / 7.4 |
+| Lead picked, then raised during warm-up (ms) | 5.3 → 7.7 | 5.6 → 7.3 | 1.0 → 8.5 | 4.0 → 7.6 | 4.2 → 7.9 |
+
+The first pick is low because a connection's first packets arrive while
+its clock estimate is still settling. The span rule raises it about 2 s in,
+before the smoke measures. The audio round trips through OBS (a sender with
+no picture, so also no delay) still come back sample-exact with timestamps
+spaced as sent.
 
 ### Reading the frame back sooner (prototype)
 

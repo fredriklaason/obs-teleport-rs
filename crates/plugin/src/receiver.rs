@@ -22,7 +22,7 @@ use obs::{
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
-use engine::audio_timeline::{AudioTimeline, Mixed};
+use engine::audio_timeline::{AudioTimeline, Lead, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -312,8 +312,11 @@ struct Sink {
     /// Where OBS plays this source's next audio sample. Never reset: OBS
     /// keeps its own for the source's life, across connections.
     timeline: Mutex<AudioTimeline>,
-    /// How far OBS's mixer has got, for `timeline`.
+    /// How far OBS's mixer has got, for `timeline` and `lead`.
     mixer: MixerWatch,
+    /// How far ahead of its timestamp audio with no delay is stamped, so
+    /// OBS has it before it mixes it. Per connection.
+    lead: Mutex<Lead>,
     pacer: Pacer,
     /// Whether OBS shows a frame of ours: the last one is held while the
     /// sender is gone.
@@ -327,11 +330,15 @@ struct Sink {
 }
 
 /// How far OBS's mixer has got, from a tap on track 1's mix: the end of
-/// the last window it mixed and a window's length. Each source holds its
-/// own, so it goes with the source, before the plugin unloads.
+/// the last window it mixed, a window's length, and how far behind the time
+/// it finished that end was: OBS's audio buffering, the least over the last
+/// second or two, as its audio thread sometimes wakes a little late. Each
+/// source holds its own, so it goes with the source, before the plugin
+/// unloads.
 struct MixerWatch {
     until: Arc<AtomicU64>,
     window: Arc<AtomicU64>,
+    lag: Arc<AtomicU64>,
     _tap: Option<RawAudioTap>,
 }
 
@@ -341,29 +348,65 @@ impl MixerWatch {
     const STALE_NS: u64 = 1_000_000_000;
 
     fn new() -> MixerWatch {
-        let (until, window) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (until, window, lag) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
         let tap = {
-            let (until, window) = (until.clone(), window.clone());
+            let (until, window, lag) = (until.clone(), window.clone(), lag.clone());
+            let least = Mutex::new(LeastLag::default());
             RawAudioTap::new(0, move |mixed| {
                 let rate = u64::from(mixed.info().sample_rate);
                 if let Some(length) = (u64::from(mixed.frames()) * 1_000_000_000).checked_div(rate)
                 {
+                    let (end, now) = (mixed.timestamp() + length, obs::os_gettime_ns());
+                    let least = lock(&least).add(now, now.saturating_sub(end));
                     window.store(length, Ordering::Relaxed);
-                    until.store(mixed.timestamp() + length, Ordering::Release);
+                    lag.store(least, Ordering::Relaxed);
+                    until.store(end, Ordering::Release);
                 }
             })
         };
         MixerWatch {
             until,
             window,
+            lag,
             _tap: tap,
         }
+    }
+
+    /// How far behind now OBS mixes; 0 while the mixer is not known to run.
+    fn lag(&self, now: u64) -> u64 {
+        self.get(now)
+            .map_or(0, |_| self.lag.load(Ordering::Relaxed))
     }
 
     fn get(&self, now: u64) -> Option<Mixed> {
         let until = self.until.load(Ordering::Acquire);
         let window = self.window.load(Ordering::Relaxed);
         (until > 0 && window > 0 && now < until + Self::STALE_NS).then_some(Mixed { until, window })
+    }
+}
+
+/// The least of the lags seen over the last one to two seconds.
+#[derive(Default)]
+struct LeastLag {
+    since: u64,
+    this: Option<u64>,
+    before: Option<u64>,
+}
+
+impl LeastLag {
+    /// Takes the lag seen at `now`; the least lately.
+    fn add(&mut self, now: u64, lag: u64) -> u64 {
+        if now.saturating_sub(self.since) >= 1_000_000_000 {
+            self.before = self.this.take();
+            self.since = now;
+        }
+        let this = self.this.map_or(lag, |least| least.min(lag));
+        self.this = Some(this);
+        self.before.map_or(this, |before| before.min(this))
     }
 }
 
@@ -387,6 +430,7 @@ impl Sink {
             timing: Mutex::new(Timing::default()),
             timeline: Mutex::new(AudioTimeline::new()),
             mixer: MixerWatch::new(),
+            lead: Mutex::new(Lead::new()),
             pacer: Pacer::new(SourceOutput { source, video }),
             showing: AtomicBool::new(false),
             status: Mutex::new(None),
@@ -468,20 +512,40 @@ impl FrameSink for Sink {
         match self.timed(|timing, basis, interval| timing.audio(now, basis, interval)) {
             None => {}
             // Handed over now: OBS holds it until its timestamp. With no
-            // delay it comes after its timestamp on purpose, so OBS's
-            // windows mixed past it are not counted against it.
-            Some(delay) => bridge::output_audio(
-                self.source,
-                &mut lock(&self.timeline),
-                (delay > 0).then(|| self.mixer.get(now)).flatten(),
-                audio,
-                audio.timestamp_ns.saturating_add(delay),
-            ),
+            // delay it comes after its timestamp, so it is stamped a little
+            // later, or OBS would place it in the past and add audio
+            // buffering to every source.
+            Some(delay) => {
+                let lead = if delay == 0 {
+                    let mut lead = lock(&self.lead);
+                    let before = lead.current();
+                    let picked = lead.pick(now, audio.timestamp_ns, self.mixer.lag(now));
+                    if before != Some(picked) {
+                        obs::log!(
+                            Level::Info,
+                            "'{}' plays its sound {:.1} ms after its timestamp, ahead of OBS's mix",
+                            self.source.name(),
+                            picked as f64 / 1e6
+                        );
+                    }
+                    picked
+                } else {
+                    0
+                };
+                bridge::output_audio(
+                    self.source,
+                    &mut lock(&self.timeline),
+                    self.mixer.get(now),
+                    audio,
+                    audio.timestamp_ns.saturating_add(delay + lead),
+                );
+            }
         }
     }
 
     fn clear(&self) {
         lock(&self.timing).reset();
+        lock(&self.lead).reset();
         self.showing.store(false, Ordering::Relaxed);
         self.pacer.clear();
     }
@@ -500,6 +564,7 @@ impl FrameSink for Sink {
                 timing.took_over();
             } else if moved_from.is_none() {
                 timing.reset();
+                lock(&self.lead).reset();
             }
             // A move to a better path goes on with the same stream from
             // where the path before stopped: the delay picked stays.
