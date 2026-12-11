@@ -3848,9 +3848,12 @@ unsafe fn run_smoke(
 
         let log_from = obslog::len();
         let discovery = engine::Discovery::new().map_err(|e| e.to_string())?;
-        let sender = Sender::start(
+        // Only advertise the relay. The sender must identify itself with
+        // the relay's announced id, and a direct path would bypass the cut.
+        let paths_id = "smoke-failover-paths";
+        let sender = Sender::listen(
             SenderConfig {
-                id: "smoke-failover".into(),
+                id: paths_id.into(),
                 name: "smoke failover".into(),
                 port: 0,
                 bind: None,
@@ -3861,19 +3864,15 @@ unsafe fn run_smoke(
                 has_video: true,
                 audio_tracks: 0,
             },
-            &discovery,
             |_| {},
         )
         .map_err(|e| format!("failover sender: {e}"))?;
         let upstream: std::net::SocketAddr = ([127, 0, 0, 1], sender.port()).into();
-        // The remembered path, on loopback, and one on every address,
-        // announced under an id of its own so the sender's own records
-        // (paths that cannot be silenced) are not used.
+        // The remembered path, on loopback, and one on every address.
         let remembered =
             relay::Relay::start("127.0.0.1:0", upstream).map_err(|e| format!("relay: {e}"))?;
         let announced =
             relay::Relay::start("[::]:0", upstream).map_err(|e| format!("relay: {e}"))?;
-        let paths_id = "smoke-failover-paths";
         let _announcer = discovery
             .announce(
                 &engine::proto::announce::Announce {
@@ -3948,7 +3947,7 @@ unsafe fn run_smoke(
         let pushed: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         let mut events: Vec<String> = Vec::new();
-        let (cut, revived, back_at, same_kind, counts) = std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let interval = Duration::from_nanos(16_666_667);
                 let start = Instant::now();
@@ -4061,8 +4060,11 @@ unsafe fn run_smoke(
             })();
             stop.store(true, Ordering::Release);
             result
-        })?;
-        std::thread::sleep(Duration::from_millis(300));
+        });
+        if result.is_ok() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        // Unregister before returning an error, too: the callback borrows `shown`.
         // SAFETY: as above; the output channel lets go of the source.
         unsafe {
             set_output_source(0, std::ptr::null_mut());
@@ -4070,6 +4072,7 @@ unsafe fn run_smoke(
             remove_raw(on_frame, param);
         }
         drop(sender);
+        let (cut, revived, back_at, same_kind, counts) = result?;
 
         // Each output frame's push, from its digits; black and mixed
         // frames read as none.
