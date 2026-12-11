@@ -232,10 +232,13 @@ pub enum Status {
 /// Why a session ended, as the status to show until the next attempt.
 /// Boxed: a [`Status`] is large, and this is the error of every step of a
 /// session.
-struct Ended(Box<Status>);
+enum Ended {
+    Status(Box<Status>),
+    WrongSender,
+}
 
 fn ended(status: Status) -> Ended {
-    Ended(Box::new(status))
+    Ended::Status(Box::new(status))
 }
 
 impl From<io::Error> for Ended {
@@ -733,11 +736,19 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
     // A path that answered while the last connection was quiet: the next
     // session runs over it, with no race of its own.
     let mut handover: Option<Handover> = None;
+    // Do not repeatedly choose a fast stale address over the real sender.
+    let mut mismatches = Vec::new();
     while !shared.stop.load(Ordering::Acquire) {
         let (opening, route) = match handover.take() {
             Some(Handover { conn, route }) => (Opening::Handshaken(Box::new(conn)), route),
             None => {
-                let candidates = reachable(shared, resolve(shared));
+                let mut candidates = reachable(shared, resolve(shared));
+                candidates.retain(|a| !mismatches.contains(a));
+                if candidates.is_empty() && !mismatches.is_empty() {
+                    mismatches.clear();
+                    shared.idle(RECONNECT_DELAY);
+                    continue;
+                }
                 if candidates.is_empty() {
                     report(Status::Searching);
                     shared.idle(retry(quick_until, SEARCH_RETRY));
@@ -828,7 +839,15 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 handover = Some(next);
                 status
             }
-            Ok(Err(Ended(status))) => *status,
+            Ok(Err(Ended::Status(status))) => *status,
+            Ok(Err(Ended::WrongSender)) => {
+                mismatches.push(addr);
+                report(Status::Disconnected(format!(
+                    "{addr} belongs to another sender"
+                )));
+                lock(&shared.socket).take();
+                continue;
+            }
             // A panic costs the connection, not the receiver (docs/DESIGN.md
             // D7). Shutting the socket down ends the session's pinger.
             Err(_) => {
@@ -842,6 +861,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
                 Status::Disconnected("internal error".into())
             }
         };
+        mismatches.clear();
         let tcp = lock(&shared.socket).as_ref().and_then(crate::tcpinfo::read);
         if let Some(summary) = lock(&shared.stats).session_summary(clock::now(), tcp) {
             log::info!("{}: {summary}", shared.config.name);
@@ -1172,6 +1192,7 @@ fn session(
 /// path can be tried on a thread that holds nothing of the receiver's.
 #[derive(Clone)]
 struct Asks {
+    expected_id: Option<String>,
     hello: Hello,
     pairing: Option<PairingCode>,
     subscribe: Subscribe,
@@ -1180,6 +1201,10 @@ struct Asks {
 impl Asks {
     fn of(config: &ReceiverConfig) -> Asks {
         Asks {
+            expected_id: match &config.target {
+                Target::Manual(_) => None,
+                Target::Discovered { id, .. } => Some(id.clone()),
+            },
             hello: Hello {
                 protocol: PROTOCOL_VERSION,
                 plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1257,6 +1282,9 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
             )));
         }
     };
+    if asks.expected_id.as_ref().is_some_and(|id| *id != sender.id) {
+        return Err(Ended::WrongSender);
+    }
     let encrypted = sender.auth == Auth::Paired;
     let liveness = Arc::new(Liveness::default());
     let watched = |socket: &TcpStream| -> io::Result<BufReader<Watched<TcpStream>>> {
