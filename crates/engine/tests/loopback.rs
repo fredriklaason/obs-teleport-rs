@@ -232,9 +232,12 @@ fn frames_arrive_in_capture_order_with_their_timestamps() {
     let receiver = receiver(&discovery, sender.port(), sink.clone());
     wait_connected(&sender, &[&sink]);
 
-    // Realistic capture times; the receiver maps them through the clock
-    // offset, which is within a millisecond of zero in one process.
-    let timestamp = |i: u64| 5_000_000_000 + i * 16_666_667;
+    // Realistic capture times, from now on; the receiver maps them through
+    // the clock offset, which is within a millisecond of zero in one
+    // process. A fixed time would be in the past once the process is a few
+    // seconds old, and a receiver behind under load drops late frames.
+    let start = engine::clock::now();
+    let timestamp = |i: u64| start + i * 16_666_667;
     for i in 0..40u8 {
         push_frame(&sender, 50 + i * 4, timestamp(u64::from(i)));
         std::thread::sleep(Duration::from_millis(2));
@@ -271,7 +274,7 @@ fn frames_arrive_in_capture_order_with_their_timestamps() {
         "out of order: {videos:?}"
     );
     for (timestamp_ns, luma) in &videos {
-        let i = (timestamp_ns + 8 * MS - 5_000_000_000) / 16_666_667;
+        let i = (timestamp_ns + 8 * MS - start) / 16_666_667;
         assert!(
             timestamp_ns.abs_diff(timestamp(i)) < MS,
             "frame {i}: timestamp {timestamp_ns} not within 1 ms of {}",
