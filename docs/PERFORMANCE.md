@@ -279,7 +279,9 @@ Changes, three runs each:
 - **Not changed: "Show frames as soon as they arrive".** Its sound plays
   21.3 ms (one mixing window) after its timestamp, the picture 2 to
   11 ms, so the sound trails the picture: its audio reaches OBS 2 to 4 ms
-  after its timestamp, too late for the window it starts in.
+  after its timestamp, too late for the window it starts in. Some
+  connections instead play it at its timestamp, after OBS adds audio
+  buffering (below).
 - **The largest remaining step is the sending OBS** (21 ms, 16.7 of it
   the one-tick wait for the GPU copy): see the prototype below.
 
@@ -341,6 +343,34 @@ in the past.
 | 500 ppm slow, 180 s | 19 ms in 17 windows, 20 in one, no jump | 10 730 / 10 794 | no audio buffering |
 | stalls of 60 and 150 ms, 60 s | 20 ms in all 6 windows | 3 523 / 3 600 (the frames held up in the stalls left out) | no audio buffering |
 | exact clock, the round trips through OBS | – | 94 / 94 packets back unchanged, twice | – |
+
+### Unbuffered sound that the smoke missed
+
+Measured 2026-12-11 with `cargo run --release -p xtask -- smoke
+--release` (1080p60 JPEG over localhost, OBS 33.0.3). The smoke's
+"unbuffered" line heard 300, 299, 257, 6, 3 and 0 of 300 frames across
+plain runs that day, and 0 in each of 14 older runs saved in `/tmp`; the
+buffered runs always heard about 300. OBS was not silent. With "Show frames
+as soon as they arrive", the first audio packet sometimes lands
+behind OBS's mix, and OBS then adds 21 or 42 ms of audio buffering (every
+0-heard log says so) and plays the sound exactly at its timestamp. OBS
+mixes a source from the sample of its mix at or before the source's place
+(`mix_audio` in libobs), so that sound starts up to one sample (21 µs)
+*before* its push. The smoke credited a sound only to a push at or before
+it. It matched each one to the push 40 levels earlier, 667 ms back, past its
+600 ms limit, and so counted none of it. Without buffering the sound plays a
+window late, which the smoke counted.
+
+The smoke now credits a push from 1 ms before it.
+
+| Run | Heard, counted from the push | Heard, from 1 ms before | Push → sound |
+|---|---|---|---|
+| first audio packet held 25 ms (debug hook), so OBS adds buffering | 0 / 300 | 300 / 300 | −0.004 ms |
+| five plain runs after the change | – | 300 in all five | 21.3 ms (no buffering) |
+
+Still open: whenever a packet lands behind the mix, OBS adds that buffering
+to every source in OBS until it restarts. A real sender's packets
+(1024 samples, sent after their last sample) always land behind it.
 
 ### Reading the frame back sooner (prototype)
 
