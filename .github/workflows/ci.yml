@@ -83,14 +83,13 @@ jobs:
   # Streams test patterns through the real sender and receiver on localhost.
   # The report (index.html, report.json, summary.md, frame PNGs) is uploaded
   # as an artifact; the summary also appears on the run page.
-  # Linux gates the build. macOS reports only: its 3-vCPU VM stalls now and
-  # then and misses a dozen frames on unchanged code (14 of 180 on a
-  # docs-only commit), so a red macOS harness means "look at the report",
-  # not "broken".
+  # Linux gates the build. On macOS a failed check is only a warning: its
+  # 3-vCPU VM stalls now and then and misses a dozen frames on unchanged code
+  # (14 of 180 on a docs-only commit). A build failure or a harness error
+  # (exit 2) still fails it.
   harness:
     name: harness ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ !matrix.gate }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,10 +108,19 @@ jobs:
       # in one process: 4K cannot encode and decode at 60 fps there, so CI
       # leaves it out. The default busy core (OBS's rendering on a real
       # machine) would take a third of a runner: --load 0.
-      - run: >-
-          cargo harness --seconds 3 --check --load 0 --out harness-report
-          --only jpeg-1080p60 --only jpeg-1080p60-paired --only game-1080p60
-          --only jpeg-overlay-alpha --only slow-receiver
+      # Exit 1 is "checks failed"; 2 is a harness error.
+      - env:
+          GATE: ${{ matrix.gate }}
+        run: |
+          code=0
+          cargo harness --seconds 3 --check --load 0 --out harness-report \
+            --only jpeg-1080p60 --only jpeg-1080p60-paired --only game-1080p60 \
+            --only jpeg-overlay-alpha --only slow-receiver || code=$?
+          if [ "$code" = 1 ] && [ "$GATE" = false ]; then
+            echo "::warning title=Harness checks failed on ${RUNNER_OS}::Not gating: this runner misses frames on unchanged code. See the summary and report."
+            exit 0
+          fi
+          exit "$code"
       # A minute of the long-run mode, so its code path keeps working; the
       # nightly soak workflow runs it for an hour. Its checks need minutes
       # of data, so it reports without --check.
