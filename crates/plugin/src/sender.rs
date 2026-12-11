@@ -2,14 +2,14 @@
 //! share with the program and Any Source senders.
 
 use std::ffi::CStr;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use engine::media::{OwnedFrame, PixelFormat};
 use engine::proto::Codec;
 use engine::{PairingCode, Sender, SenderConfig};
 use obs::{
     AudioFrame, ColorParams, DataRef, Filter, FilterKind, InfoKind, Level, Properties,
-    ReadbackFormat, ReadbackPlane, SourceRef, TextKind, VideoFrame,
+    ReadbackFormat, ReadbackPlane, SourceRef, SourceSignal, TextKind, VideoFrame,
 };
 
 use crate::bridge;
@@ -359,6 +359,114 @@ impl Slot {
     }
 }
 
+/// What a filter's sender should run.
+struct Wanted {
+    /// From the filter's settings; `None` if they cannot start one.
+    config: Option<SenderConfig>,
+    /// The filter's eye icon is on.
+    shown: bool,
+}
+
+type OnReceivers = Arc<dyn Fn(engine::Receivers) + Send + Sync>;
+
+/// The sender of a filter: runs what its settings describe while the filter
+/// is shown, and stops while its eye icon is off, so receivers do not list a
+/// stream that sends nothing.
+pub struct FilterSender {
+    // Dropped first: queues no swap once the lifecycle is closing.
+    _shown: Option<SourceSignal>,
+    // Then: finishes queued swaps, so the last sender drops on the thread
+    // that destroys the filter.
+    lifecycle: Arc<Lifecycle>,
+    slot: Arc<Slot>,
+    wanted: Arc<Mutex<Wanted>>,
+    on_receivers: OnReceivers,
+}
+
+impl FilterSender {
+    /// Runs nothing until `set`.
+    pub fn new(
+        filter: SourceRef,
+        on_receivers: impl Fn(engine::Receivers) + Send + Sync + 'static,
+    ) -> Self {
+        let lifecycle = Arc::new(Lifecycle::new());
+        let slot = Arc::new(Slot::new());
+        // Not `filter.enabled()`: OBS calls a filter's `create` before it
+        // marks the new source enabled. Every new source is enabled once
+        // created; loading a hidden one then emits `enable`.
+        let wanted = Arc::new(Mutex::new(Wanted {
+            config: None,
+            shown: true,
+        }));
+        let on_receivers: OnReceivers = Arc::new(on_receivers);
+        let shown = {
+            let (lifecycle, slot, wanted, on_receivers) = (
+                lifecycle.clone(),
+                slot.clone(),
+                wanted.clone(),
+                on_receivers.clone(),
+            );
+            SourceSignal::connect(filter, c"enable", move |_| {
+                lock(&wanted).shown = filter.enabled();
+                lifecycle.run(swap(&slot, &wanted, &on_receivers));
+            })
+        };
+        FilterSender {
+            _shown: shown,
+            lifecycle,
+            slot,
+            wanted,
+            on_receivers,
+        }
+    }
+
+    /// Runs the sender `config` describes while the filter is shown. An
+    /// edit swaps it once the edits settle.
+    pub fn set(&self, config: Option<SenderConfig>, edited: bool) {
+        lock(&self.wanted).config = config;
+        let swap = swap(&self.slot, &self.wanted, &self.on_receivers);
+        if edited {
+            self.lifecycle.run_latest(swap);
+        } else {
+            self.lifecycle.run(swap);
+        }
+    }
+
+    pub fn slot(&self) -> &Arc<Slot> {
+        &self.slot
+    }
+
+    /// Who is connected, as one line per receiver.
+    pub fn receivers_text(&self) -> String {
+        if lock(&self.wanted).shown {
+            self.slot.receivers_text()
+        } else {
+            "Not sending while this filter is hidden.".into()
+        }
+    }
+}
+
+/// Brings `slot` to what `wanted` holds when it runs, so swaps queued in any
+/// order end on the latest settings and eye icon.
+fn swap(
+    slot: &Arc<Slot>,
+    wanted: &Arc<Mutex<Wanted>>,
+    on_receivers: &OnReceivers,
+) -> impl FnOnce() + Send + 'static {
+    let (slot, wanted, on_receivers) = (slot.clone(), wanted.clone(), on_receivers.clone());
+    move || {
+        let desired = {
+            let wanted = lock(&wanted);
+            wanted.config.clone().filter(|_| wanted.shown)
+        };
+        slot.set(desired, move |n| on_receivers(n));
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
     if let Some(frame_ref) = bridge::frame_ref(frame) {
         sender.push_video(
@@ -445,11 +553,8 @@ pub fn push_audio(sender: &Sender, track: u8, audio: &AudioFrame<'_>) {
 
 /// Sends the source it is attached to.
 pub struct SenderFilter {
-    // Dropped first: finishes queued swaps, so the last sender drops on the
-    // thread that destroys the filter.
-    lifecycle: Lifecycle,
+    sender: FilterSender,
     kind: FilterKind,
-    sender: Arc<Slot>,
 }
 
 impl SenderFilter {
@@ -463,22 +568,15 @@ impl SenderFilter {
             self.kind.has_video(),
             u8::from(self.kind.has_audio()),
         );
-        let sender = self.sender.clone();
-        let swap = move || sender.set(config, |_| {});
-        if edited {
-            self.lifecycle.run_latest(swap);
-        } else {
-            self.lifecycle.run(swap);
-        }
+        self.sender.set(config, edited);
     }
 }
 
 impl Filter for SenderFilter {
-    fn create(settings: DataRef<'_>, _source: SourceRef, kind: FilterKind) -> Self {
+    fn create(settings: DataRef<'_>, source: SourceRef, kind: FilterKind) -> Self {
         let filter = SenderFilter {
-            lifecycle: Lifecycle::new(),
+            sender: FilterSender::new(source, |_| {}),
             kind,
-            sender: Arc::new(Slot::new()),
         };
         filter.apply(settings, false);
         filter
@@ -501,11 +599,13 @@ impl Filter for SenderFilter {
     }
 
     fn video(&self, frame: &VideoFrame<'_>) {
-        self.sender.with(|sender| push_video(sender, frame));
+        self.sender.slot().with(|sender| push_video(sender, frame));
     }
 
     fn audio(&self, audio: &AudioFrame<'_>) {
-        self.sender.with(|sender| push_audio(sender, 0, audio));
+        self.sender
+            .slot()
+            .with(|sender| push_audio(sender, 0, audio));
     }
 }
 

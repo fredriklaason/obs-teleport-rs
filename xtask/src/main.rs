@@ -510,6 +510,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type FilterAdd = unsafe extern "C" fn(*mut c_void, *mut c_void);
     type DataSetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
     type SourceUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type SetEnabled = unsafe extern "C" fn(*mut c_void, bool);
     type PostLoad = unsafe extern "C" fn();
     type DataGetBool = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
     type GetMixers = unsafe extern "C" fn(*mut c_void) -> u32;
@@ -653,6 +654,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             scene_release: func(&lib, b"obs_scene_release")?,
             filter_parent: func(&lib, b"obs_filter_get_parent")?,
             filter_remove: func(&lib, b"obs_source_filter_remove")?,
+            set_enabled: func(&lib, b"obs_source_set_enabled")?,
         }
     };
 
@@ -686,6 +688,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         scene_release: Release,
         filter_parent: Unary,
         filter_remove: FilterAdd,
+        set_enabled: SetEnabled,
     }
 
     /// Checks one registered type's display name.
@@ -914,6 +917,107 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 ))
             }
         }
+    }
+
+    /// Edits a Teleport RS (Audio) filter the way the Filters dialog does:
+    /// a new Stream Name must reach the running sender without a restart
+    /// of OBS, and turning the filter's eye icon off must stop its sender
+    /// (its port closes) until it is turned back on.
+    ///
+    /// # Safety
+    /// libobs is started and the plugin loaded.
+    unsafe fn filter_follows_edits(api: &Api) -> Result<String, String> {
+        use std::net::{SocketAddr, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let open = || TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok();
+        // SAFETY: libobs is running; `filter` is the live source created below.
+        let status = |filter: *mut c_void| unsafe {
+            let props = (api.source_properties)(filter);
+            let property = (api.properties_get)(props, c"receivers".as_ptr());
+            let raw = if property.is_null() {
+                std::ptr::null()
+            } else {
+                (api.property_description)(property)
+            };
+            let text = if raw.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw).to_string_lossy().into_owned()
+            };
+            (api.properties_destroy)(props);
+            text
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                if Instant::now() > deadline {
+                    return Err(format!("{what} within 5 s"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+
+        // SAFETY: libobs is running; every pointer passed is one libobs just
+        // returned and has not released.
+        let filter = unsafe {
+            let settings = (api.data_create)();
+            (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+            (api.data_set_string)(settings, c"identifier".as_ptr(), c"smoke before".as_ptr());
+            let filter = (api.create_private)(
+                c"obs-teleport-rs-audio-filter".as_ptr(),
+                c"smoke edited sender".as_ptr(),
+                settings,
+            );
+            (api.data_release)(settings);
+            filter
+        };
+        if filter.is_null() {
+            return Err("could not create the audio filter".into());
+        }
+        let result = (|| {
+            wait("the sender never started", &|| {
+                status(filter).starts_with("Sending 'smoke before'")
+            })?;
+            let edited = Instant::now();
+            // SAFETY: as above.
+            unsafe {
+                let settings = (api.data_create)();
+                (api.data_set_string)(settings, c"identifier".as_ptr(), c"smoke after".as_ptr());
+                (api.source_update)(filter, settings);
+                (api.data_release)(settings);
+            }
+            wait("the new Stream Name never reached the sender", &|| {
+                status(filter).starts_with("Sending 'smoke after'")
+            })?;
+            let renamed = edited.elapsed();
+
+            // SAFETY: as above.
+            unsafe { (api.set_enabled)(filter, false) };
+            wait("hiding the filter did not stop its sender", &|| !open())?;
+            let hidden = status(filter);
+            if hidden != "Not sending while this filter is hidden." {
+                return Err(format!("a hidden filter reports {hidden:?}"));
+            }
+            // SAFETY: as above.
+            unsafe { (api.set_enabled)(filter, true) };
+            wait("showing the filter did not start its sender again", &|| {
+                open() && status(filter).starts_with("Sending 'smoke after'")
+            })?;
+            Ok(format!(
+                "  sender filter follows edits: renamed {} ms after the edit, port {port} closed while hidden and open again when shown",
+                renamed.as_millis()
+            ))
+        })();
+        // SAFETY: created above and not released.
+        unsafe { (api.source_release)(filter) };
+        result
     }
 
     /// Streams [`tone::PACKETS`] audio packets on `track` (1-6) from an
@@ -3953,6 +4057,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 .chain(std::iter::once_with(|| {
                     audio_round_trip(&api, c"obs-teleport-rs-audio-source", 2)
                 }))
+                .chain(std::iter::once_with(|| filter_follows_edits(&api)))
                 .chain(std::iter::once_with(|| {
                     #[cfg(target_os = "macos")]
                     {
