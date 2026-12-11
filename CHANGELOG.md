@@ -1,140 +1,77 @@
 # Changelog
 
+<!-- Each section becomes a GitHub release's notes as is. Keep each entry
+to one or two lines: what a user sees change, and the one number that
+matters. Leave out how it works and how it was measured; that belongs in
+the commit message. -->
+
 ## Unreleased
 
-- Faster Frame Capture now works with a scaled output (Output (Scaled)
-  Resolution below the canvas) and costs the sending PC less CPU: the GPU
-  scales and converts each frame to NV12 as OBS does for its own outputs,
-  so the frame read back is a third the size and the JPEG encoder no
-  longer converts colours. Receivers get exactly the picture OBS's own
-  output would send, in OBS's colour settings. That saves about 0.8 ms of
-  CPU per frame at 1080p and 3 ms at 4K.
+- Faster Frame Capture now works with a scaled output and costs the
+  sender less CPU: about 0.8 ms per frame at 1080p and 3 ms at 4K.
 
 ## 1.5.0 (2026-12-11)
 
-- Sound keeps its timing when the network is too slow for the video: the
-  sender now sends each audio packet ahead of the video waiting for that
-  receiver. 4K60 over gigabit, where video backs up by up to 250 ms, had
-  its sound arrive as late; it now arrives within about 30 ms.
-- Faster Frame Capture copies each frame once instead of twice: the frame
-  read back from the GPU goes straight into the sender's own frame. That
-  saves about 0.2 ms per frame at 1080p and 0.9 ms at 4K, in both latency
-  and CPU.
-- NV12 frames, OBS's default output format, start encoding sooner: each
-  strip's thread now splits its own rows of the colour planes instead of
-  one thread splitting the whole frame first. That saves about 0.05 ms
-  per frame at 1440p and 0.1 ms at 4K.
-- Both ends copy and allocate less per frame: media bytes cross between
-  the network and the codec once each way, and encrypted (paired)
-  streams reuse their buffers. The stream on the wire is unchanged.
-- A receiver that read the sender's first clock answer late no longer
-  reports a transit floor that is too low, down to 0, for the whole
-  connection. A sender with "Lower Quality When the Network Is Busy" on
-  could then read every later report as queueing and keep the quality at
-  its lowest. The floor now leaves out a connection's first reports,
-  while the clock estimate may still be off.
-- A sender on macOS with an automatic port (0, the default) no longer
-  takes a port another program already listens on over IPv4. macOS could
-  hand it one; receivers reaching the sender over IPv4 then connected to
-  that program and never to the sender, until it restarted on another
-  port.
-- A receiver whose path to the sender goes silent (a cable pulled, an
-  adapter reset) while the sender has another address moves to that
-  address within about 0.6 s instead of waiting out 5 s, and the status
-  line says which path it lost: "Lost the wired path; now on Wi-Fi
-  866 Mbit/s." The picture holds meanwhile. A sender with one address
-  behaves as before.
-- After such a move the picture is back about 0.9 s after the path went
-  silent, where it took 1.6 s: the new connection picks its delay from
-  its first quarter second of frames instead of waiting 1 s, and keeps
-  the receiver's estimate of the sender's clock, which it used to start
-  over. Starting over put every timestamp off by half the difference
-  between the new path's two directions, 21 ms on a path 40 ms slower
-  from the sender than to it.
+- Sound keeps its timing when the network is too slow for the video: at
+  4K60 over gigabit it arrived up to 250 ms late, now within about 30
+  ms.
+- Faster Frame Capture copies each frame once instead of twice, saving
+  about 0.2 ms per frame at 1080p and 0.9 ms at 4K.
+- NV12 frames, OBS's default, start encoding sooner: about 0.05 ms per
+  frame at 1440p and 0.1 ms at 4K.
+- Both ends copy and allocate less per frame. The stream on the wire is
+  unchanged.
+- With "Lower Quality When the Network Is Busy" on, a receiver that read
+  the sender's first clock answer late no longer keeps the quality at
+  its lowest.
+- On macOS, a sender with an automatic port no longer takes a port
+  another program listens on over IPv4, which kept IPv4 receivers from
+  reaching it.
+- A receiver whose path to the sender goes silent (a pulled cable) moves
+  to the sender's other address within about 0.6 s instead of 5 s, and
+  the status line says which path it lost.
+- After such a move the picture is back in about 0.9 s instead of 1.6 s,
+  and its timestamps are no longer skewed by the new path.
 - A receiver on a worse kind of path than the sender offers (Wi-Fi or a
-  VPN while a cable works, as after such a move) checks every 10 s for a
-  better one and moves to it with no freeze: the new connection streams
-  beside the old one for a second, then takes over from the next frame,
-  with nothing shown twice and the same delay. The status line says
-  "Moved from Wi-Fi to wired 1 Gbit/s." A faster path of the same kind is
-  still used only on the next connection.
-- With "Lower Quality When the Network Is Busy" on, the connection a
-  receiver left behind when it moved to another path no longer lowers
-  the JPEG quality while it waits out the sender's write timeout (it took
-  quality from 90 to 82 in a test). The sender now counts a receiver's
-  backed-up queue only once that receiver is heard from after it.
-- With that setting on, the move itself no longer costs a step of JPEG
-  quality now and then (90 to 86 and back over about 9 s, at one move in
-  some twenty in a test). Video sent while the receiver changed over made
-  its first frame on the new path late; the receiver skipped it for the
-  next and reported it, and the sender takes a dropped frame for a busy
-  network. Such a frame still counts as dropped at the receiver, but its
-  report to the sender leaves it out.
-- On Windows, a connection over a path that carries nothing (a pulled
-  cable) ends at once when OBS ends it. It used to wait there: removing
-  or changing a receiving source could freeze OBS for up to 5 s, and
-  stopping a sender until Windows gave the connection up. The moves to
-  another path above depend on it too.
-- The once-a-minute log line on each side, and the line logged when a
-  connection ends, carry the TCP counters the operating system keeps for
-  the connection: segments resent (bytes on Windows) and retransmission
-  timeouts in that minute, where the system reports them, and the smoothed
-  round trip. Logs from streams over Wi-Fi then show how often TCP resends.
+  VPN while a cable works) checks every 10 s for a better one and moves
+  to it without a freeze.
+- With "Lower Quality When the Network Is Busy" on, moving to another
+  path no longer lowers the JPEG quality.
+- On Windows, removing or changing a receiving source, or stopping a
+  sender, no longer freezes OBS for up to 5 s when the path is dead (a
+  pulled cable).
+- The once-a-minute and connection-end log lines show TCP resends,
+  retransmission timeouts and the round trip.
 - A receiving source's properties no longer freeze OBS's UI for up to a
-  second while the source restarts its connection: the status line then
-  leaves out the track and rates.
-- Discovery keeps at most 256 announcements and 32 addresses per sender,
-  so a flood of announcements cannot make a receiver start a thread per
-  address at every connection attempt. A panic while reading one
-  announcement skips it instead of freezing the Stream list.
-- A sender whose video is stamped apart from the audio beside it (a
-  source whose clock restarted) queues at most 500 ms of video for a
-  receiver that falls behind, as it does for any other. The limit was
-  measured from the oldest queued message, which is an audio packet as
-  often as a frame: video stamped before that packet was never over it.
-  BGRA 1080p60 stamped 16.5 s behind its audio, over a link slowed to
-  30 % for 2.8 s, queued 235 MiB; it now queues 65.
-- The "ms queued" a sender shows for each receiver, which is also the
-  queue peak in its minute log and the sender queue a receiver is told,
-  is the longer of the video and the audio waiting, each by its own
-  timestamps. It was the time from the oldest queued message to the
-  newest of either kind: with video stamped 10 s behind its audio and
-  500 ms of both waiting, it read 0 ms whenever a frame was the newest,
-  and with video 10 s ahead, 10 s too many.
-- Harness: `--chaos` judges memory by the heap in use where the
-  allocator tells it (macOS), and shows the largest picture in each
-  pixel format before the baseline, so the engine's frame pools are in
-  it. Resident memory, which it judged before, stays where a fault's
-  backlog put it after the backlog is freed: seed 7 failed at 157 to
-  216 MiB from 58 with 28 MiB more in use, all of it pools that had
-  grown to BGRA frames.
+  second while the source reconnects.
+- Discovery caps what it keeps per sender, so a flood of announcements
+  cannot overwhelm a receiver, and a bad announcement no longer freezes
+  the Stream list.
+- A sender whose video and audio timestamps are far apart (a source
+  whose clock restarted) holds a slow receiver's queue to 500 ms of
+  video, like any other: 65 MiB where a test queued 235.
+- A sender's "ms queued" per receiver is right when video and audio
+  timestamps are far apart; it could read 0 ms or 10 s too many.
+- Harness: `--chaos` judges memory by the heap in use on macOS, so grown
+  frame pools no longer fail it.
 
 ## 1.4.2 (2026-12-10)
 
-- A malformed JPEG can no longer write past a receiver's frame buffer.
-  The strip decoder sized its buffers from its own reading of the JPEG
-  header and libjpeg-turbo wrote by its own; a JPEG that reads
-  differently to the two could corrupt OBS's memory. Each strip is now
-  checked against libjpeg-turbo's header before it decodes, and a header
-  over 64 KiB or more than 64 strips is decoded whole or refused.
-- H.264/HEVC pictures over 8K (8192×4320 pixels) are refused, as JPEG
-  ones were: a stream announcing a 16K picture made each copy of a frame
-  hundreds of megabytes.
-- A hardware decoder that fails and a software one that then cannot open
-  no longer crash OBS on the next packet.
-- A receiver whose sender hangs with the connection still open reconnects
-  after 5 s of silence instead of showing "Connected" forever.
-- A panic on a receiving connection or decoder ends that connection,
-  which reconnects, instead of leaving the source frozen; the same on the
-  sender's encoder, listener and connections. A source's engine
-  start/stop thread also survives one.
-- A receiver stops promptly while its decoder is busy, so removing a
-  source or closing OBS does not wait on it.
-- The picked delay is at most 1 s: a sender's timestamps stepping while a
-  connection settles could lock in seconds of delay.
+- A malformed JPEG can no longer write past a receiver's frame buffer
+  and corrupt OBS's memory.
+- H.264/HEVC pictures over 8K are refused, as JPEG ones were.
+- A hardware decoder that fails, followed by a software one that cannot
+  open, no longer crashes OBS.
+- A receiver whose sender hangs reconnects after 5 s of silence instead
+  of showing "Connected" forever.
+- A panic in a connection, decoder, encoder or listener restarts that
+  part instead of freezing the source.
+- Removing a source or closing OBS no longer waits on a busy decoder.
+- The picked delay is at most 1 s; a sender's timestamps stepping while
+  a connection settles could lock in seconds of delay.
 - A sender keeps at most 8 unanswered pings per receiver, and a receiver
-  connected to an older sender no longer grows a statistics list for the
-  whole connection.
+  connected to an older sender no longer grows its statistics without
+  bound.
 
 ## 1.4.1 (2026-12-10)
 

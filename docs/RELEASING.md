@@ -3,7 +3,9 @@
 1. Move the `## Unreleased` entries in `CHANGELOG.md` under a
    `## <version> (<date>)` heading and set `version` in the root
    `Cargo.toml` to the same number. The protocol version is separate and
-   changes only with the wire format.
+   changes only with the wire format. The section becomes the release
+   notes as is, so keep each entry to one or two lines: what a user sees
+   change and the number that matters, not how it works.
 2. Run the checks: `cargo fmt --all --check`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace` and
    `cargo xtask smoke`.
