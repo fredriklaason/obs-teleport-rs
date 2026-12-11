@@ -283,6 +283,37 @@ Changes, three runs each:
 - **The largest remaining step is the sending OBS** (21 ms, 16.7 of it
   the one-tick wait for the GPU copy): see the prototype below.
 
+### Sound against picture when the PCs' clocks differ
+
+Measured 2026-12-11 with `cargo run --release -p xtask -- smoke --release
+--drift` (1080p60 JPEG over localhost, M5 Pro, OBS 32): 180 s per run.
+Once the receiver maps the sender's clock onto its own, a sender whose
+clock runs fast sends more than 48 000 samples per local second, each
+packet stamped right, so the smoke's sender does exactly that. 500 ppm,
+five times a typical quartz error, shows in minutes what 100 ppm does in
+an hour.
+
+| Sender clock | Push → picture, median per 10 s | Push → sound, median per 10 s | What OBS does |
+|---|---|---|---|
+| 500 ppm fast | 17 to 29 ms (the tick phase), no trend | 23, 28, 33 … 87 ms, then 23 again | jumps the sound 70 ms back at 141 s |
+| 500 ppm slow | 14 to 26 ms, no trend | 17, 12, 7, 3, then 18 again | moves the sound 15 to 20 ms later each time it reaches its arrival, every 30 to 40 s; 471 of 10 794 frames' sound lost |
+
+- **OBS plays a source's audio sample after sample** while its timestamps
+  stay within 70 ms of that, so the sound follows the sender's sample
+  count, not its timestamps, and slides against the picture by the clock
+  error: 0.36 s an hour at 100 ppm, of which OBS lets 70 ms build up.
+- **Fast sender:** the sound trails more and more, up to 70 ms behind the
+  picture, then jumps back with a glitch: every 12 minutes at 100 ppm,
+  every 23 at 50.
+- **Slow sender:** the sound runs early until OBS waits on audio that has
+  not arrived, then shifts the source later and drops what it skipped:
+  every 3 minutes at 100 ppm.
+- The picture does not drift: the source shows each frame at its own
+  mapped timestamp plus the delay.
+- Not fixed yet. The plugin would have to keep the samples it hands OBS
+  in step with their timestamps (drop or repeat one now and then, or
+  resample by the clock error).
+
 ### Reading the frame back sooner (prototype)
 
 OBS renders a frame at each tick, copies it off the GPU into a staging
