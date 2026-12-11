@@ -862,10 +862,10 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             // The source maps timestamps only after its first clock ping
             // answer, a moment after it counts as connected.
             std::thread::sleep(Duration::from_millis(300));
-            tone::send(&sender, track - 1);
+            let pushed = tone::send(&sender, track - 1);
             std::thread::sleep(Duration::from_millis(500));
             drop(receiver);
-            listener.verdict()
+            listener.verdict(&pushed)
         });
 
         // SAFETY: both were created above and not released; the source
