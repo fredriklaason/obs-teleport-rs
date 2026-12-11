@@ -3037,8 +3037,9 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     /// noticing, the other path's handshake, and the delay the new
     /// connection picks. The second path is announced over mDNS and the
     /// first is the source's remembered address, so the plugin knows both
-    /// as it would a sender's cable and Wi-Fi. Fails if the picture is
-    /// frozen for 2 s or more, the plan's bar.
+    /// as it would a sender's cable and Wi-Fi. Fails if no new picture
+    /// shows before the lost path comes back, and, where OBS kept up, if
+    /// the picture is frozen for 2 s or more, the plan's bar.
     ///
     /// # Safety
     /// libobs is running with the plugin loaded and video set up (by
@@ -3076,6 +3077,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         type RawCallback = unsafe extern "C" fn(*mut c_void, *mut VideoData);
         type AddRaw = unsafe extern "C" fn(*const c_void, RawCallback, *mut c_void);
         type RemoveRaw = unsafe extern "C" fn(RawCallback, *mut c_void);
+        type Count = unsafe extern "C" fn() -> u32;
         static GETTIME: OnceLock<Gettime> = OnceLock::new();
         fn obs_now() -> u64 {
             // SAFETY: os_gettime_ns, set before this is first called.
@@ -3097,6 +3099,15 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 func(lib, b"obs_remove_raw_video_callback")?,
             )
         };
+        // SAFETY: as above.
+        let (lagged_frames, total_frames): (Count, Count) = unsafe {
+            (
+                func(lib, b"obs_get_lagged_frames")?,
+                func(lib, b"obs_get_total_frames")?,
+            )
+        };
+        // SAFETY: libobs is running.
+        let frame_counts = || unsafe { (lagged_frames(), total_frames()) };
         // SAFETY: libobs is running.
         if unsafe { get_video() }.is_null() {
             return Ok(format!("{NAME}: skipped, OBS has no video"));
@@ -3242,7 +3253,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         let pushed: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         let mut events: Vec<String> = Vec::new();
-        let (cut, revived, back_at, same_kind) = std::thread::scope(|scope| {
+        let (cut, revived, back_at, same_kind, counts) = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let interval = Duration::from_nanos(16_666_667);
                 let start = Instant::now();
@@ -3308,6 +3319,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 } else {
                     (&announced, "announced path")
                 };
+                let at_cut = frame_counts();
                 let cut = obs_now();
                 in_use.set_silent(true);
                 events.push(format!("silenced the {name} (port {})", in_use.port()));
@@ -3328,6 +3340,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 });
                 in_use.set_silent(false);
                 let revived = obs_now();
+                let at_revival = frame_counts();
                 // Coming back: the better path is tried 10 s into the
                 // connection that took over and streams beside it for 1 s.
                 let back = wait_for(&|t| t.contains("Moved from"), Duration::from_secs(14));
@@ -3348,7 +3361,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     (remembered.carried() - before.0) / 1000,
                     (announced.carried() - before.1) / 1000
                 ));
-                Ok::<_, String>((cut, revived, back.map(|_| back_at), same_kind))
+                let counts = [at_cut, at_revival, frame_counts()];
+                Ok::<_, String>((cut, revived, back.map(|_| back_at), same_kind, counts))
             })();
             stop.store(true, Ordering::Release);
             result
@@ -3458,19 +3472,45 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 stretch(at..at + TWO_S)
             );
         }
+        // More than one tick in twenty lagged, as in the steps before: OBS
+        // fell behind, and the picture it shows with it, so how long it
+        // froze says more about the machine than about the move.
+        let lag = |[from, to]: [(u32, u32); 2], what: &str| -> Option<String> {
+            let lagged = to.0.wrapping_sub(from.0);
+            let rendered = to.1.wrapping_sub(from.1);
+            (lagged * 20 > rendered + lagged)
+                .then(|| format!("OBS lagged {lagged} of {} frames {what}", rendered + lagged))
+        };
+        let cut_lag = lag(
+            [counts[0], counts[1]],
+            "from the cut to the revival, so the 2 s bar is not checked",
+        );
+        let back_lag = lag(
+            [counts[1], counts[2]],
+            "from the revival on, so the 200 ms bar for moving back is not checked",
+        );
+        for note in cut_lag.iter().chain(&back_lag) {
+            line += &format!("\n    {note}");
+        }
         for event in &events {
             line += &format!("\n    {event}");
         }
-        if back.is_none() || Duration::from_nanos(frozen) >= LONGEST {
+        if back.is_none_or(|tick| tick >= revived) {
+            return Err(format!(
+                "{line}\n  no new picture until the lost path came back"
+            ));
+        }
+        if cut_lag.is_none() && Duration::from_nanos(frozen) >= LONGEST {
             return Err(format!("{line}\n  frozen for {LONGEST:?} or more"));
         }
         if back_at.is_none() && !same_kind {
             return Err(format!("{line}\n  did not move back to the better path"));
         }
-        if back_at.is_some() && (!backward.is_empty() || back_frozen >= 200_000_000) {
-            return Err(format!(
-                "{line}\n  moving back showed an older frame or froze 200 ms or more"
-            ));
+        if back_at.is_some() && !backward.is_empty() {
+            return Err(format!("{line}\n  moving back showed an older frame"));
+        }
+        if back_at.is_some() && back_lag.is_none() && back_frozen >= 200_000_000 {
+            return Err(format!("{line}\n  moving back froze 200 ms or more"));
         }
         Ok(line)
     }
@@ -3730,7 +3770,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let manifest = std::iter::once_with(|| {
                 check_manifest(module_name(module), module_version(module))
             });
-            manifest
+            let steps = manifest
                 .chain(sources)
                 .chain(outputs)
                 .chain(
@@ -3839,9 +3879,25 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     {
                         Ok(String::from("  echo: macOS only"))
                     }
-                }))
-                .collect::<Result<Vec<_>, _>>()
-                .map(|lines| lines.join("\n"))
+                }));
+            // Up to the first failure, which follows what passed before
+            // it: on a slow machine the measurements around it say why.
+            let mut passed = Vec::new();
+            let mut failure = None;
+            for step in steps {
+                match step {
+                    Ok(line) => passed.push(line),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failure {
+                None => Ok(passed.join("\n")),
+                Some(e) if passed.is_empty() => Err(e),
+                Some(e) => Err(format!("passed:\n{}\nthen failed: {e}", passed.join("\n"))),
+            }
         };
         shutdown();
         result
