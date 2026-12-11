@@ -82,8 +82,8 @@ impl AudioTimeline {
     /// stamped `timestamp`, or `None` to leave it out. Records where OBS
     /// will then play the next sample, so call it once per packet, in order,
     /// and hand OBS every packet it does not leave out. `mixed` is `None`
-    /// where audio is handed over late on purpose ("Show frames as soon as
-    /// they arrive"), and windows mixed past it are not counted.
+    /// while OBS's mixer is not known to run, and windows mixed past the
+    /// audio are then not counted.
     pub fn adjust(
         &mut self,
         timestamp: u64,
@@ -133,6 +133,103 @@ impl AudioTimeline {
         // OBS's own arithmetic: `util_mul_div64(frames, 1e9, rate)`.
         self.next = Some(plays_at + out * 1_000_000_000 / u64::from(rate));
         Some(step)
+    }
+}
+
+/// Room [`Lead`] leaves ahead of where OBS will have mixed: OBS's own
+/// [`PLACE_AHEAD_NS`], and a millisecond for its audio thread waking late.
+pub const LEAD_MARGIN_NS: u64 = PLACE_AHEAD_NS + 1_000_000;
+/// More on top, for packets handed over a little later than the ones the
+/// lead was picked from.
+pub const LEAD_CUSHION_NS: u64 = 2_000_000;
+/// [`Lead`] judges the lead packets need over spans this long.
+pub const LEAD_SPAN_NS: u64 = 1_000_000_000;
+/// The lead goes up when [`LEAD_UP_SPANS`] spans in a row want at least
+/// this much more, and down when [`LEAD_DOWN_SPANS`] want at least
+/// [`LEAD_DOWN_NS`] less: a hiccup in one span moves nothing (the timeline
+/// handles it), and jitter within the cushion moves nothing either, so the
+/// sound stays put.
+pub const LEAD_UP_NS: u64 = 1_000_000;
+pub const LEAD_DOWN_NS: u64 = 3_000_000;
+pub const LEAD_UP_SPANS: usize = 2;
+pub const LEAD_DOWN_SPANS: usize = 3;
+
+/// How far ahead of its own timestamp to stamp audio that is handed over
+/// late on purpose (no delay: "Show frames as soon as they arrive", or a
+/// sender with no picture), so that OBS still has it before it mixes it.
+///
+/// Such a packet arrives after its timestamp: a sender stamps a packet at
+/// its first sample and sends it after its last. OBS's mixer runs about
+/// now, less any audio buffering, so a packet stamped then is placed in the
+/// past and OBS adds 21–42 ms of buffering to every source in OBS for the
+/// rest of the session (`add_audio_buffering` in libobs); or, already
+/// playing, it misses its window and plays a window late. Stamped `lead`
+/// later, it plays that much after its timestamp instead, with OBS
+/// untouched.
+///
+/// A packet needs how late it is handed over, less how far behind now OBS
+/// mixes, plus [`LEAD_MARGIN_NS`]. The lead is what a connection's first
+/// packet needs plus [`LEAD_CUSHION_NS`]; then, at the end of each
+/// [`LEAD_SPAN_NS`], it follows the most a span's packets needed (plus the
+/// cushion) when it has moved far enough for long enough.
+#[derive(Debug, Default)]
+pub struct Lead {
+    lead: u64,
+    /// When the span under way began; `None` before the first packet.
+    span_from: Option<u64>,
+    /// The most a packet of the span under way needed, plus the cushion.
+    span_most: u64,
+    /// The same for each finished span, newest last.
+    spans: std::collections::VecDeque<u64>,
+}
+
+impl Lead {
+    pub fn new() -> Lead {
+        Lead::default()
+    }
+
+    /// The lead last picked; `None` before a connection's first packet.
+    pub fn current(&self) -> Option<u64> {
+        self.span_from.map(|_| self.lead)
+    }
+
+    /// For a new connection: picks again from its first packet.
+    pub fn reset(&mut self) {
+        *self = Lead::default();
+    }
+
+    /// The lead for a packet stamped `timestamp` handed over at `now`, with
+    /// OBS mixing `lag` behind now (the end of the window it mixed last, as
+    /// it finished it, against the time then). All in ns on OBS's clock.
+    pub fn pick(&mut self, now: u64, timestamp: u64, lag: u64) -> u64 {
+        let wants = (i128::from(now) - i128::from(timestamp) - i128::from(lag)
+            + i128::from(LEAD_MARGIN_NS + LEAD_CUSHION_NS))
+        .clamp(0, i128::from(u64::MAX)) as u64;
+        let Some(from) = self.span_from else {
+            self.span_from = Some(now);
+            self.span_most = wants;
+            self.lead = wants;
+            return self.lead;
+        };
+        if now.saturating_sub(from) >= LEAD_SPAN_NS {
+            self.spans.push_back(std::mem::take(&mut self.span_most));
+            if self.spans.len() > LEAD_DOWN_SPANS.max(LEAD_UP_SPANS) {
+                self.spans.pop_front();
+            }
+            self.span_from = Some(now);
+            let last = |n: usize| self.spans.iter().rev().take(n);
+            if self.spans.len() >= LEAD_UP_SPANS
+                && last(LEAD_UP_SPANS).all(|&most| most >= self.lead + LEAD_UP_NS)
+            {
+                self.lead = last(LEAD_UP_SPANS).copied().min().unwrap_or(self.lead);
+            } else if self.spans.len() >= LEAD_DOWN_SPANS
+                && last(LEAD_DOWN_SPANS).all(|&most| most + LEAD_DOWN_NS <= self.lead)
+            {
+                self.lead = last(LEAD_DOWN_SPANS).copied().max().unwrap_or(self.lead);
+            }
+        }
+        self.span_most = self.span_most.max(wants);
+        self.lead
     }
 }
 
@@ -462,6 +559,128 @@ mod tests {
     fn audio_that_arrives_in_time_counts_no_window() {
         let worst = mixed_run(100.0, 600.0, &[], true, 2.0);
         assert!(worst < 0.6 * MS, "{:.3} ms", worst / MS);
+    }
+
+    /// "Show frames as soon as they arrive": packets of `FRAMES` samples,
+    /// each arriving `late_ms` after its timestamp plus up to 2 ms of
+    /// jitter, as a real sender's do (sent after their last sample); OBS
+    /// mixes each window 0.5 ms after it ends. With `lead`, stamped that
+    /// much later and OBS's progress passed to the timeline; without, as
+    /// the plugin did before. Returns the worst |played − stamped| from
+    /// 3 s on, the times OBS placed a packet behind its mix (each adds audio
+    /// buffering), and the lead at 3 s and at the end.
+    fn immediate_run(late_ms: f64, lead: bool) -> (f64, u32, u64, u64) {
+        let t0 = 10_000_000_000u64;
+        let packet = u64::from(FRAMES) * 1_000_000_000 / u64::from(RATE);
+        let window = |k: u64| t0 - 7_000_000 + k * packet;
+        let (mut timeline, mut mixer, mut picker) =
+            (AudioTimeline::new(), Mixer::default(), Lead::new());
+        let (mut i, mut k, mut worst) = (0u64, 1u64, 0.0f64);
+        let mut mixed_until = window(0);
+        let mut lead_at_3s = 0;
+        let mut last_lead = 0;
+        loop {
+            let timestamp = t0 + i * packet;
+            // A fixed scatter of 0–2 ms.
+            let jitter = (i * 7919 % 2000) as f64 * 1e3;
+            let arrives = timestamp as f64 + late_ms * MS + jitter;
+            let mix_at = window(k) as f64 + 0.5e6;
+            if mix_at <= arrives {
+                let w = mixer.mix(window(k - 1), window(k));
+                if window(k) >= t0 + 3_000_000_000 {
+                    worst = worst.max(w);
+                }
+                mixed_until = window(k);
+                k += 1;
+                continue;
+            }
+            if timestamp > t0 + 30_000_000_000 {
+                return (worst, mixer.placed_late, lead_at_3s, last_lead);
+            }
+            let ahead = if lead {
+                picker.pick(arrives as u64, timestamp, 500_000)
+            } else {
+                0
+            };
+            if timestamp <= t0 + 3_000_000_000 {
+                lead_at_3s = ahead;
+            }
+            last_lead = ahead;
+            let stamped = timestamp + ahead;
+            // Unstamped, as before, the mixer was not passed either.
+            let mixed = lead.then_some(Mixed {
+                until: mixed_until,
+                window: packet,
+            });
+            i += 1;
+            let Some(step) = timeline.adjust(stamped, FRAMES, RATE, mixed) else {
+                continue;
+            };
+            let out = FRAMES.saturating_add_signed(step);
+            let spacing = f64::from(FRAMES) / f64::from(out) * 1e9 / f64::from(RATE);
+            mixer.output(
+                stamped,
+                (0..out).map(|j| stamped as f64 + f64::from(j) * spacing),
+            );
+        }
+    }
+
+    #[test]
+    fn unstamped_audio_after_its_timestamp_makes_obs_add_buffering() {
+        // What the plugin did before: a real sender's packets land behind
+        // OBS's mix.
+        let (_, placed_late, _, _) = immediate_run(23.3, false);
+        assert!(placed_late > 0);
+    }
+
+    #[test]
+    fn audio_stamped_with_the_lead_lands_ahead_of_the_mix_and_stays() {
+        for late_ms in [1.0, 23.3, 60.0] {
+            let (worst, placed_late, at_3s, end) = immediate_run(late_ms, true);
+            assert_eq!(placed_late, 0, "{late_ms} ms late");
+            assert!(worst < 0.6 * MS, "{late_ms} ms late: {:.3} ms", worst / MS);
+            assert_eq!(at_3s, end, "{late_ms} ms late: the lead moved");
+            // Late by up to 2 ms more, less OBS's 0.5 ms, plus the room.
+            let most = (late_ms + 2.0 - 0.5) * MS + (LEAD_MARGIN_NS + LEAD_CUSHION_NS) as f64;
+            assert!(
+                (end as f64) <= most && end as f64 > most - 2.0 * MS,
+                "{late_ms} ms late: lead {:.1} ms",
+                end as f64 / MS
+            );
+        }
+    }
+
+    #[test]
+    fn the_lead_ignores_a_hiccup_and_follows_a_lasting_change() {
+        const MS: u64 = 1_000_000;
+        const ROOM: u64 = LEAD_MARGIN_NS + LEAD_CUSHION_NS;
+        /// Packets every 20 ms for `seconds`, each handed over `late`
+        /// after its timestamp; OBS mixes with no lag. The last lead.
+        fn run(lead: &mut Lead, at: &mut u64, seconds: u64, late: u64) -> u64 {
+            let mut picked = 0;
+            for _ in 0..seconds * 50 {
+                *at += 20 * MS;
+                picked = lead.pick(*at + late, *at, 0);
+            }
+            picked
+        }
+        let (mut lead, mut at) = (Lead::new(), 0);
+        assert_eq!(run(&mut lead, &mut at, 3, 10 * MS), 10 * MS + ROOM);
+        // One packet 200 ms late: not followed.
+        at += 20 * MS;
+        lead.pick(at + 200 * MS, at, 0);
+        assert_eq!(run(&mut lead, &mut at, 3, 10 * MS), 10 * MS + ROOM);
+        // A little later, within the cushion: not followed either.
+        assert_eq!(run(&mut lead, &mut at, 4, 10 * MS + MS / 2), 10 * MS + ROOM);
+        // 20 ms late for good: followed within three spans.
+        assert_eq!(run(&mut lead, &mut at, 3, 20 * MS), 20 * MS + ROOM);
+        // 2 ms less: within the down step, kept.
+        assert_eq!(run(&mut lead, &mut at, 5, 18 * MS), 20 * MS + ROOM);
+        // Back to 10 ms: followed within four spans.
+        assert_eq!(run(&mut lead, &mut at, 4, 10 * MS), 10 * MS + ROOM);
+        // OBS buffering more than the lateness: no lead.
+        let mut buffered = Lead::new();
+        assert_eq!(buffered.pick(1_000 * MS + 10 * MS, 1_000 * MS, 42 * MS), 0);
     }
 
     #[test]

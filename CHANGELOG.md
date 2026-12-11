@@ -5,6 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- With "Show frames as soon as they arrive", the source's sound no longer
+  makes OBS add 21–42 ms of audio buffering to every source.
+
 ## 1.6.4 (2026-12-11)
 
 - Sound no longer drifts against the picture over long streams when the
