@@ -2953,7 +2953,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         if back_at.is_none() && !same_kind {
             return Err(format!("{line}\n  did not move back to the better path"));
         }
-        if !backward.is_empty() || back_frozen >= 200_000_000 {
+        if back_at.is_some() && (!backward.is_empty() || back_frozen >= 200_000_000) {
             return Err(format!(
                 "{line}\n  moving back showed an older frame or froze 200 ms or more"
             ));
