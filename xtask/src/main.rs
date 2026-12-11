@@ -2728,7 +2728,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         let pushed: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         let mut events: Vec<String> = Vec::new();
-        let (cut, revived, back_at) = std::thread::scope(|scope| {
+        let (cut, revived, back_at, same_kind) = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let interval = Duration::from_nanos(16_666_667);
                 let start = Instant::now();
@@ -2799,6 +2799,15 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 events.push(format!("silenced the {name} (port {})", in_use.port()));
                 let moved = wait_for(&|t| t.contains("Lost the"), Duration::from_secs(4));
                 std::thread::sleep(Duration::from_secs(3));
+                // The receiver comes back only to a better kind of path:
+                // where discovery found the second path on loopback too (a
+                // CI runner), the move is from virtual to virtual and there
+                // is nothing to come back to.
+                let same_kind = moved.as_deref().is_some_and(|text| {
+                    ["wired", "Wi-Fi", "virtual"]
+                        .iter()
+                        .any(|kind| text.contains(&format!("Lost the {kind} path; now on {kind}")))
+                });
                 events.push(match moved {
                     Some(text) => format!("moved: {text}"),
                     None => format!("did not move: {}", status(source)),
@@ -2811,6 +2820,10 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 let back_at = obs_now();
                 events.push(match back {
                     Some(ref text) => format!("moved back: {text}"),
+                    None if same_kind => format!(
+                        "did not move back, as expected: both paths are the same kind; {}",
+                        status(source)
+                    ),
                     None => format!("did not move back: {}", status(source)),
                 });
                 std::thread::sleep(Duration::from_secs(2));
@@ -2821,7 +2834,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                     (remembered.carried() - before.0) / 1000,
                     (announced.carried() - before.1) / 1000
                 ));
-                Ok::<_, String>((cut, revived, back.map(|_| back_at)))
+                Ok::<_, String>((cut, revived, back.map(|_| back_at), same_kind))
             })();
             stop.store(true, Ordering::Release);
             result
@@ -2937,7 +2950,7 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         if back.is_none() || Duration::from_nanos(frozen) >= LONGEST {
             return Err(format!("{line}\n  frozen for {LONGEST:?} or more"));
         }
-        if back_at.is_none() {
+        if back_at.is_none() && !same_kind {
             return Err(format!("{line}\n  did not move back to the better path"));
         }
         if !backward.is_empty() || back_frozen >= 200_000_000 {
