@@ -537,18 +537,23 @@ where
 /// Sends one packet of OBS mixer audio as `track` (0..6).
 pub fn push_audio(sender: &Sender, track: u8, audio: &AudioFrame<'_>) {
     let info = audio.info();
-    let planes: Option<Vec<&[f32]>> = (0..info.channels as usize)
-        .map(|c| audio.channel(c))
-        .collect();
-    if let Some(planes) = planes {
-        sender.push_audio(
-            track,
-            &planes,
-            audio.frames(),
-            info.sample_rate,
-            audio.timestamp(),
-        );
+    let mut slots: [&[f32]; 8] = [&[]; 8];
+    let Some(planes) = slots.get_mut(..info.channels as usize) else {
+        return;
+    };
+    for (index, plane) in planes.iter_mut().enumerate() {
+        let Some(samples) = audio.channel(index) else {
+            return;
+        };
+        *plane = samples;
     }
+    sender.push_audio(
+        track,
+        planes,
+        audio.frames(),
+        info.sample_rate,
+        audio.timestamp(),
+    );
 }
 
 /// Sends the source it is attached to.

@@ -192,3 +192,21 @@ fn a_first_part_that_is_not_a_jpeg_is_refused_and_the_next_frame_decodes() {
     }
     outcome.recv_timeout(WAIT).unwrap().1.unwrap();
 }
+
+#[test]
+fn streaming_reuses_one_strip_and_preserves_every_wire_byte() {
+    for (width, height) in [(16, 16), (641, 361)] {
+        let source = gradient(PixelFormat::I420, width, height, 0);
+        let (expected, _) = parts_of(PixelFormat::I420, width, height);
+        let mut scratch = vec![0; 31];
+        let mut actual = Vec::new();
+        Encoder::new()
+            .unwrap()
+            .stream_parts(&source.frame(), QUALITY, &mut scratch, &mut |part| {
+                actual.push((part.index, part.last, part.data.to_vec()));
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(scratch, expected.last().unwrap().2);
+    }
+}

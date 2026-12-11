@@ -100,6 +100,37 @@ impl SourceRef {
         NonNull::new(raw).map(SourceHandle::from_owned)
     }
 
+    /// Looks only among this source's filters, including renamed ones.
+    pub fn filter_by_uuid(self, uuid: &str) -> Option<SourceHandle> {
+        if uuid.is_empty() {
+            return None;
+        }
+        struct Search<'a> {
+            uuid: &'a str,
+            found: Option<SourceHandle>,
+        }
+        unsafe extern "C" fn visit(
+            _: *mut sys::obs_source_t,
+            child: *mut sys::obs_source_t,
+            param: *mut c_void,
+        ) {
+            guard("obs_source_enum_filters", (), || {
+                // SAFETY: enumeration is synchronous and child is live for this call.
+                let search = unsafe { &mut *param.cast::<Search<'_>>() };
+                let filter = SourceRef::from_raw(child);
+                if search.found.is_none() && filter.uuid() == search.uuid {
+                    search.found = filter.get_ref();
+                }
+            });
+        }
+        let mut search = Search { uuid, found: None };
+        // SAFETY: the callback borrows search only during this call.
+        unsafe {
+            sys::obs_source_enum_filters(self.as_ptr(), Some(visit), (&raw mut search).cast())
+        };
+        search.found
+    }
+
     /// Adds `filter` last in this source's filter chain.
     pub fn add_filter(self, filter: SourceRef) {
         // SAFETY: both are valid; OBS takes its own reference.

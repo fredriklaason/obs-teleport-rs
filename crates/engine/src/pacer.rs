@@ -67,9 +67,10 @@ const STEP_NS: u64 = 5_000_000;
 const MAX_DELAY_NS: u64 = 1_000_000_000;
 /// Interval assumed while OBS has no video.
 pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
-/// Frames waiting for their tick, at most; more means the source is not
-/// being shown in time anyway, and the oldest go.
-const MAX_QUEUED_FRAMES: usize = 8;
+/// A slow start can require more than eight queued frames when the path
+/// recovers. Bound memory, and preserve the next release under pressure.
+const MAX_QUEUE_BYTES: usize = 192 << 20;
+const MAX_QUEUED_FRAMES: usize = 240;
 
 /// The delay for a connection whose frames arrived up to `late_max` after
 /// capture, with render ticks `interval` apart. A frame plays at a tick at
@@ -139,7 +140,6 @@ pub struct Timing {
     late_max: u64,
     late_second: u64,
     samples: u32,
-    video_seen: bool,
     delay: Option<u64>,
     /// The connection took over from another to the same sender: see
     /// [`Timing::took_over`].
@@ -175,7 +175,6 @@ impl Timing {
     pub fn video(&mut self, now: u64, capture: u64, basis: Basis, interval: u64) -> Option<u64> {
         if self.delay.is_none() {
             let start = *self.start.get_or_insert(now);
-            self.video_seen = true;
             let from = if self.settled {
                 TOOK_OVER_SAMPLE_FROM_NS
             } else {
@@ -231,8 +230,8 @@ impl Timing {
             Basis::Picture if elapsed >= GIVE_UP_NS && self.samples > 0 => {
                 Some(pick_delay(self.late_max, interval))
             }
-            // A sender with no video (an audio filter): play at capture.
-            Basis::Picture if elapsed >= GIVE_UP_NS && !self.video_seen => Some(0),
+            // No usable sample, even if a single frame arrived before sampling.
+            Basis::Picture if elapsed >= GIVE_UP_NS => Some(0),
             Basis::Picture => None,
             Basis::Follow(Some(delay)) => Some(delay),
             Basis::Follow(None) if elapsed >= GIVE_UP_NS => Some(0),
@@ -262,9 +261,19 @@ struct Frame {
     transfer: Transfer,
 }
 
+/// Counts for the lifetime of a video source. Depth is instantaneous.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Playback {
+    pub queued: u64,
+    pub dropped: u64,
+    pub depth: usize,
+}
+
 #[derive(Default)]
 struct Queue {
+    playback: Playback,
     frames: VecDeque<Frame>,
+    bytes: usize,
     /// Emptied frames, refilled by the next pushes.
     spare: Vec<OwnedFrame>,
     /// The tick picked for the latest frame.
@@ -275,15 +284,22 @@ struct Queue {
 }
 
 impl Queue {
+    fn recycle(&mut self, frame: OwnedFrame) {
+        if self.spare.len() < 2 {
+            self.spare.push(frame);
+        }
+    }
+
     /// Takes the newest frame due at `now`: older ones would be replaced
     /// before OBS's next tick anyway.
     fn take_due(&mut self, now: u64) -> Option<Frame> {
         let mut frame = None;
         while self.frames.front().is_some_and(|f| f.release <= now) {
-            if let Some(Frame { frame: old, .. }) =
-                frame.replace(self.frames.pop_front().expect("front"))
-            {
-                self.spare.push(old);
+            let due = self.frames.pop_front().expect("front");
+            self.bytes -= due.frame.allocated_bytes();
+            if let Some(old) = frame.replace(due) {
+                self.playback.dropped += 1;
+                self.recycle(old.frame);
             }
         }
         frame
@@ -332,6 +348,7 @@ impl Pacer {
                     }
                 }
             })
+            .inspect_err(|e| log::error!("could not start video pacer: {e}"))
             .ok();
         Pacer {
             shared,
@@ -342,23 +359,51 @@ impl Pacer {
     /// Queues a copy of `frame` to show at the tick nearest `due`, stamped
     /// `due`. A frame already late goes at once.
     pub fn video(&self, frame: &FrameRef<'_>, due: u64, color: &ColorInfo, transfer: Transfer) {
-        let ticks = self.shared.output.ticks();
-        let spare = lock(&self.shared.queue).spare.pop();
-        // Copied outside the lock, so a 4K copy never holds up a release.
-        let mut owned = spare.unwrap_or_default();
+        let mut owned = lock(&self.shared.queue).spare.pop().unwrap_or_default();
         owned.copy_from(frame);
+        self.video_owned(&mut owned, due, color, transfer);
+        if owned.format().is_some() {
+            lock(&self.shared.queue).recycle(owned);
+        }
+    }
+
+    pub fn playback(&self) -> Playback {
+        let queue = lock(&self.shared.queue);
+        Playback {
+            depth: queue.frames.len(),
+            ..queue.playback
+        }
+    }
+
+    /// The decoder gives its pixels to the queue and gets a released
+    /// buffer in exchange. A rejected frame stays with the decoder.
+    pub fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        due: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        let ticks = self.shared.output.ticks();
         let mut queue = lock(&self.shared.queue);
-        if queue.stop {
+        if queue.stop || frame.format().is_none() {
             return;
         }
+        // Never evict a future head on every push: it could then never
+        // reach its tick. A single oversized frame can still make progress.
+        let bytes = frame.allocated_bytes();
+        if !queue.frames.is_empty()
+            && (queue.frames.len() >= MAX_QUEUED_FRAMES || queue.bytes + bytes > MAX_QUEUE_BYTES)
+        {
+            queue.playback.dropped += 1;
+            return;
+        }
+        let owned = std::mem::replace(frame, queue.spare.pop().unwrap_or_default());
+        queue.playback.queued += 1;
+        queue.bytes += bytes;
         let tick = display_tick(due, ticks, queue.last_tick);
         queue.last_tick = Some(tick);
         let release = release_for(tick, ticks);
-        if queue.frames.len() >= MAX_QUEUED_FRAMES
-            && let Some(old) = queue.frames.pop_front()
-        {
-            queue.spare.push(old.frame);
-        }
         queue.frames.push_back(Frame {
             release,
             timestamp: due,
@@ -370,16 +415,28 @@ impl Pacer {
         self.shared.wake.notify_one();
     }
 
+    /// Cancel delayed pictures before switching to immediate playback.
+    pub fn discard(&self) {
+        self.reset(false);
+    }
+
     /// Drops what is queued and clears the source.
     pub fn clear(&self) {
+        self.reset(true);
+    }
+
+    fn reset(&self, clear: bool) {
         let handing = lock(&self.shared.handing);
         let mut queue = lock(&self.shared.queue);
         queue.epoch += 1;
         queue.last_tick = None;
-        let frames: Vec<Frame> = queue.frames.drain(..).collect();
-        queue.spare.extend(frames.into_iter().map(|f| f.frame));
+        queue.bytes = 0;
+        queue.playback.dropped += queue.frames.len() as u64;
+        queue.frames.clear();
         drop(queue);
-        self.shared.output.clear();
+        if clear {
+            self.shared.output.clear();
+        }
         drop(handing);
     }
 
@@ -437,8 +494,7 @@ fn run(shared: &Shared) {
             }
         }
         queue = lock(&shared.queue);
-        queue.spare.push(frame.frame);
-        queue.spare.truncate(MAX_QUEUED_FRAMES);
+        queue.recycle(frame.frame);
     }
 }
 
@@ -684,6 +740,77 @@ mod tests {
     }
 
     #[test]
+    fn one_frame_before_sampling_does_not_mute_a_live_audio_track() {
+        let mut timing = Timing::default();
+        assert_eq!(timing.video(0, 0, Basis::Picture, T), None);
+        assert_eq!(timing.audio(GIVE_UP_NS, Basis::Picture, T), Some(0));
+    }
+
+    #[test]
+    fn a_slow_start_followed_by_fast_delivery_keeps_the_next_frame_due() {
+        use media::{PixelFormat, Plane};
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder.clone());
+        let frame = FrameRef::new(
+            PixelFormat::Y800,
+            1,
+            1,
+            &[Plane {
+                data: &[9],
+                linesize: 1,
+            }],
+        )
+        .unwrap();
+        let delay = pick_delay(180 * MS, T);
+        // Delivery now takes only 5 ms. Eleven more frames can arrive
+        // before the first release, even at 60 fps.
+        for i in 0..12 {
+            *lock(&recorder.now) = i * T + 5 * MS;
+            pacer.video(&frame, i * T + delay, &color(), Transfer::Sdr);
+        }
+        *lock(&recorder.now) = 12 * T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| !lock(&recorder.shown).is_empty());
+        assert_eq!(lock(&recorder.shown)[0].1, delay);
+    }
+
+    #[test]
+    fn pressure_preserves_the_next_due_frame_and_counts_rejections() {
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder);
+        let mut frame = OwnedFrame::new();
+        for n in 1..=MAX_QUEUED_FRAMES + 1 {
+            frame.packed_mut(media::PixelFormat::Y800, 1, 1).unwrap();
+            pacer.video_owned(&mut frame, n as u64 * T, &color(), Transfer::Sdr);
+        }
+        let playback = pacer.playback();
+        assert_eq!(playback.depth, MAX_QUEUED_FRAMES);
+        assert_eq!(playback.dropped, 1);
+        assert_eq!(
+            lock(&pacer.shared.queue).frames.front().unwrap().timestamp,
+            T
+        );
+        assert!(frame.format().is_some());
+    }
+
+    #[test]
+    fn decoder_storage_moves_into_the_queue_and_is_reused() {
+        let recorder = Arc::new(Recorder::default());
+        let pacer = Pacer::new(recorder.clone());
+        let mut frame = OwnedFrame::new();
+        let (data, _) = frame.packed_mut(media::PixelFormat::Y800, 16, 16).unwrap();
+        let ptr = data.as_ptr();
+        pacer.video_owned(&mut frame, T, &color(), Transfer::Sdr);
+        assert!(frame.format().is_none());
+        *lock(&recorder.now) = T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| !lock(&pacer.shared.queue).spare.is_empty());
+        frame.packed_mut(media::PixelFormat::Y800, 16, 16).unwrap();
+        pacer.video_owned(&mut frame, 2 * T, &color(), Transfer::Sdr);
+        assert_eq!(ptr, frame.as_frame_ref().unwrap().planes()[0].data.as_ptr());
+    }
+
+    #[test]
     fn the_pacer_hands_over_the_newest_due_frame_only() {
         use media::{PixelFormat, Plane};
 
@@ -708,6 +835,9 @@ mod tests {
         *lock(&recorder.now) = 3 * T - 4 * MS;
         pacer.shared.wake.notify_one();
         wait_for(|| lock(&recorder.shown).len() == 1);
+        assert_eq!(pacer.playback().queued, 3);
+        assert_eq!(pacer.playback().dropped, 1);
+        assert_eq!(pacer.playback().depth, 1);
         assert_eq!(lock(&recorder.shown)[0], (3 * T - 4 * MS, 3 * T + MS, 2));
 
         *lock(&recorder.now) = 5 * T;

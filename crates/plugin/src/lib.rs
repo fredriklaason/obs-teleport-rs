@@ -198,6 +198,7 @@ fn unload() {
     // Normally stopped at EXIT already. Without EXIT (a host with no
     // frontend) its threads must still end before the code unloads.
     program::shutdown();
+    engine::media::jpeg::shutdown();
     let mut module = module();
     module.events = None;
     if let Some(ui) = module.ui.take() {

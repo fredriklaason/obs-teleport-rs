@@ -546,9 +546,9 @@ impl Live {
 
     fn start_sender(&mut self) -> Result<(), String> {
         let s = &self.scenario;
-        let sender = Sender::start(
+        let sender = Sender::listen(
             SenderConfig {
-                id: format!("harness-{}", s.name),
+                id: self.paths_id(),
                 name: format!("harness {}", s.name),
                 port: 0,
                 bind: None,
@@ -559,7 +559,6 @@ impl Live {
                 has_video: true,
                 audio_tracks: 1,
             },
-            &self.discovery,
             |_| {},
         )
         .map_err(|e| format!("sender: {e}"))?;
@@ -569,7 +568,11 @@ impl Live {
 
     /// The id the second path is announced under.
     fn paths_id(&self) -> String {
-        format!("harness-{}-paths", self.scenario.name)
+        format!(
+            "harness-{}-paths-{}",
+            self.scenario.name,
+            std::process::id()
+        )
     }
 
     /// A second link through `faults`, on every address, announced under

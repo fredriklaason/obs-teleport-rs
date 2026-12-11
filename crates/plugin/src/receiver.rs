@@ -10,19 +10,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use engine::media::FrameRef;
-use engine::netinfo::{Link, Medium};
-use engine::proto::{Codec, ColorInfo, Transfer};
+use engine::media::{FrameRef, OwnedFrame};
+use engine::proto::{ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{
     DataRef, InfoKind, InputSource, Level, Monitoring, Properties, RawAudioTap, SourceRef,
     SourceSignal, TextKind, sys,
 };
 
+mod status;
+use status::describe;
+
 use crate::bridge;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
-use engine::audio_timeline::{AudioTimeline, Lead, Mixed};
+use engine::audio_timeline::{Lead, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -104,7 +106,9 @@ impl<K: Kind> Drop for Receiver<K> {
         lock(&SINKS).retain(|sink| !Arc::ptr_eq(sink, &self.sink));
         // Before OBS frees the source. The engine, stopped next, may still
         // deliver; a stopped pacer ignores it.
-        self.sink.pacer.stop();
+        if let Some(pacer) = &self.sink.pacer {
+            pacer.stop();
+        }
     }
 }
 
@@ -248,41 +252,37 @@ fn hold(settings: DataRef<'_>) -> Duration {
     }
 }
 
-/// The delay each picture source picked for its sender, by [`Sink::key`]:
-/// the audio-track sources of that sender play at the same delay, so the
-/// tracks stay in step with the picture.
-static DELAYS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-
-fn followed_delay(key: &str) -> Option<u64> {
-    lock(&DELAYS)
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|&(_, delay)| delay)
-}
-
-fn publish_delay(key: &str, delay: u64) {
-    let mut delays = lock(&DELAYS);
-    match delays.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = delay,
-        None => delays.push((key.to_owned(), delay)),
+/// A picture owns its published delay until it changes sender or is
+/// destroyed. A reconnect keeps it available while the new path settles.
+fn followed_delay(track: &Sink) -> Option<u64> {
+    let sinks = lock(&SINKS);
+    let key = lock(&track.published);
+    for picture in sinks.iter().filter(|s| s.video) {
+        let other = lock(&picture.published);
+        if key.0 == other.0 && other.1.is_some() {
+            return other.1;
+        }
     }
+    // A track already playing should release a deleted picture's delay.
+    // A fresh track still waits for the picture to settle.
+    track.delay().map(|_| 0)
 }
 
 /// Where the pacer hands frames: this OBS source.
 struct SourceOutput {
     source: SourceRef,
-    video: bool,
+    submitted: Arc<AtomicU64>,
 }
 
 impl pacer::Output for SourceOutput {
     fn video(&self, frame: &FrameRef<'_>, timestamp: u64, color: &ColorInfo, transfer: Transfer) {
-        bridge::output_video(self.source, frame, timestamp, color, transfer);
+        if bridge::output_video(self.source, frame, timestamp, color, transfer) {
+            self.submitted.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn clear(&self) {
-        if self.video {
-            self.source.clear();
-        }
+        self.source.clear();
     }
 
     fn ticks(&self) -> Option<(u64, u64)> {
@@ -304,20 +304,20 @@ struct Sink {
     /// The connected sender may send video; one that sends none (an audio
     /// filter) plays at once, with nothing to wait for.
     sends_video: AtomicBool,
-    /// The sender this source receives (its id, or the manual address), for
-    /// [`DELAYS`].
-    key: Mutex<String>,
+    /// Selected sender id or manual address and the last picture delay.
+    published: Mutex<(String, Option<u64>)>,
     /// This connection's delay.
     timing: Mutex<Timing>,
     /// Where OBS plays this source's next audio sample. Never reset: OBS
     /// keeps its own for the source's life, across connections.
-    timeline: Mutex<AudioTimeline>,
+    timeline: Mutex<bridge::AudioOutput>,
     /// How far OBS's mixer has got, for `timeline` and `lead`.
     mixer: MixerWatch,
     /// How far ahead of its timestamp audio with no delay is stamped, so
     /// OBS has it before it mixes it. Per connection.
     lead: Mutex<Lead>,
-    pacer: Pacer,
+    pacer: Option<Pacer>,
+    submitted: Arc<AtomicU64>,
     /// Whether OBS shows a frame of ours: the last one is held while the
     /// sender is gone.
     showing: AtomicBool,
@@ -421,17 +421,24 @@ fn render_interval() -> u64 {
 
 impl Sink {
     fn new(source: SourceRef, video: bool, sync: Lineup) -> Sink {
+        let submitted = Arc::new(AtomicU64::new(0));
         Sink {
             source,
             video,
             immediate: AtomicBool::new(false),
             sends_video: AtomicBool::new(true),
-            key: Mutex::new(String::new()),
+            published: Mutex::default(),
             timing: Mutex::new(Timing::default()),
-            timeline: Mutex::new(AudioTimeline::new()),
+            timeline: Mutex::default(),
             mixer: MixerWatch::new(),
             lead: Mutex::new(Lead::new()),
-            pacer: Pacer::new(SourceOutput { source, video }),
+            pacer: video.then(|| {
+                Pacer::new(SourceOutput {
+                    source,
+                    submitted: submitted.clone(),
+                })
+            }),
+            submitted,
             showing: AtomicBool::new(false),
             status: Mutex::new(None),
             connected: Mutex::new(None),
@@ -446,7 +453,7 @@ impl Sink {
         } else if self.video {
             Basis::Picture
         } else {
-            Basis::Follow(followed_delay(&lock(&self.key)))
+            Basis::Follow(followed_delay(self))
         }
     }
 
@@ -470,7 +477,7 @@ impl Sink {
         };
         if changed && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
-                publish_delay(&lock(&self.key), delay);
+                lock(&self.published).1 = Some(delay);
                 self.sync.delay_picked(delay);
             }
             obs::log!(
@@ -492,6 +499,21 @@ impl FrameSink for Sink {
         color: &ColorInfo,
         transfer: Transfer,
     ) {
+        let mut owned = OwnedFrame::new();
+        owned.copy_from(frame);
+        self.video_owned(&mut owned, timestamp_ns, color, transfer);
+    }
+
+    fn video_owned(
+        &self,
+        frame: &mut OwnedFrame,
+        timestamp_ns: u64,
+        color: &ColorInfo,
+        transfer: Transfer,
+    ) {
+        let Some(pacer) = &self.pacer else {
+            return;
+        };
         let now = obs::os_gettime_ns();
         let Some(delay) =
             self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
@@ -499,10 +521,13 @@ impl FrameSink for Sink {
             return;
         };
         if delay == 0 {
-            bridge::output_video(self.source, frame, timestamp_ns, color, transfer);
+            if let Some(view) = frame.as_frame_ref()
+                && bridge::output_video(self.source, &view, timestamp_ns, color, transfer)
+            {
+                self.submitted.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
-            self.pacer
-                .video(frame, timestamp_ns.saturating_add(delay), color, transfer);
+            pacer.video_owned(frame, timestamp_ns.saturating_add(delay), color, transfer);
         }
         self.showing.store(true, Ordering::Relaxed);
     }
@@ -547,7 +572,9 @@ impl FrameSink for Sink {
         lock(&self.timing).reset();
         lock(&self.lead).reset();
         self.showing.store(false, Ordering::Relaxed);
-        self.pacer.clear();
+        if let Some(pacer) = &self.pacer {
+            pacer.clear();
+        }
     }
 
     fn status(&self, status: &Status) {
@@ -559,6 +586,9 @@ impl FrameSink for Sink {
         } = status
         {
             self.sends_video.store(*sends_video, Ordering::Relaxed);
+            if !sends_video {
+                lock(&self.published).1 = None;
+            }
             let mut timing = lock(&self.timing);
             if failed_over.is_some() {
                 timing.took_over();
@@ -574,119 +604,6 @@ impl FrameSink for Sink {
             _ => None,
         };
         *lock(&self.status) = Some(status.clone());
-    }
-}
-
-/// The status line. `track` is the audio track an audio-track source plays
-/// (0..6), with the tracks the sender sends; `None` for the video source.
-fn describe(status: Option<&Status>, track: Option<(u8, u8)>) -> String {
-    match status {
-        None => "Not receiving.".into(),
-        Some(Status::Searching) => "Looking for the sender…".into(),
-        Some(Status::Connecting(addr)) => format!("Connecting to {addr}…"),
-        Some(Status::Connected {
-            addr,
-            link,
-            blocked_cable,
-            sender,
-            codec,
-            encrypted,
-            unwanted_video,
-            failed_over,
-            moved_from,
-            ..
-        }) => {
-            let mut how = vec![];
-            if track.is_none() {
-                how.push(codec_name(codec).to_owned());
-            }
-            let moved = match (failed_over, moved_from) {
-                (Some(lost), _) => format!(" {}", failover_text(*lost, *link)),
-                (None, Some(from)) => format!(" {}", moved_up_text(*from, *link)),
-                (None, None) => String::new(),
-            };
-            let link = link.to_string();
-            if !link.is_empty() {
-                how.push(link);
-            }
-            how.push(
-                if *encrypted {
-                    "encrypted"
-                } else {
-                    "unencrypted"
-                }
-                .to_owned(),
-            );
-            let how = how.join(", ");
-            let blocked = match blocked_cable {
-                Some(_) => format!(
-                    " {} {}",
-                    engine::receiver::cable_blocked_text(sender),
-                    engine::receiver::BLOCKED_HOW
-                ),
-                None => String::new(),
-            };
-            let Some((track, sent)) = track else {
-                return format!("Receiving '{sender}' from {addr} ({how}).{moved}{blocked}");
-            };
-            let mut text = format!(
-                "Receiving track {} of '{sender}' from {addr} ({how}).{moved}{blocked}",
-                track + 1
-            );
-            if sent & (1 << track) == 0 {
-                text += &format!(
-                    " It does not send track {}; tick it in the sender's Teleport RS settings.",
-                    track + 1
-                );
-            }
-            if *unwanted_video {
-                text += " Its Teleport RS is older and sends its video here too: update it to save the bandwidth.";
-            }
-            text
-        }
-        Some(Status::PairingRequired {
-            sender,
-            rejected: false,
-        }) => format!(
-            "'{sender}' needs a pairing code. Enter the code shown in its Teleport RS settings."
-        ),
-        Some(Status::PairingRequired {
-            sender,
-            rejected: true,
-        }) => format!(
-            "'{sender}' rejected the pairing code. Check it against its Teleport RS settings."
-        ),
-        Some(Status::Disconnected(reason)) => format!("Disconnected: {reason}. Retrying."),
-    }
-}
-
-/// "Lost the wired path; now on Wi-Fi 866 Mbit/s.": the connection moved
-/// from a path that went quiet to another (docs/DESIGN.md §5).
-fn failover_text(lost: Link, now: Link) -> String {
-    let lost = match lost.medium {
-        Medium::Wired => "Lost the wired path",
-        Medium::Wireless => "Lost the Wi-Fi path",
-        Medium::Virtual => "Lost the virtual path",
-        Medium::Unknown => "Lost the path it was on",
-    };
-    match now.to_string() {
-        now if now.is_empty() => format!("{lost}; now on another."),
-        now => format!("{lost}; now on {now}."),
-    }
-}
-
-/// "Moved from Wi-Fi to wired 1 Gbit/s.": the connection moved to a better
-/// path while the one it was on still worked (docs/DESIGN.md §5).
-fn moved_up_text(from: Link, now: Link) -> String {
-    let from = match from.medium {
-        Medium::Wired => "Moved from another wired path",
-        Medium::Wireless => "Moved from Wi-Fi",
-        Medium::Virtual => "Moved from a virtual path",
-        Medium::Unknown => "Moved from the path it was on",
-    };
-    match now.to_string() {
-        now if now.is_empty() => format!("{from} to a better one."),
-        now => format!("{from} to {now}."),
     }
 }
 
@@ -739,6 +656,20 @@ impl<K: Kind> Receiver<K> {
         if let Some(stats) = stats {
             text += "\n";
             text += &stats.summary();
+            if K::VIDEO {
+                text += &format!(
+                    "\nConnection totals: {} frames received, {} decoded.",
+                    stats.received_frames, stats.decoded_frames
+                );
+            }
+        }
+        if let Some(pacer) = &self.sink.pacer {
+            let playback = pacer.playback();
+            let submitted = self.sink.submitted.load(Ordering::Relaxed);
+            text += &format!(
+                "\nSource totals: {submitted} frames sent to OBS, {} paced, {} waiting, {} dropped by pacer.",
+                playback.queued, playback.depth, playback.dropped
+            );
         }
         text
     }
@@ -751,6 +682,9 @@ impl<K: Kind> Receiver<K> {
         let immediate = K::VIDEO && settings.bool(UNBUFFERED);
         if self.sink.immediate.swap(immediate, Ordering::Relaxed) != immediate {
             lock(&self.sink.timing).reset();
+            if let Some(pacer) = &self.sink.pacer {
+                pacer.discard();
+            }
         }
     }
 
@@ -798,11 +732,6 @@ impl<K: Kind> Receiver<K> {
             audio: choice.audio,
             hold: choice.hold,
         });
-        *lock(&self.sink.key) = if choice.manual.is_empty() {
-            choice.stream.clone()
-        } else {
-            choice.manual.clone()
-        };
         let (running, sink) = (self.running.clone(), self.sink.clone());
         self.lifecycle.run(move || {
             let mut running = lock(&running);
@@ -817,6 +746,15 @@ impl<K: Kind> Receiver<K> {
                 .as_ref()
                 .is_some_and(|r| r.choice.same_target(&choice));
             drop(running.take());
+            *lock(&sink.connected) = None;
+            if !same {
+                let key = if choice.manual.is_empty() {
+                    &choice.stream
+                } else {
+                    &choice.manual
+                };
+                *lock(&sink.published) = (key.clone(), None);
+            }
             *lock(&sink.status) = None;
             if !same || invalid_code || config.is_none() {
                 sink.clear();
@@ -902,8 +840,15 @@ impl<K: Kind> InputSource for Receiver<K> {
             self.sink.sync.save(settings);
         }
         let stream = settings.string(STREAM);
-        if let Some(addr) = *lock(&self.sink.connected)
-            && !stream.is_empty()
+        // The UI can save a new choice before its asynchronous swap.
+        // Never associate the old socket with the new sender.
+        if !stream.is_empty()
+            && settings.string(MANUAL_ADDRESS).trim().is_empty()
+            && let Ok(running) = self.running.try_lock()
+            && running
+                .as_ref()
+                .is_some_and(|r| r.choice.stream == stream && r.choice.manual.is_empty())
+            && let Some(addr) = *lock(&self.sink.connected)
         {
             settings.set_string(REMEMBERED_ID, &stream);
             settings.set_string(REMEMBERED_ADDRESS, &addr.to_string());
@@ -957,7 +902,7 @@ impl<K: Kind> InputSource for Receiver<K> {
             true
         })
         .long_description(
-            "Updates the Stream list and the status below. Latency is capture on the sender to hand-off to OBS here; OBS's own compositing is not included.",
+            "Updates the Stream list and the status below. Latency measures capture through decoding, before playback delay and OBS compositing.",
         );
         // No tooltip: OBS puts an info line that has one in the label
         // column without wrapping, and the long status line then pushes
@@ -1056,104 +1001,4 @@ fn stream_items() -> Vec<(String, String)> {
         .collect();
     items.sort();
     items
-}
-
-fn codec_name(codec: &Codec) -> &'static str {
-    match codec {
-        // A sender names only stream codecs; the capability is JPEG anyway.
-        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::NoVideo => {
-            "JPEG"
-        }
-        Codec::H264 => "H.264",
-        Codec::Hevc => "HEVC",
-        Codec::Unknown(_) => "unknown codec",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use engine::netinfo::{Link, Medium};
-
-    use super::*;
-
-    fn connected(link: Link, blocked_cable: Option<SocketAddr>) -> Status {
-        Status::Connected {
-            addr: "[fe80::1%7]:7000".parse().unwrap(),
-            link,
-            blocked_cable,
-            sender: "Studio".into(),
-            codec: Codec::Jpeg,
-            encrypted: true,
-            unwanted_video: false,
-            sends_video: true,
-            failed_over: None,
-            moved_from: None,
-        }
-    }
-
-    #[test]
-    fn the_status_names_the_link_it_receives_over() {
-        let wired = Link {
-            medium: Medium::Wired,
-            mbps: Some(2500),
-        };
-        assert_eq!(
-            describe(Some(&connected(wired, None)), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 2.5 Gbit/s, encrypted)."
-        );
-        assert_eq!(
-            describe(Some(&connected(Link::UNKNOWN, None)), Some((0, 1))),
-            "Receiving track 1 of 'Studio' from [fe80::1%7]:7000 (encrypted)."
-        );
-    }
-
-    #[test]
-    fn a_path_that_took_over_says_which_was_lost() {
-        let wifi = Link {
-            medium: Medium::Wireless,
-            mbps: Some(866),
-        };
-        let wired = Link {
-            medium: Medium::Wired,
-            mbps: Some(1000),
-        };
-        let mut status = connected(wifi, None);
-        if let Status::Connected { failed_over, .. } = &mut status {
-            *failed_over = Some(wired);
-        }
-        assert_eq!(
-            describe(Some(&status), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, Wi-Fi 866 Mbit/s, encrypted). Lost the wired path; now on Wi-Fi 866 Mbit/s."
-        );
-        assert_eq!(
-            failover_text(Link::UNKNOWN, Link::UNKNOWN),
-            "Lost the path it was on; now on another."
-        );
-        let mut status = connected(wired, None);
-        if let Status::Connected { moved_from, .. } = &mut status {
-            *moved_from = Some(wifi);
-        }
-        assert_eq!(
-            describe(Some(&status), None),
-            "Receiving 'Studio' from [fe80::1%7]:7000 (JPEG, wired 1 Gbit/s, encrypted). Moved from Wi-Fi to wired 1 Gbit/s."
-        );
-    }
-
-    #[test]
-    fn a_blocked_cable_says_what_to_do_on_the_sender() {
-        let wifi = Link {
-            medium: Medium::Wireless,
-            mbps: Some(866),
-        };
-        let text = describe(
-            Some(&connected(wifi, Some("169.254.3.9:7000".parse().unwrap()))),
-            None,
-        );
-        assert!(
-            text.ends_with(
-                "(JPEG, Wi-Fi 866 Mbit/s, encrypted). The direct cable to 'Studio' is blocked. On that PC, set the network to Private, or allow OBS Studio through the firewall on public networks."
-            ),
-            "{text}"
-        );
-    }
 }
