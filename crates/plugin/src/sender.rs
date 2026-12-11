@@ -455,7 +455,8 @@ pub struct SenderFilter {
 impl SenderFilter {
     /// Reads the settings here (OBS's thread) and swaps the sender on the
     /// lifecycle thread: video filters get `update` on the graphics thread.
-    fn apply(&self, settings: DataRef<'_>) {
+    /// An edit swaps it once the edits settle.
+    fn apply(&self, settings: DataRef<'_>, edited: bool) {
         let config = sender_config(
             settings,
             Codec::Jpeg,
@@ -463,9 +464,12 @@ impl SenderFilter {
             u8::from(self.kind.has_audio()),
         );
         let sender = self.sender.clone();
-        self.lifecycle.run(move || {
-            sender.set(config, |_| {});
-        });
+        let swap = move || sender.set(config, |_| {});
+        if edited {
+            self.lifecycle.run_latest(swap);
+        } else {
+            self.lifecycle.run(swap);
+        }
     }
 }
 
@@ -476,12 +480,12 @@ impl Filter for SenderFilter {
             kind,
             sender: Arc::new(Slot::new()),
         };
-        filter.apply(settings);
+        filter.apply(settings, false);
         filter
     }
 
     fn update(&self, settings: DataRef<'_>) {
-        self.apply(settings);
+        self.apply(settings, true);
     }
 
     fn defaults(_kind: FilterKind, settings: DataRef<'_>) {
@@ -489,7 +493,8 @@ impl Filter for SenderFilter {
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
-        props.defer_update();
+        // Not `defer_update`: OBS's Filters dialog never applies a deferred
+        // filter's settings, only saves them for the next start.
         props.add_info(RECEIVERS, &self.sender.receivers_text(), InfoKind::Normal);
         sender_properties(props);
         crate::help_link(props);

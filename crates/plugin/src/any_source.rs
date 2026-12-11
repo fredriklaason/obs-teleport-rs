@@ -50,16 +50,22 @@ pub struct AnySourceFilter {
 }
 
 impl AnySourceFilter {
-    fn apply(&self, settings: DataRef<'_>) {
+    /// An edit swaps the sender once the edits settle.
+    fn apply(&self, settings: DataRef<'_>, edited: bool) {
         self.transparency
             .store(settings.bool(TRANSPARENCY), Ordering::Release);
         let config = sender::sender_config(settings, Codec::Jpeg, true, 1);
         let (sender, receivers) = (self.sender.clone(), self.receivers.clone());
-        self.lifecycle.run(move || {
+        let swap = move || {
             // Rendered only for receivers that take video; audio comes
             // through the filter whether or not it renders.
             sender.set(config, move |n| receivers.store(n.video, Ordering::Release));
-        });
+        };
+        if edited {
+            self.lifecycle.run_latest(swap);
+        } else {
+            self.lifecycle.run(swap);
+        }
     }
 
     /// Stops rendering and returns our parent reference, which the caller
@@ -155,12 +161,12 @@ impl ViewFilter for AnySourceFilter {
             view: View::new(),
             showing: Mutex::new(Showing::default()),
         };
-        filter.apply(settings);
+        filter.apply(settings, false);
         filter
     }
 
     fn update(&self, settings: DataRef<'_>) {
-        self.apply(settings);
+        self.apply(settings, true);
     }
 
     fn defaults(settings: DataRef<'_>) {
@@ -169,7 +175,7 @@ impl ViewFilter for AnySourceFilter {
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
-        props.defer_update();
+        // Not `defer_update`: see `SenderFilter::properties`.
         props.add_info(RECEIVERS, &self.sender.receivers_text(), InfoKind::Normal);
         sender::sender_properties(props);
         props
