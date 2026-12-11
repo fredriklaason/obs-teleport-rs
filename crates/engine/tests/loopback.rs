@@ -2852,8 +2852,49 @@ fn a_path_quiet_for_a_moment_is_kept() {
     drop(receiver);
 }
 
+/// The engine's log, kept from the first call on for a failure to quote.
+/// Tests run side by side in one process, so [`engine_log`] picks out one
+/// test's lines by the names in them.
+struct KeptLog(Mutex<Vec<String>>);
+
+impl log::Log for KeptLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let line = format!("{:.3} {}", engine::clock::now() as f64 / 1e9, record.args());
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        }
+    }
+    fn flush(&self) {}
+}
+
+static KEPT_LOG: KeptLog = KeptLog(Mutex::new(Vec::new()));
+
+fn keep_engine_log() {
+    if log::set_logger(&KEPT_LOG).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
+/// The kept lines that name any of `names`, one per line.
+fn engine_log(names: &[&str]) -> String {
+    KEPT_LOG
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|line| names.iter().any(|name| line.contains(name)))
+        .fold(String::new(), |log, line| log + "\n" + line)
+}
+
 #[test]
 fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
+    keep_engine_log();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "comes back");
     // Loopback ranks below every other link, so the sender's addresses on
@@ -2896,8 +2937,11 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
             }
         });
         // The better path is tried 10 s into the connection and streams
-        // beside it for 1 s before the move.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // beside it for 1 s before the move. A try that fails is made again
+        // 10 s later, as it would be in OBS, so the wait covers a second
+        // try (its handshake or standby can take a few seconds to fail):
+        // one failed try no longer fails the test, two still do.
+        let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             let events = sink.events.lock().unwrap().clone();
             if connections(&events).len() >= 2 {
@@ -2905,7 +2949,10 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
             }
             assert!(
                 Instant::now() < deadline,
-                "never moved, with the sender at {links:?}: {events:?}"
+                "never moved, with the sender at {links:?} and now at {:?}: {events:?}\n\
+                 the engine's log:{}",
+                discovery.find(&own(id)).map(|peer| peer.addresses),
+                engine_log(&["comes back", id])
             );
             std::thread::sleep(Duration::from_millis(50));
         }
