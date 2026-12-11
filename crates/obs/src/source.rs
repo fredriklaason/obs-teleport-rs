@@ -69,6 +69,14 @@ impl SourceRef {
         string_from_ptr(unsafe { sys::obs_source_get_name(self.0) })
     }
 
+    /// Whether the source is enabled: for a filter, its eye icon in the
+    /// Filters dialog. OBS stores the new state before it emits `enable`,
+    /// but marks a new source enabled only after its `create` returns.
+    pub fn enabled(self) -> bool {
+        // SAFETY: the source is valid (type docs).
+        unsafe { sys::obs_source_enabled(self.0) }
+    }
+
     /// Name of the source a filter is attached to. Call it from the filter's
     /// own callbacks, where OBS keeps the parent alive.
     pub fn filter_parent_name(self) -> Option<String> {

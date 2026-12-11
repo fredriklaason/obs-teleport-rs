@@ -5,6 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- Hiding a Teleport RS filter with its eye icon now stops sending, and
+  receivers no longer list it until it is shown again.
+
 ## 1.6.2 (2026-12-11)
 
 - Changes to a Teleport RS filter's settings, such as its Stream Name,

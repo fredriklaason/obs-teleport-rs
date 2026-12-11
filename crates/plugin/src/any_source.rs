@@ -14,8 +14,7 @@ use obs::{
 };
 
 use crate::bridge;
-use crate::lifecycle::Lifecycle;
-use crate::sender::{self, RECEIVERS, Slot};
+use crate::sender::{self, FilterSender, RECEIVERS};
 
 pub const ID: &CStr = c"obs-teleport-rs-view-filter";
 const TRANSPARENCY: &CStr = c"transparency";
@@ -40,9 +39,8 @@ struct Showing {
 
 pub struct AnySourceFilter {
     // Dropped first: finishes queued swaps.
-    lifecycle: Lifecycle,
+    sender: FilterSender,
     filter: SourceRef,
-    sender: Arc<Slot>,
     receivers: Arc<AtomicUsize>,
     transparency: AtomicBool,
     view: Option<View>,
@@ -55,17 +53,7 @@ impl AnySourceFilter {
         self.transparency
             .store(settings.bool(TRANSPARENCY), Ordering::Release);
         let config = sender::sender_config(settings, Codec::Jpeg, true, 1);
-        let (sender, receivers) = (self.sender.clone(), self.receivers.clone());
-        let swap = move || {
-            // Rendered only for receivers that take video; audio comes
-            // through the filter whether or not it renders.
-            sender.set(config, move |n| receivers.store(n.video, Ordering::Release));
-        };
-        if edited {
-            self.lifecycle.run_latest(swap);
-        } else {
-            self.lifecycle.run(swap);
-        }
+        self.sender.set(config, edited);
     }
 
     /// Stops rendering and returns our parent reference, which the caller
@@ -142,7 +130,7 @@ impl AnySourceFilter {
             .map(|i| i.format)
             .filter(|f| bridge::pixel_format(*f).is_some())
             .unwrap_or(VideoFormat::I420);
-        let sender = self.sender.clone();
+        let sender = self.sender.slot().clone();
         showing.tap = RawVideoTap::new(video, Some(format), move |frame| {
             sender.with(|s| sender::push_video(s, frame));
         });
@@ -152,11 +140,14 @@ impl AnySourceFilter {
 
 impl ViewFilter for AnySourceFilter {
     fn create(settings: DataRef<'_>, source: SourceRef) -> Self {
+        let receivers = Arc::new(AtomicUsize::new(0));
+        let counted = receivers.clone();
         let filter = AnySourceFilter {
-            lifecycle: Lifecycle::new(),
+            // Rendered only for receivers that take video; audio comes
+            // through the filter whether or not it renders.
+            sender: FilterSender::new(source, move |n| counted.store(n.video, Ordering::Release)),
             filter: source,
-            sender: Arc::new(Slot::new()),
-            receivers: Arc::new(AtomicUsize::new(0)),
+            receivers,
             transparency: AtomicBool::new(false),
             view: View::new(),
             showing: Mutex::new(Showing::default()),
@@ -198,7 +189,7 @@ impl ViewFilter for AnySourceFilter {
     }
 
     fn audio(&self, audio: &AudioFrame<'_>) {
-        self.sender.with(|s| sender::push_audio(s, 0, audio));
+        self.sender.slot().with(|s| sender::push_audio(s, 0, audio));
     }
 
     fn detached(&self) {
