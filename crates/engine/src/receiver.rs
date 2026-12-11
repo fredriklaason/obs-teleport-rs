@@ -2959,6 +2959,7 @@ struct OpenDecoder {
     codec: Codec,
     extradata: Arc<Vec<u8>>,
     decoder: VideoDecoder,
+    reported_hardware: Option<bool>,
 }
 
 /// Decodes H.264/HEVC packets in order with one decoder per stream. After an
@@ -3093,7 +3094,17 @@ fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 }));
                 decode_ns = started.elapsed().as_nanos() as u64;
                 match result {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(count)) => {
+                        let hardware = o.decoder.is_hardware();
+                        if count > 0 && o.reported_hardware != Some(hardware) {
+                            o.reported_hardware = Some(hardware);
+                            let how = if hardware { "hardware" } else { "software" };
+                            log::info!(
+                                "{}: decoding {codec:?} in {how}",
+                                shared.config.name,
+                                codec = o.codec
+                            );
+                        }
                         if jobs.is_empty() {
                             shared
                                 .stream_started
@@ -3139,20 +3150,13 @@ fn open_decoder(shared: &Shared, job: &Job) -> Option<OpenDecoder> {
         _ => return None,
     };
     match VideoDecoder::new(codec, &job.extradata, true) {
-        Ok(decoder) => {
-            let how = if decoder.is_hardware() {
-                "hardware"
-            } else {
-                "software"
-            };
-            log::info!("{}: decoding {codec:?} in {how}", shared.config.name);
-            Some(OpenDecoder {
-                generation: job.generation,
-                codec: job.codec,
-                extradata: job.extradata.clone(),
-                decoder,
-            })
-        }
+        Ok(decoder) => Some(OpenDecoder {
+            reported_hardware: None,
+            generation: job.generation,
+            codec: job.codec,
+            extradata: job.extradata.clone(),
+            decoder,
+        }),
         Err(e) => {
             shared
                 .decode_errors

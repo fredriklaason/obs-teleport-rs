@@ -114,6 +114,7 @@ pub struct VideoDecoder {
     /// The hardware pixel format in use, if any.
     hardware: Option<AVPixelFormat>,
     frames_out: u64,
+    last_hardware: bool,
 }
 
 // SAFETY: the FFmpeg objects are owned exclusively by this value and only
@@ -139,6 +140,7 @@ impl VideoDecoder {
             transferred: ptr::null_mut(),
             hardware: None,
             frames_out: 0,
+            last_hardware: false,
         };
         // SAFETY: allocations are checked; Drop frees whatever was made.
         unsafe {
@@ -159,9 +161,10 @@ impl VideoDecoder {
         Ok(decoder)
     }
 
-    /// Whether frames come from a hardware decoder.
+    /// Whether the latest emitted frame actually came from hardware.
+    /// Device creation can succeed before format negotiation falls back.
     pub fn is_hardware(&self) -> bool {
-        self.hardware.is_some()
+        self.last_hardware
     }
 
     /// (Re)creates the codec context, with a hardware device if given. On
@@ -272,19 +275,22 @@ impl VideoDecoder {
         }
         let size = c_int::try_from(data.len())
             .map_err(|_| DecodeError::Corrupt("access unit too large".into()))?;
+        // A ref-counted packet gives FFmpeg the required zero padding,
+        // and avoids its internal copy of a non-ref-counted input slice.
+        // SAFETY: the decoder owns the packet. Unref also releases the
+        // previous packet if an earlier receive failed or unwound.
+        unsafe {
+            ff.avcodec.av_packet_unref(self.packet);
+            let ret = ff.avcodec.av_new_packet(self.packet, size);
+            if ret < 0 {
+                return Err(DecodeError::Corrupt(ff.error_text(ret)));
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), (*self.packet).data, data.len());
+        }
         let mut emitted = 0;
         loop {
-            // SAFETY: the packet borrows `data` only for the call; FFmpeg
-            // copies a packet that is not reference counted.
-            let ret = unsafe {
-                let packet = &mut *self.packet;
-                packet.data = data.as_ptr() as *mut u8;
-                packet.size = size;
-                let ret = ff.avcodec.avcodec_send_packet(self.ctx, self.packet);
-                packet.data = ptr::null_mut();
-                packet.size = 0;
-                ret
-            };
+            // SAFETY: the packet remains alive across EAGAIN retries.
+            let ret = unsafe { ff.avcodec.avcodec_send_packet(self.ctx, self.packet) };
             if ret != EAGAIN {
                 if ret < 0 {
                     return Err(DecodeError::Corrupt(ff.error_text(ret)));
@@ -323,7 +329,8 @@ impl VideoDecoder {
                     return Err(DecodeError::Corrupt(ff.error_text(ret)));
                 }
                 let mut source = self.frame;
-                if Some((*self.frame).format) == self.hardware {
+                let hardware = Some((*self.frame).format) == self.hardware;
+                if hardware {
                     ff.avutil.av_frame_unref(self.transferred);
                     let ret = ff
                         .avutil
@@ -339,6 +346,7 @@ impl VideoDecoder {
                 ff.avutil.av_frame_unref(self.transferred);
                 result?;
                 emitted += 1;
+                self.last_hardware = hardware;
                 self.frames_out += 1;
             }
         }

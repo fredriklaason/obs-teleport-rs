@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 const AVCODEC_FUNCTIONS: &str = "avcodec_version|avcodec_find_decoder|avcodec_alloc_context3|\
 avcodec_free_context|avcodec_open2|avcodec_send_packet|avcodec_receive_frame|\
-avcodec_flush_buffers|av_packet_alloc|av_packet_free|avcodec_find_encoder_by_name|\
+avcodec_flush_buffers|av_packet_alloc|av_new_packet|av_packet_free|avcodec_find_encoder_by_name|\
 avcodec_send_frame|avcodec_receive_packet|av_packet_unref";
 const AVUTIL_FUNCTIONS: &str = "avutil_version|av_frame_alloc|av_frame_free|av_frame_unref|\
 av_hwdevice_ctx_create|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref|av_malloc|av_free|\

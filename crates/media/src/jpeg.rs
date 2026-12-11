@@ -25,13 +25,13 @@ use std::ffi::c_int;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
 use crate::convert::{self, Chroma, Nv12, Scratch, Yuv};
-use crate::crew::Crew;
+use crate::crew::{Crew, Pool};
 use crate::format::{MAX_DIMENSION, PixelFormat};
 use crate::frame::{FrameRef, MAX_PLANES, OwnedFrame, PlaneLayout};
 use crate::strips::{self, Cuts, Strip};
@@ -136,7 +136,7 @@ pub(crate) const MAX_PARTS: usize = 64;
 
 /// The threads that code strips, or None on a one-core machine (frames are
 /// then coded whole).
-fn crew() -> Option<&'static Crew> {
+fn crew() -> Option<Arc<Crew>> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     if cores < 2 {
         return None;
@@ -1506,34 +1506,42 @@ impl Task {
 /// rather than on the encoder's crew, whose threads must never wait on the
 /// network.
 struct DecodeThreads {
+    stopping: AtomicBool,
     queue: Mutex<VecDeque<Task>>,
     ready: Condvar,
 }
 
+static DECODERS: Mutex<Option<Pool<DecodeThreads>>> = Mutex::new(None);
+
+/// Called after all senders and receivers stop. Drain any outstanding
+/// completions and join both pools before the module can be unmapped.
+pub fn shutdown() {
+    let pool = lock(&DECODERS).take();
+    if let Some(pool) = pool {
+        {
+            let _queue = lock(&pool.shared.queue);
+            pool.shared.stopping.store(true, Ordering::Relaxed);
+            pool.shared.ready.notify_all();
+        }
+        pool.join();
+    }
+    Crew::shutdown();
+}
+
 impl DecodeThreads {
-    /// The threads, started on first use; None on a one-core machine or when
-    /// none could start.
-    fn get() -> Option<&'static DecodeThreads> {
-        static THREADS: OnceLock<Option<&'static DecodeThreads>> = OnceLock::new();
-        *THREADS.get_or_init(|| {
+    fn get() -> Option<Arc<DecodeThreads>> {
+        let mut slot = lock(&DECODERS);
+        let pool = slot.get_or_insert_with(|| {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            if cores < 2 {
-                return None;
-            }
-            let threads: &'static DecodeThreads = Box::leak(Box::new(DecodeThreads {
+            let count = if cores < 2 { 0 } else { cores.min(MAX_STRIPS) };
+            let state = DecodeThreads {
                 queue: Mutex::new(VecDeque::new()),
                 ready: Condvar::new(),
-            }));
-            let started = (0..cores.min(MAX_STRIPS))
-                .filter(|i| {
-                    std::thread::Builder::new()
-                        .name(format!("teleport-jpeg-part-{i}"))
-                        .spawn(move || threads.serve())
-                        .is_ok()
-                })
-                .count();
-            (started > 0).then_some(threads)
-        })
+                stopping: AtomicBool::new(false),
+            };
+            Pool::start(state, "teleport-jpeg-part", count, DecodeThreads::serve)
+        });
+        (pool.count() > 0).then(|| pool.shared.clone())
     }
 
     /// Decodes `task` on a decode thread, or here on a one-core machine.
@@ -1561,6 +1569,9 @@ impl DecodeThreads {
                 loop {
                     if let Some(task) = queue.pop_front() {
                         break task;
+                    }
+                    if self.stopping.load(Ordering::Relaxed) {
+                        return;
                     }
                     queue = self
                         .ready

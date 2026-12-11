@@ -248,24 +248,20 @@ fn hold(settings: DataRef<'_>) -> Duration {
     }
 }
 
-/// The delay each picture source picked for its sender, by [`Sink::key`]:
-/// the audio-track sources of that sender play at the same delay, so the
-/// tracks stay in step with the picture.
-static DELAYS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-
-fn followed_delay(key: &str) -> Option<u64> {
-    lock(&DELAYS)
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|&(_, delay)| delay)
-}
-
-fn publish_delay(key: &str, delay: u64) {
-    let mut delays = lock(&DELAYS);
-    match delays.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = delay,
-        None => delays.push((key.to_owned(), delay)),
+/// A picture owns its published delay until it changes sender or is
+/// destroyed. A reconnect keeps it available while the new path settles.
+fn followed_delay(track: &Sink) -> Option<u64> {
+    let sinks = lock(&SINKS);
+    let key = lock(&track.published);
+    for picture in sinks.iter().filter(|s| s.video) {
+        let other = lock(&picture.published);
+        if key.0 == other.0 && other.1.is_some() {
+            return other.1;
+        }
     }
+    // A track already playing should release a deleted picture's delay.
+    // A fresh track still waits for the picture to settle.
+    track.delay().map(|_| 0)
 }
 
 /// Where the pacer hands frames: this OBS source.
@@ -304,9 +300,8 @@ struct Sink {
     /// The connected sender may send video; one that sends none (an audio
     /// filter) plays at once, with nothing to wait for.
     sends_video: AtomicBool,
-    /// The sender this source receives (its id, or the manual address), for
-    /// [`DELAYS`].
-    key: Mutex<String>,
+    /// Selected sender id or manual address and the last picture delay.
+    published: Mutex<(String, Option<u64>)>,
     /// This connection's delay.
     timing: Mutex<Timing>,
     /// Where OBS plays this source's next audio sample. Never reset: OBS
@@ -383,7 +378,7 @@ impl Sink {
             video,
             immediate: AtomicBool::new(false),
             sends_video: AtomicBool::new(true),
-            key: Mutex::new(String::new()),
+            published: Mutex::default(),
             timing: Mutex::new(Timing::default()),
             timeline: Mutex::new(AudioTimeline::new()),
             mixer: MixerWatch::new(),
@@ -402,7 +397,7 @@ impl Sink {
         } else if self.video {
             Basis::Picture
         } else {
-            Basis::Follow(followed_delay(&lock(&self.key)))
+            Basis::Follow(followed_delay(self))
         }
     }
 
@@ -426,7 +421,7 @@ impl Sink {
         };
         if changed && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
-                publish_delay(&lock(&self.key), delay);
+                lock(&self.published).1 = Some(delay);
                 self.sync.delay_picked(delay);
             }
             obs::log!(
@@ -495,6 +490,9 @@ impl FrameSink for Sink {
         } = status
         {
             self.sends_video.store(*sends_video, Ordering::Relaxed);
+            if !sends_video {
+                lock(&self.published).1 = None;
+            }
             let mut timing = lock(&self.timing);
             if failed_over.is_some() {
                 timing.took_over();
@@ -733,11 +731,6 @@ impl<K: Kind> Receiver<K> {
             audio: choice.audio,
             hold: choice.hold,
         });
-        *lock(&self.sink.key) = if choice.manual.is_empty() {
-            choice.stream.clone()
-        } else {
-            choice.manual.clone()
-        };
         let (running, sink) = (self.running.clone(), self.sink.clone());
         self.lifecycle.run(move || {
             let mut running = lock(&running);
@@ -752,6 +745,14 @@ impl<K: Kind> Receiver<K> {
                 .as_ref()
                 .is_some_and(|r| r.choice.same_target(&choice));
             drop(running.take());
+            if !same {
+                let key = if choice.manual.is_empty() {
+                    &choice.stream
+                } else {
+                    &choice.manual
+                };
+                *lock(&sink.published) = (key.clone(), None);
+            }
             *lock(&sink.status) = None;
             if !same || invalid_code || config.is_none() {
                 sink.clear();
