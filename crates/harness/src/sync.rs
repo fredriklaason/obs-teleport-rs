@@ -1,5 +1,5 @@
 //! `--sync <duration>`: does an audio-only connection keep time with the
-//! video connection beside it (docs/plans/audio-buses.md)?
+//! video connection beside it?
 //!
 //! One sender streams the game scene at 1440p60 with audio on track 1. Two
 //! receivers connect to it through the `--link` relay (default 940 Mbit/s,

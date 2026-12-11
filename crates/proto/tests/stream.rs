@@ -311,9 +311,8 @@ fn a_subscribe_with_tracks_over_six_is_malformed_and_not_encoded() {
     ));
 }
 
-/// The no-video capability is codec id 8 (7 is reserved for `JpegStripSkip`,
-/// docs/plans/README.md); a receiver that predates it reads
-/// `Unknown(8)`.
+/// The no-video capability is codec id 8 (7 is reserved for
+/// `JpegStripSkip`); a receiver that predates it reads `Unknown(8)`.
 #[test]
 fn the_no_video_capability_travels_as_codec_id_eight() {
     let Message::Hello(mut hello) = support::hello() else {

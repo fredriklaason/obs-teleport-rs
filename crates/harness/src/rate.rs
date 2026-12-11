@@ -1,5 +1,5 @@
 //! `--rate`: does lowering JPEG quality on a busy network beat dropping
-//! frames (docs/plans/rate-control.md, phase 2)?
+//! frames?
 //!
 //! One scenario (default `game-1440p60`) streams twice through the link
 //! (`--link`, default 940 Mbit/s): once at fixed quality, once with

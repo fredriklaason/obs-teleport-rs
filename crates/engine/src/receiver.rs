@@ -948,7 +948,7 @@ struct Raced {
     failed: Vec<(SocketAddr, io::ErrorKind)>,
 }
 
-/// Connects to every candidate at once (docs/plans/auto-mode.md, A2) and
+/// Connects to every candidate at once and
 /// keeps the best that answers within [`RACE_GRACE`] of the first: wired
 /// before Wi-Fi, faster before slower, then quicker to answer. A sender seen
 /// over Wi-Fi and over a direct cable is received over the cable, at once

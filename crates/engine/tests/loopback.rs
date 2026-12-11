@@ -2030,7 +2030,7 @@ fn a_restarted_sender_is_listed_once_at_its_new_port() {
     assert_eq!(listed, [sender.port()]);
 }
 
-// ---- audio-only receivers (docs/plans/audio-buses.md, phase 1) ----
+// ---- audio-only receivers ----
 
 fn audio_receiver(
     discovery: &Arc<Discovery>,
@@ -2336,7 +2336,7 @@ fn only_plays_its_track_or_nothing_while_track_falls_back() {
     assert_eq!(Only(7).playing(0xff), None);
 }
 
-// ---- another path when the one in use goes silent (docs/plans/standby-path.md, phase 1) ----
+// ---- another path when the one in use goes silent ----
 
 /// A TCP relay that can go silent in both directions without closing
 /// anything, as a path does when its cable is pulled: one path to a sender.

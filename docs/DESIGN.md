@@ -202,7 +202,7 @@ report per receiver; the Tools dialog and the minute log show the estimate
 
 **Senders without video.** A sender that sends no video (the Teleport RS
 (Audio) filter) lists the pseudo-codec `NoVideo` (id 8; 7 is reserved for
-`JpegStripSkip`, docs/plans/README.md) after `Reports`. A receiver then
+`JpegStripSkip`) after `Reports`. A receiver then
 plays its sound at once instead of waiting for frames to pick a delay
 (§7). A 1.3.x receiver reads id 8 as `Unknown(8)`; a 1.3.x sender never
 lists it, and a receiver waits 3 s for its video before playing at

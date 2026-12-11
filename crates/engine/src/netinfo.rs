@@ -1,5 +1,5 @@
 //! What kind of link a local address is on: wired, Wi-Fi or virtual, and
-//! how fast (docs/plans/auto-mode.md, A2). The receiver ranks the paths
+//! how fast. The receiver ranks the paths
 //! to a sender by it. Every answer may be [`Medium::Unknown`] and no speed:
 //! the OS may not say, and ranking copes.
 
