@@ -5,6 +5,13 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- Sound no longer drifts against the picture over long streams when the
+  two PCs' clocks differ; it used to slip up to 70 ms and glitch every few minutes.
+- A network hiccup no longer leaves the sound 21 ms or more late for good, or
+  adds audio buffering that delays every source in OBS.
+
 ## 1.6.3 (2026-12-11)
 
 - Hiding a Teleport RS filter with its eye icon now stops sending, and

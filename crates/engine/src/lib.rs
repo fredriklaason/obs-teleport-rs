@@ -2,6 +2,7 @@
 //! [`FrameSink`] trait and plain data, and logs through the `log` facade;
 //! never imports the `obs` crate.
 
+pub mod audio_timeline;
 pub mod clock;
 pub mod discovery;
 mod governor;

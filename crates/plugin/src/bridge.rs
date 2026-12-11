@@ -1,6 +1,8 @@
 //! Conversions between OBS frames and the engine's media and wire types. The
 //! one place that knows both sides' layouts.
 
+use engine::AudioFrame;
+use engine::audio_timeline::{self, AudioTimeline, Mixed};
 use engine::media::{FrameRef, PixelFormat, Plane, format};
 use engine::proto::{ColorInfo, Transfer};
 use obs::{ColorParams, SourceRef, Trc, VideoFormat, VideoFrame, VideoOut};
@@ -132,17 +134,20 @@ pub fn output_video(
     unsafe { source.output_video(&out) };
 }
 
-/// Splits interleaved-per-plane little-endian f32 bytes into channels and
-/// hands them to an async source.
+/// Splits `audio`'s interleaved-per-plane little-endian f32 bytes into
+/// channels and hands them to an async source stamped `ts`, with the
+/// samples `timeline` asks for added or removed so OBS plays them at `ts`,
+/// or not at all when it says to leave the packet out. `mixed` is how far
+/// OBS's mixer has got.
 pub fn output_audio(
     source: SourceRef,
-    data: &[u8],
-    channels: u16,
-    frames: u32,
-    rate: u32,
+    timeline: &mut AudioTimeline,
+    mixed: Option<Mixed>,
+    audio: &AudioFrame<'_>,
     ts: u64,
 ) {
-    let (channels, frames) = (usize::from(channels), frames as usize);
+    let (data, rate) = (audio.data, audio.sample_rate);
+    let (channels, frames) = (usize::from(audio.channels), audio.frames as usize);
     // libobs divides by the rate; accept only real-world rates.
     if !(8_000..=192_000).contains(&rate) || channels == 0 || data.len() != channels * frames * 4 {
         return;
@@ -153,6 +158,22 @@ pub fn output_audio(
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let planes: Vec<&[f32]> = samples.chunks_exact(frames.max(1)).collect();
+    let Some(step) = timeline.adjust(ts, frames as u32, rate, mixed) else {
+        return;
+    };
+    if step == 0 {
+        let planes: Vec<&[f32]> = samples.chunks_exact(frames.max(1)).collect();
+        source.output_audio(&planes, rate, ts);
+        return;
+    }
+    let stretched: Vec<Vec<f32>> = samples
+        .chunks_exact(frames.max(1))
+        .map(|plane| {
+            let mut out = Vec::with_capacity(plane.len() + audio_timeline::MAX_STEP as usize);
+            audio_timeline::stretch(plane, step, &mut out);
+            out
+        })
+        .collect();
+    let planes: Vec<&[f32]> = stretched.iter().map(Vec::as_slice).collect();
     source.output_audio(&planes, rate, ts);
 }

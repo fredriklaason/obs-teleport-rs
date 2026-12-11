@@ -3321,9 +3321,19 @@ unsafe fn run_smoke(
     /// timestamps, as the harness's link does, would not show it: the
     /// receiver maps them back and samples and stamps agree again.) OBS
     /// plays a source's audio sample after sample while its timestamps stay
-    /// within 70 ms of that, so the sound may slide against the picture.
-    /// Reports push → picture and push → sound per 10 s, and the largest
-    /// jump in push → sound from one frame to the next. Informational.
+    /// within 70 ms of that, so the sound slid against the picture until
+    /// the plugin kept the samples in step with their timestamps
+    /// (`engine::audio_timeline`). Reports push → picture and push → sound
+    /// per 10 s, and the largest jump in push → sound from one frame to the
+    /// next. A third run keeps the clock but stalls the stream twice, 60 ms
+    /// and 150 ms, every frame held up pushed at once after, as a network
+    /// or scheduling hiccup past the delay's headroom: OBS mixed past the
+    /// missing audio and played the source a window (21.3 ms) late for good
+    /// per window missed, until the plugin counted those windows too. Fails
+    /// if a 10 s median of push → sound moves more than 3 ms from the first,
+    /// push → sound jumps 5 ms or more from one frame to the next (not
+    /// judged with stalls), under 99 % of the frames are heard (97 % with
+    /// stalls), or OBS adds audio buffering, which would delay every source.
     ///
     /// # Safety
     /// As `obs_latency`, which runs before it and leaves OBS's video at
@@ -3337,13 +3347,23 @@ unsafe fn run_smoke(
         use std::time::{Duration, Instant};
 
         const NAME: &str = "  sound against picture, sender clock off";
-        const PPM: [f64; 2] = [500.0, -500.0];
-        const SECONDS: u64 = 180;
+        /// Stalls as (start s, length s).
+        type Stalls = &'static [(f64, f64)];
+        /// (Sender clock error in ppm, seconds, stalls).
+        const RUNS: [(f64, u64, Stalls); 3] = [
+            (500.0, 180, &[]),
+            (-500.0, 180, &[]),
+            (0.0, 60, &[(20.0, 0.06), (40.0, 0.15)]),
+        ];
         /// Left out of the windows: the source picks its delay 1 s in.
         const SETTLE_S: u64 = 2;
         const WINDOW_S: u64 = 10;
         const LEVELS: usize = 40;
         const AUDIO_FRAMES: usize = (tone::RATE / 60) as usize;
+        const DRIFT_LIMIT_MS: f64 = 3.0;
+        const JUMP_LIMIT_MS: f64 = 5.0;
+        const HEARD_SHARE: f64 = 0.99;
+        const HEARD_SHARE_STALLS: f64 = 0.97;
         let level = |i: usize| (16 + (i % LEVELS) * 5) as u8;
         let decode = |y: u8| ((i32::from(y) - 14).max(0) / 5).min(LEVELS as i32 - 1) as usize;
         let audio_level = |i: usize| 0.01 * ((i % LEVELS) + 1) as f32;
@@ -3484,7 +3504,9 @@ unsafe fn run_smoke(
         };
 
         let mut lines = Vec::new();
-        for ppm in PPM {
+        let mut failures = Vec::new();
+        for (ppm, seconds, stalls) in RUNS {
+            let log_from = obslog::len();
             let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
             let sender = Sender::start(
                 SenderConfig {
@@ -3523,14 +3545,20 @@ unsafe fn run_smoke(
 
             // A frame and its 800 samples every 1/60 s less `ppm`.
             let step_ns = 1e9 / 60.0 / (1.0 + ppm * 1e-6);
-            let frames = (SECONDS as f64 * 1e9 / step_ns) as usize;
+            let frames = (seconds as f64 * 1e9 / step_ns) as usize;
             // An odd phase against OBS's ticks, as a real sender has.
             std::thread::sleep(Duration::from_micros(4_321));
             let (start, base) = (Instant::now(), obs_now());
             let mut pushed = Vec::with_capacity(frames);
             for i in 0..frames {
                 let offset = (step_ns * i as f64) as u64;
-                let when = start + Duration::from_nanos(offset);
+                // A frame due in a stall goes when the stall ends.
+                let due = stalls
+                    .iter()
+                    .map(|&(at, length)| ((at * 1e9) as u64, ((at + length) * 1e9) as u64))
+                    .find(|(at, end)| (*at..*end).contains(&offset))
+                    .map_or(offset, |(_, end)| end);
+                let when = start + Duration::from_nanos(due);
                 std::thread::sleep(
                     when.saturating_duration_since(Instant::now() + Duration::from_millis(2)),
                 );
@@ -3602,7 +3630,7 @@ unsafe fn run_smoke(
                         .collect(),
                 )
             };
-            let windows: Vec<u64> = (SETTLE_S..SECONDS).step_by(WINDOW_S as usize).collect();
+            let windows: Vec<u64> = (SETTLE_S..seconds).step_by(WINDOW_S as usize).collect();
             let row = |of: &[Option<u64>]| {
                 windows
                     .iter()
@@ -3622,9 +3650,49 @@ unsafe fn run_smoke(
                 .map(|p| (p[1].0, p[1].1 - p[0].1))
                 .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
             let shown_count = picture.iter().filter(|p| p.is_some()).count();
+            let heard_count = sound.iter().filter(|s| s.is_some()).count();
+            let sound_windows: Vec<f64> =
+                windows.iter().filter_map(|&s| window(&sound, s)).collect();
+            let drift = sound_windows.first().map_or(f64::INFINITY, |first| {
+                sound_windows
+                    .iter()
+                    .map(|v| (v - first).abs())
+                    .fold(0.0, f64::max)
+            });
+            let largest_jump = jump.map_or(f64::INFINITY, |(_, d)| d.abs());
+            let heard_share = if stalls.is_empty() {
+                HEARD_SHARE
+            } else {
+                HEARD_SHARE_STALLS
+            };
+            let buffering: Vec<String> = obslog::since(log_from)
+                .into_iter()
+                .map(|(_, l)| l)
+                .filter(|l| l.contains("audio buffering"))
+                .collect();
+            if drift > DRIFT_LIMIT_MS
+                || (stalls.is_empty() && largest_jump >= JUMP_LIMIT_MS)
+                || (heard_count as f64) < heard_share * frames as f64
+                || !buffering.is_empty()
+            {
+                failures.push(format!(
+                    "{ppm:+} ppm, stalls {stalls:?}: push → sound moved {drift:.1} ms (limit {DRIFT_LIMIT_MS}), jumped {largest_jump:.1} ms (limit {JUMP_LIMIT_MS} without stalls), {heard_count}/{frames} heard; OBS: {buffering:?}"
+                ));
+            }
+            let stalled = if stalls.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", stalled {}",
+                    stalls
+                        .iter()
+                        .map(|(at, length)| format!("{:.0} ms at {at:.0} s", length * 1e3))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                )
+            };
             lines.push(format!(
-                "{NAME} {ppm:+} ppm, {SECONDS} s: {shown_count}/{frames} frames shown, {} heard; median ms per {WINDOW_S} s from {SETTLE_S} s: push → picture {}; push → sound {}; largest jump in push → sound {}",
-                sound.iter().filter(|s| s.is_some()).count(),
+                "{NAME} {ppm:+} ppm{stalled}, {seconds} s: {shown_count}/{frames} frames shown, {heard_count} heard; median ms per {WINDOW_S} s from {SETTLE_S} s: push → picture {}; push → sound {}; largest jump in push → sound {}",
                 row(&picture),
                 row(&sound),
                 jump.map_or("–".into(), |(i, d)| format!(
@@ -3641,7 +3709,15 @@ unsafe fn run_smoke(
         }
         drop(shown);
         drop(heard);
-        Ok(lines.join("\n"))
+        if failures.is_empty() {
+            Ok(lines.join("\n"))
+        } else {
+            Err(format!(
+                "{}\n{NAME}: {}",
+                lines.join("\n"),
+                failures.join("; ")
+            ))
+        }
     }
 
     /// A sender reachable over two paths:

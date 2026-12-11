@@ -534,6 +534,27 @@ out darker on the receiver.
   frame interval at each late one, so it differed per connection.
   "Show frames as soon as they arrive" plays at once instead, with no
   delay.
+- **Audio sample count** (`engine::audio_timeline`). OBS plays a source's
+  audio sample after sample while its timestamps stay within 70 ms, so a
+  sender whose clock runs fast or slow (its samples, counted on this
+  PC's clock, a few a second too many or too few) made the sound slide
+  against the picture until OBS jumped it back. And a 1024-sample window
+  OBS mixes before a source's audio for all of it is there skips the
+  source but moves its place on, so a stall past the delay's headroom
+  left the sound a window (21.3 ms) late for good, per window missed;
+  placing a packet whose time has passed makes OBS add audio buffering
+  to every source. The source follows OBS's rules to know where each
+  packet will play: where the samples before it end, plus a window for
+  each window OBS mixed past them, read from a tap on OBS's track 1 mix
+  that each source holds. It adds or removes up to 8 samples per packet,
+  resampled over 64 samples each in the packet's middle, so it plays at
+  its timestamp within 0.5 ms. One per packet follows a clock 977 ppm
+  off; a delay change under 70 ms, which OBS would smooth away, and one
+  window late are caught up at 7.8 ms a second. Two windows late or more,
+  it leaves packets out until OBS places an on-time one at its timestamp,
+  and it never hands OBS a packet to place in the past. "Show frames as
+  soon as they arrive" hands audio over after its time on purpose, so
+  windows mixed past it are not counted there.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A
   picture source can be told one microphone and one camera of its OBS,
   picked from lists of capture-device source types only (a source picked
