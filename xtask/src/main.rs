@@ -57,6 +57,105 @@ const LIFECYCLE: &[(&CStr, &CStr)] = &[
     (c"obs-teleport-rs-view-filter", c"port"),
 ];
 
+/// libobs's `OBS_SOURCE_VIDEO`, `OBS_SOURCE_AUDIO` and `OBS_SOURCE_ASYNC`.
+const VIDEO: u32 = 1 << 0;
+const AUDIO: u32 = 1 << 1;
+const ASYNC: u32 = 1 << 2;
+
+/// A list in OBS's Filters dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FilterList {
+    AudioVideo,
+    Effect,
+}
+
+/// Where OBS's Filters dialog offers each filter, for sources like these:
+/// (source, its output flags, filter id, the list it must be in). A filter
+/// in neither list cannot be added by hand at all.
+const FILTER_LISTS: &[(&str, u32, &CStr, Option<FilterList>)] = &[
+    // Windows Display Capture, Image, scenes and groups: no audio.
+    (
+        "Display Capture",
+        VIDEO,
+        c"obs-teleport-rs-view-filter",
+        Some(FilterList::Effect),
+    ),
+    ("Display Capture", VIDEO, c"obs-teleport-rs-filter", None),
+    // macOS Screen Capture, Game Capture with audio.
+    (
+        "Screen Capture",
+        VIDEO | AUDIO,
+        c"obs-teleport-rs-view-filter",
+        Some(FilterList::Effect),
+    ),
+    (
+        "Screen Capture",
+        VIDEO | AUDIO,
+        c"obs-teleport-rs-audio-filter",
+        Some(FilterList::AudioVideo),
+    ),
+    // Video Capture Device, Media Source.
+    (
+        "camera",
+        VIDEO | ASYNC | AUDIO,
+        c"obs-teleport-rs-filter",
+        Some(FilterList::AudioVideo),
+    ),
+    (
+        "camera",
+        VIDEO | ASYNC | AUDIO,
+        c"obs-teleport-rs-video-filter",
+        Some(FilterList::AudioVideo),
+    ),
+    (
+        "camera",
+        VIDEO | ASYNC | AUDIO,
+        c"obs-teleport-rs-audio-filter",
+        Some(FilterList::AudioVideo),
+    ),
+    (
+        "camera",
+        VIDEO | ASYNC | AUDIO,
+        c"obs-teleport-rs-view-filter",
+        Some(FilterList::Effect),
+    ),
+    (
+        "camera without audio",
+        VIDEO | ASYNC,
+        c"obs-teleport-rs-filter",
+        Some(FilterList::AudioVideo),
+    ),
+    (
+        "microphone",
+        AUDIO,
+        c"obs-teleport-rs-audio-filter",
+        Some(FilterList::AudioVideo),
+    ),
+];
+
+/// The list OBS's Filters dialog offers a filter in, on a source with
+/// `source` output flags: OBS's `filter_compatible` and the dialog's hiding
+/// of a list (frontend/dialogs/OBSBasicFilters.cpp, OBS 32).
+fn filter_list(source: u32, filter: u32) -> Option<FilterList> {
+    let filter_video = filter & VIDEO != 0;
+    let filter_async = filter & ASYNC != 0;
+    let filter_audio = filter & AUDIO != 0;
+    let audio = source & AUDIO != 0;
+    let audio_only = source & VIDEO == 0;
+    let async_source = source & ASYNC != 0;
+    let audio_video = !((audio_only && filter_video)
+        || (!audio && !async_source)
+        || (filter_audio && !audio)
+        || (!async_source && !filter_audio))
+        && (filter_audio || filter_async);
+    let effect = !audio_only && !filter_audio && !filter_async;
+    match (audio_video, effect) {
+        (true, _) => Some(FilterList::AudioVideo),
+        (false, true) => Some(FilterList::Effect),
+        (false, false) => None,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let release = args.iter().any(|a| a == "--release");
@@ -392,6 +491,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     type InitModule = unsafe extern "C" fn(*mut c_void) -> bool;
     type ModuleString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
     type DisplayName = unsafe extern "C" fn(*const c_char) -> *const c_char;
+    type TypeFlags = unsafe extern "C" fn(*const c_char) -> u32;
+    type SceneCreate = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     type CreatePrivate =
         unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void;
     type Unary = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -518,6 +619,8 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         )
     };
     // SAFETY: as above.
+    let type_flags: TypeFlags = unsafe { func(&lib, b"obs_get_source_output_flags")? };
+    // SAFETY: as above.
     let api = unsafe {
         Api {
             create_private: func(&lib, b"obs_source_create_private")?,
@@ -545,6 +648,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             // OBS 33 and newer; OBS 32 has only the type.
             monitoring_enabled: func(&lib, b"obs_source_get_monitoring_enabled").ok(),
             monitoring_type: func(&lib, b"obs_source_get_monitoring_type")?,
+            scene_create: func(&lib, b"obs_scene_create_private")?,
+            scene_source: func(&lib, b"obs_scene_get_source")?,
+            scene_release: func(&lib, b"obs_scene_release")?,
+            filter_parent: func(&lib, b"obs_filter_get_parent")?,
+            filter_remove: func(&lib, b"obs_source_filter_remove")?,
         }
     };
 
@@ -573,6 +681,11 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
         set_mixers: SetMixers,
         monitoring_enabled: Option<GetMonitoringEnabled>,
         monitoring_type: GetMonitoringType,
+        scene_create: SceneCreate,
+        scene_source: Unary,
+        scene_release: Release,
+        filter_parent: Unary,
+        filter_remove: FilterAdd,
     }
 
     /// Checks one registered type's display name.
@@ -597,6 +710,20 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
                 "libobs reports the module as {name:?} version {version:?}, expected {:?} {:?}; is manifest.json in the data folder?",
                 expected.0.unwrap_or_default(),
                 expected.1.unwrap_or_default()
+            ))
+        }
+    }
+
+    fn check_filter_list(
+        flags: u32,
+        (source, source_flags, id, expected): &(&str, u32, &CStr, Option<FilterList>),
+    ) -> Result<String, String> {
+        let list = filter_list(*source_flags, flags);
+        if list == *expected {
+            Ok(format!("  filter {id:?} on {source}: {list:?}"))
+        } else {
+            Err(format!(
+                "OBS's Filters dialog offers {id:?} on {source} in {list:?}, expected {expected:?}"
             ))
         }
     }
@@ -627,6 +754,42 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
     ///
     /// # Safety
     /// libobs is started and the plugin loaded.
+    /// Adds "Teleport RS (Any Source)" to a scene, which has no audio:
+    /// libobs drops a filter whose flags don't fit its parent's, as it did
+    /// while the filter declared audio.
+    unsafe fn any_source_on_scene(api: &Api) -> Result<String, String> {
+        // SAFETY: libobs is running; every pointer passed is one libobs
+        // just returned and has not released.
+        unsafe {
+            let scene = (api.scene_create)(c"smoke scene".as_ptr());
+            if scene.is_null() {
+                return Err("could not create a scene".into());
+            }
+            let source = (api.scene_source)(scene);
+            let filter = (api.create_private)(
+                c"obs-teleport-rs-view-filter".as_ptr(),
+                c"smoke any source".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            if filter.is_null() {
+                (api.scene_release)(scene);
+                return Err("could not create a Teleport RS (Any Source) filter".into());
+            }
+            (api.filter_add)(source, filter);
+            let attached = (api.filter_parent)(filter) == source;
+            if attached {
+                (api.filter_remove)(source, filter);
+            }
+            (api.source_release)(filter);
+            (api.scene_release)(scene);
+            if attached {
+                Ok("  Teleport RS (Any Source) attaches to a scene".into())
+            } else {
+                Err("libobs refused Teleport RS (Any Source) on a scene".into())
+            }
+        }
+    }
+
     unsafe fn lifecycle(api: &Api, id: &CStr, hidden: &CStr) -> Result<String, String> {
         // SAFETY: libobs is running; every pointer passed is one
         // libobs just returned and has not released.
@@ -3767,17 +3930,22 @@ unsafe fn run_smoke(binary: &Path, libobs: &Path, config: &Path) -> Result<Strin
             let outputs = OUTPUT_TYPES
                 .iter()
                 .map(|(id, expected)| check_name("output", output_name(id.as_ptr()), id, expected));
+            let filter_lists = FILTER_LISTS
+                .iter()
+                .map(|row| check_filter_list(type_flags(row.2.as_ptr()), row));
             let manifest = std::iter::once_with(|| {
                 check_manifest(module_name(module), module_version(module))
             });
             let steps = manifest
                 .chain(sources)
                 .chain(outputs)
+                .chain(filter_lists)
                 .chain(
                     LIFECYCLE
                         .iter()
                         .map(|(id, hidden)| lifecycle(&api, id, hidden)),
                 )
+                .chain(std::iter::once_with(|| any_source_on_scene(&api)))
                 .chain(std::iter::once_with(|| connect(&api)))
                 .chain(std::iter::once_with(|| {
                     audio_round_trip(&api, c"obs-teleport-rs-source", 1)

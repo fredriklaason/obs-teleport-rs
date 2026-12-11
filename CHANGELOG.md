@@ -5,6 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- "Teleport RS (Any Source)" can now be added to scenes, Windows Display
+  Capture and other sources without audio; it is under Effect Filters.
+
 ## 1.6.0 (2026-12-11)
 
 - Faster Frame Capture now works with a scaled output and costs the
