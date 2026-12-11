@@ -51,10 +51,16 @@ fn main() {
         .header(manifest.join("wrapper.h").to_string_lossy())
         .allowlist_function("(obs|os|video|audio|calldata|signal|proc)_.*")
         .allowlist_function("blog|bfree|bmalloc|bzalloc|bstrdup")
-        // Reading the main texture back (obs::readback).
+        // Reading the main texture back (obs::readback), and scaling and
+        // converting it to NV12 first as libobs does for its own outputs.
         .allowlist_function(
             "gs_(stagesurface_(create|destroy|map|unmap)|stage_texture|get_render_target|texture_get_(width|height|color_format))",
         )
+        .allowlist_function(
+            "gs_(texture_(create|destroy)|effect_(create_from_file|destroy|get_technique|get_param_by_name|set_(float|vec2|vec4|texture|texture_srgb))|technique_(begin|end|begin_pass|end_pass)|draw|draw_sprite|set_render_target|set_render_target_with_color_space|get_zstencil_target|get_color_space|(viewport|projection|blend_state)_(push|pop)|ortho|set_viewport|enable_(blending|depth_test|framebuffer_srgb)|framebuffer_srgb_enabled|(set|get)_cull_mode)",
+        )
+        .allowlist_function("matrix4_inv")
+        .allowlist_type("matrix4")
         .allowlist_type("gs_color_format")
         .allowlist_type("(obs|video|audio|calldata|signal|proc)_.*")
         .allowlist_var("(LIBOBS|OBS|LOG|MAX_AUDIO|MODULE)_.*")

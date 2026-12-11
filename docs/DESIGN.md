@@ -348,12 +348,20 @@ of its own maps it a set time later, copies it out and leaves the graphics
 context before pushing the copy, stamped with its tick. The callback runs
 inside OBS's render holding the graphics context and
 `draw_callbacks_mutex` and takes the readback's state lock, so nothing
-holds that lock while entering graphics or (un)registering. Frames are 8-bit
-BGRA at the canvas size and travel as `PixelFormat::BgrxJfif`: JPEG
-YCbCr 4:2:0 with JFIF's BT.601 full-range matrix, which the sender states
-as their colour. It is used only when the output is not scaled from the
-canvas and the canvas is 8-bit, else the raw output is, with the reason
-logged; it logs its timings once a minute (docs/PERFORMANCE.md).
+holds that lock while entering graphics or (un)registering. Before
+staging, the callback scales the canvas to the output size (when the
+output is scaled) with OBS's scale effect for its scale filter, and
+converts it to NV12 with the `NV12_Y` and `NV12_UV` techniques of OBS's
+own `format_conversion.effect` (loaded once per process: compiling it
+holds the graphics context), as libobs does for its raw output; it
+stages an R8 and an R8G8 texture and restores OBS's render state after.
+The frames are what OBS's raw NV12 output would carry for the same tick,
+stamped with OBS's output colour, and `cargo xtask smoke` checks that
+they decode identically. If the effect cannot be loaded, the canvas is
+read back as BGRX and travels as `PixelFormat::BgrxJfif` (JPEG YCbCr
+4:2:0 with JFIF's BT.601 full-range matrix), only unscaled. With a
+canvas that is not 8-bit the raw output is used, with the reason logged;
+it logs its timings once a minute (docs/PERFORMANCE.md).
 
 "Teleport RS Audio Track" is a receiving source with no video
 (`OBS_SOURCE_AUDIO` only): it subscribes to one track and plays that track

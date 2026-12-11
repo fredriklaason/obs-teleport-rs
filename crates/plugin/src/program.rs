@@ -224,8 +224,12 @@ impl Route {
                 Ok(started) => {
                     obs::log!(
                         Level::Info,
-                        "{}: faster frame capture on, reading back {} ms after staging",
+                        "{}: faster frame capture on ({}), reading back {} ms after staging",
                         self.key,
+                        match started.format() {
+                            obs::ReadbackFormat::Nv12 => "NV12 converted on the GPU",
+                            obs::ReadbackFormat::Bgrx => "the canvas as BGRX",
+                        },
                         after.as_millis()
                     );
                     video.readback = Some(started);
@@ -249,30 +253,17 @@ impl Route {
         );
     }
 
-    /// Reads the canvas back for JPEG, if it is the size OBS outputs (an
-    /// output scaled from the canvas would need the scaling too).
+    /// Reads OBS's frame back for JPEG as soon as it is drawn: NV12 at the
+    /// output size, converted on the GPU as OBS converts it for its raw
+    /// output (or, failing that, the canvas as BGRX).
     fn start_readback(self: &Arc<Self>, after: Duration) -> Result<MainReadback, String> {
-        let info = self
-            .video_ref()
-            .and_then(|video| video.info())
-            .ok_or("OBS has no video")?;
-        let (width, height) = obs::main_texture_size()?;
-        if (width, height) != (info.width, info.height) {
-            return Err(format!(
-                "the {width}x{height} canvas is scaled to {}x{} for output; set Settings → Video → Output (Scaled) Resolution to the Base (Canvas) Resolution",
-                info.width, info.height
-            ));
-        }
-        let color = obs::jfif_color().ok_or("no JFIF colour parameters")?;
-        let color = bridge::color_info(&color);
         let route = Arc::downgrade(self);
-        let sink = sender::ReadbackPush::new(color, move |push| {
+        let sink = sender::ReadbackPush::new(move |push| {
             if let Some(route) = route.upgrade() {
                 route.sender.with(|s| push(s));
             }
         });
         MainReadback::start(&self.key, after, sink)
-            .ok_or_else(|| "its thread could not start".to_owned())
     }
 
     /// Stops and releases the outputs, then the canvas, on this thread.
@@ -668,7 +659,7 @@ impl SettingsSource for SettingsDialog {
         props
             .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
             .long_description(
-                "JPEG only. Reads each frame straight from the canvas, about 14 ms sooner at 60 fps than OBS hands it to outputs. Needs the Output (Scaled) Resolution equal to the Base (Canvas) Resolution and an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
+                "JPEG only. Reads each frame from the GPU as soon as OBS draws it, about 14 ms sooner at 60 fps than OBS hands it to outputs, scaled and converted to NV12 on the GPU as OBS does for its own outputs. Needs an 8-bit colour format; otherwise OBS's output is used, and the log says why. Logs its timings once a minute.",
             )
             .on_modified(|_, props, settings| {
                 encoding::show_codec_settings(props, settings);

@@ -8,9 +8,15 @@
 //! buffer ([`ReadbackSink`]) and releases the graphics context before
 //! handing the frame over.
 //!
-//! The frame is the canvas itself: 8-bit BGRA at the base resolution,
-//! alpha ignored (OBS clears to transparent black and its own
-//! outputs drop alpha too), in the canvas's SDR colour.
+//! The frame is what OBS's raw NV12 output would carry for the same tick
+//! ([`ReadbackFormat::Nv12`]): in the callback the canvas is scaled to the
+//! output size with OBS's scale filter, when the output is scaled, and
+//! converted with OBS's own `format_conversion.effect`, the passes and
+//! parameters libobs uses for its outputs (`render_output_texture` and
+//! `render_convert_texture` in `obs-video.c`). If that effect cannot be
+//! loaded, the canvas itself is read back as 8-bit BGRX instead
+//! ([`ReadbackFormat::Bgrx`]), which works only while the output is not
+//! scaled.
 //!
 //! Locking: the graphics thread calls the rendered callback holding the
 //! graphics context and OBS's `draw_callbacks_mutex`, and takes our state
@@ -18,7 +24,7 @@
 //! graphics or (un)registering the callback.
 
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -31,6 +37,55 @@ use crate::{ColorParams, Level, VideoFormat, log};
 const SURFACES: usize = 3;
 /// How often the timings are logged.
 const REPORT_EVERY_NS: u64 = 60_000_000_000;
+/// `GS_RENDER_TARGET` from `graphics.h`, a macro bindgen leaves out.
+const GS_RENDER_TARGET: u32 = 1 << 2;
+
+/// What a readback hands its sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadbackFormat {
+    /// The canvas as drawn: one plane of packed BGRX (the fourth byte is
+    /// undefined), `width * 4` bytes a row.
+    Bgrx,
+    /// NV12 at OBS's output size, as OBS converts it for its own outputs: a
+    /// luma plane, `width` bytes a row, and an interleaved chroma plane of
+    /// half the height, also `width` bytes a row. Width and height are even.
+    Nv12,
+}
+
+impl ReadbackFormat {
+    /// Each plane's bytes per row and rows for a `width`×`height` frame; a
+    /// plane the format does not have is `(0, 0)`.
+    fn planes(self, width: u32, height: u32) -> [(usize, usize); 2] {
+        let (w, h) = (width as usize, height as usize);
+        match self {
+            ReadbackFormat::Bgrx => [(w * 4, h), (0, 0)],
+            ReadbackFormat::Nv12 => [(w, h), (w, h / 2)],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ReadbackFormat::Bgrx => "BGRX",
+            ReadbackFormat::Nv12 => "NV12",
+        }
+    }
+}
+
+/// One plane of a sink's buffer: its bytes and the distance between rows.
+pub struct ReadbackPlane<'a> {
+    pub data: &'a mut [u8],
+    pub linesize: usize,
+}
+
+impl ReadbackPlane<'_> {
+    /// No plane, for formats with fewer.
+    pub fn none() -> Self {
+        ReadbackPlane {
+            data: &mut [],
+            linesize: 0,
+        }
+    }
+}
 
 /// Where frames read back go. For each frame the mapper thread asks for a
 /// buffer before entering the graphics context, copies the frame into it
@@ -38,59 +93,479 @@ const REPORT_EVERY_NS: u64 = 60_000_000_000;
 /// frame costs one copy and none of the sink's code runs while OBS cannot
 /// render.
 pub trait ReadbackSink: Send + 'static {
-    /// Room for a `width`×`height` frame of packed BGRX (the fourth byte is
-    /// undefined): the buffer and its linesize, at least `width * 4`. `None`
-    /// skips the frame.
-    fn buffer(&mut self, width: u32, height: u32) -> Option<(&mut [u8], usize)>;
+    /// Room for a `width`×`height` frame of `format`: each plane's buffer
+    /// and its linesize, at least the plane's row size
+    /// ([`ReadbackFormat`]); [`ReadbackPlane::none`] for a plane the format
+    /// does not have. `None` skips the frame.
+    fn buffer(
+        &mut self,
+        format: ReadbackFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<[ReadbackPlane<'_>; 2]>;
 
     /// The buffer last handed out holds the frame rendered for `timestamp`,
-    /// as a raw output would stamp it.
-    fn filled(&mut self, timestamp: u64);
+    /// as a raw output would stamp it, in `color`: OBS's output colour for
+    /// NV12, JFIF's matrix (BT.601, full range) for BGRX, which the JPEG
+    /// encoder converts with.
+    fn filled(&mut self, timestamp: u64, color: &ColorParams);
 }
 
-/// The colour a sender states for these frames when it codes them as JFIF
-/// JPEGs (BT.601, full range): the matrix their YCbCr is made with.
-pub fn jfif_color() -> Option<ColorParams> {
+/// The colour of BGRX frames coded as JFIF JPEGs (BT.601, full range): the
+/// matrix their YCbCr is made with.
+fn jfif_color() -> Option<ColorParams> {
     ColorParams::for_format(sys::VIDEO_CS_601, sys::VIDEO_RANGE_FULL, VideoFormat::I420)
 }
 
-/// The main texture's size, if it has been drawn and is 8-bit BGRA, the
-/// only kind read back; otherwise why not.
-pub fn main_texture_size() -> Result<(u32, u32), &'static str> {
-    // SAFETY: entering graphics from any thread is allowed; the texture is
-    // only read while entered, and OBS replaces it only on a video reset,
-    // which also enters graphics.
-    unsafe {
-        sys::obs_enter_graphics();
-        let texture = sys::obs_get_main_texture();
-        let result = if texture.is_null() {
-            Err("OBS has not drawn the canvas yet")
-        } else if sys::gs_texture_get_color_format(texture) != sys::GS_BGRA {
-            Err(
-                "the canvas is not 8-bit (OBS uses 16-bit floats for HDR and 10-bit colour formats)",
-            )
-        } else {
-            Ok((
-                sys::gs_texture_get_width(texture),
-                sys::gs_texture_get_height(texture),
-            ))
-        };
-        sys::obs_leave_graphics();
-        result
+/// OBS's `format_conversion.effect`, loaded once for this readback, with the
+/// techniques and parameters its NV12 conversion uses.
+struct Converter {
+    effect: *mut sys::gs_effect_t,
+    y: *mut sys::gs_technique_t,
+    uv: *mut sys::gs_technique_t,
+    image: *mut sys::gs_eparam_t,
+    color_vec0: *mut sys::gs_eparam_t,
+    color_vec1: *mut sys::gs_eparam_t,
+    color_vec2: *mut sys::gs_eparam_t,
+    width_i: *mut sys::gs_eparam_t,
+}
+
+// SAFETY: the pointers are only dereferenced by libobs, under the graphics
+// context.
+unsafe impl Send for Converter {}
+
+/// The converter, kept for the life of the process once loaded: loading
+/// compiles the effect's shaders with the graphics context held, which can
+/// stall OBS's render, and a readback starts each time a receiver takes
+/// video. The effect belongs to the graphics device, which outlives video
+/// resets; libobs destroys it with the device at shutdown. Never held while
+/// entering graphics.
+static CONVERTER: Mutex<Option<Converter>> = Mutex::new(None);
+
+/// The kept converter, or one loaded now.
+///
+/// # Safety
+/// The graphics context is entered.
+unsafe fn take_converter() -> Result<Converter, String> {
+    let kept = CONVERTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match kept {
+        Some(converter) => Ok(converter),
+        // SAFETY: the caller's contract.
+        None => unsafe { Converter::load() },
     }
 }
 
-/// A stage surface. Created, staged and destroyed under the graphics
-/// context; mapped by the mapper thread under it too.
+/// Keeps `converter` for the next readback.
+fn keep_converter(converter: Converter) {
+    let mut kept = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.is_none() {
+        *kept = Some(converter);
+        return;
+    }
+    drop(kept);
+    // SAFETY: no readback uses this one any more; destroying needs the
+    // graphics context, and no lock of ours is held while entering it.
+    unsafe {
+        sys::obs_enter_graphics();
+        sys::gs_effect_destroy(converter.effect);
+        sys::obs_leave_graphics();
+    }
+}
+
+impl Converter {
+    /// Loads the effect from libobs's data files, as libobs does at start.
+    ///
+    /// # Safety
+    /// The graphics context is entered.
+    unsafe fn load() -> Result<Converter, String> {
+        // SAFETY: the context is entered (the caller's contract); every
+        // string passed is NUL-terminated, and what libobs allocates is
+        // freed with `bfree`.
+        unsafe {
+            let path = sys::obs_find_data_file(c"format_conversion.effect".as_ptr());
+            if path.is_null() {
+                return Err("OBS's format_conversion.effect was not found".into());
+            }
+            let mut error = std::ptr::null_mut();
+            let effect = sys::gs_effect_create_from_file(path, &mut error);
+            sys::bfree(path.cast());
+            let why = if error.is_null() {
+                String::new()
+            } else {
+                let why = CStr::from_ptr(error).to_string_lossy().into_owned();
+                sys::bfree(error.cast());
+                why
+            };
+            if effect.is_null() {
+                return Err(format!(
+                    "OBS's format_conversion.effect did not compile: {why}"
+                ));
+            }
+            let param = |name: &CStr| sys::gs_effect_get_param_by_name(effect, name.as_ptr());
+            let converter = Converter {
+                effect,
+                y: sys::gs_effect_get_technique(effect, c"NV12_Y".as_ptr()),
+                uv: sys::gs_effect_get_technique(effect, c"NV12_UV".as_ptr()),
+                image: param(c"image"),
+                color_vec0: param(c"color_vec0"),
+                color_vec1: param(c"color_vec1"),
+                color_vec2: param(c"color_vec2"),
+                width_i: param(c"width_i"),
+            };
+            let all = [
+                converter.y.cast::<c_void>(),
+                converter.uv.cast(),
+                converter.image.cast(),
+                converter.color_vec0.cast(),
+                converter.color_vec1.cast(),
+                converter.color_vec2.cast(),
+                converter.width_i.cast(),
+            ];
+            if all.iter().any(|p| p.is_null()) {
+                sys::gs_effect_destroy(effect);
+                return Err(
+                    "OBS's format_conversion.effect has no NV12_Y and NV12_UV techniques".into(),
+                );
+            }
+            Ok(converter)
+        }
+    }
+}
+
+/// The textures one output size is converted through. Created and used
+/// only in the rendered callback, destroyed under the graphics context.
+struct Targets {
+    canvas: (u32, u32),
+    out: (u32, u32),
+    /// The canvas scaled to the output size; null when it is not scaled.
+    scaled: *mut sys::gs_texture_t,
+    y: *mut sys::gs_texture_t,
+    uv: *mut sys::gs_texture_t,
+}
+
+impl Targets {
+    /// # Safety
+    /// The graphics context is entered.
+    unsafe fn create(canvas: (u32, u32), out: (u32, u32)) -> Option<Targets> {
+        // SAFETY: the caller's contract; no initial data is passed.
+        unsafe {
+            let texture = |(w, h): (u32, u32), format| {
+                sys::gs_texture_create(w, h, format, 1, std::ptr::null_mut(), GS_RENDER_TARGET)
+            };
+            let targets = Targets {
+                canvas,
+                out,
+                scaled: if canvas == out {
+                    std::ptr::null_mut()
+                } else {
+                    texture(out, sys::GS_BGRA)
+                },
+                y: texture(out, sys::GS_R8),
+                uv: texture((out.0 / 2, out.1 / 2), sys::GS_R8G8),
+            };
+            if targets.y.is_null()
+                || targets.uv.is_null()
+                || (canvas != out && targets.scaled.is_null())
+            {
+                targets.destroy();
+                return None;
+            }
+            Some(targets)
+        }
+    }
+
+    /// # Safety
+    /// The graphics context is entered and nothing uses these any more.
+    unsafe fn destroy(self) {
+        for texture in [self.scaled, self.y, self.uv] {
+            if !texture.is_null() {
+                // SAFETY: the caller's contract.
+                unsafe { sys::gs_texture_destroy(texture) };
+            }
+        }
+    }
+}
+
+/// OBS's output colour, as the conversion and the frames' stamp need it.
+#[derive(Clone, Copy)]
+struct OutputColor {
+    space: sys::video_colorspace,
+    range: sys::video_range_type,
+    /// What the frames are stamped with: the YUV → RGB parameters.
+    params: ColorParams,
+    /// The conversion's `color_vec0..2`: rows of the RGB → YUV matrix, as
+    /// libobs computes them (`set_video_matrix` in `obs.c`).
+    vecs: [[f32; 4]; 3],
+}
+
+impl OutputColor {
+    fn new(space: sys::video_colorspace, range: sys::video_range_type) -> Option<OutputColor> {
+        let params = ColorParams::for_format(space, range, VideoFormat::Nv12)?;
+        let row = |i: usize| -> sys::vec4 {
+            sys::vec4 {
+                __bindgen_anon_1: sys::vec4__bindgen_ty_1 {
+                    ptr: params.matrix[i..i + 4].try_into().expect("four floats"),
+                },
+            }
+        };
+        let forward = sys::matrix4 {
+            x: row(0),
+            y: row(4),
+            z: row(8),
+            t: row(12),
+        };
+        let mut inverse = forward;
+        // SAFETY: both point to valid matrices; libobs inverts in place too.
+        unsafe { sys::matrix4_inv(&mut inverse, &forward) };
+        // SAFETY: every field of the union is plain floats.
+        let floats = |v: &sys::vec4| unsafe { v.__bindgen_anon_1.ptr };
+        // libobs swaps the first two rows after inverting, then passes
+        // floats 4..8, 0..4 and 8..12: rows y, x and z of the swapped
+        // matrix, which are rows x, y and z of the inverse.
+        Some(OutputColor {
+            space,
+            range,
+            params,
+            vecs: [floats(&inverse.x), floats(&inverse.y), floats(&inverse.z)],
+        })
+    }
+}
+
+/// The scale effect libobs picks to scale a `canvas` to `out`
+/// (`get_scale_effect` in `obs-video.c`).
+fn scale_effect(
+    scale_type: sys::obs_scale_type,
+    canvas: (u32, u32),
+    out: (u32, u32),
+) -> *mut sys::gs_effect_t {
+    let close = canvas.0.abs_diff(out.0) <= 16 && canvas.1.abs_diff(out.1) <= 16;
+    let kind = if close {
+        sys::OBS_EFFECT_DEFAULT
+    } else if out.0 < canvas.0 / 2 && out.1 < canvas.1 / 2 {
+        sys::OBS_EFFECT_BILINEAR_LOWRES
+    } else {
+        match scale_type {
+            sys::OBS_SCALE_BILINEAR => sys::OBS_EFFECT_DEFAULT,
+            sys::OBS_SCALE_LANCZOS => sys::OBS_EFFECT_LANCZOS,
+            sys::OBS_SCALE_AREA => sys::OBS_EFFECT_AREA,
+            _ => sys::OBS_EFFECT_BICUBIC,
+        }
+    };
+    // SAFETY: no preconditions; base effects live as long as OBS's video.
+    unsafe {
+        let effect = sys::obs_get_base_effect(kind);
+        if !effect.is_null() {
+            return effect;
+        }
+        let bicubic = sys::obs_get_base_effect(sys::OBS_EFFECT_BICUBIC);
+        if bicubic.is_null() {
+            sys::obs_get_base_effect(sys::OBS_EFFECT_DEFAULT)
+        } else {
+            bicubic
+        }
+    }
+}
+
+/// `set_render_size` in `obs-video.c`.
+///
+/// # Safety
+/// The graphics context is entered.
+unsafe fn set_render_size(width: u32, height: u32) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        sys::gs_enable_depth_test(false);
+        sys::gs_set_cull_mode(sys::GS_NEITHER);
+        sys::gs_ortho(0.0, width as f32, 0.0, height as f32, -100.0, 100.0);
+        sys::gs_set_viewport(0, 0, width as i32, height as i32);
+    }
+}
+
+/// Scales `canvas` into `targets.scaled` as `render_output_texture` does.
+///
+/// # Safety
+/// The graphics context is entered; `targets.scaled` is not null.
+unsafe fn scale(canvas: *mut sys::gs_texture_t, targets: &Targets, effect: *mut sys::gs_effect_t) {
+    let (width, height) = targets.out;
+    let base = targets.canvas;
+    // SAFETY: the caller's contract; the strings are NUL-terminated.
+    unsafe {
+        let tech = sys::gs_effect_get_technique(effect, c"Draw".as_ptr());
+        let image = sys::gs_effect_get_param_by_name(effect, c"image".as_ptr());
+        let bres = sys::gs_effect_get_param_by_name(effect, c"base_dimension".as_ptr());
+        let bres_i = sys::gs_effect_get_param_by_name(effect, c"base_dimension_i".as_ptr());
+        if tech.is_null() || image.is_null() {
+            return;
+        }
+        sys::gs_set_render_target(targets.scaled, std::ptr::null_mut());
+        set_render_size(width, height);
+        let vec2 = |x: f32, y: f32| sys::vec2 {
+            __bindgen_anon_1: sys::vec2__bindgen_ty_1 { ptr: [x, y] },
+        };
+        if !bres.is_null() {
+            sys::gs_effect_set_vec2(bres, &vec2(base.0 as f32, base.1 as f32));
+        }
+        if !bres_i.is_null() {
+            sys::gs_effect_set_vec2(bres_i, &vec2(1.0 / base.0 as f32, 1.0 / base.1 as f32));
+        }
+        sys::gs_effect_set_texture_srgb(image, canvas);
+        sys::gs_enable_framebuffer_srgb(true);
+        sys::gs_enable_blending(false);
+        let passes = sys::gs_technique_begin(tech);
+        for pass in 0..passes {
+            sys::gs_technique_begin_pass(tech, pass);
+            sys::gs_draw_sprite(canvas, 0, width, height);
+            sys::gs_technique_end_pass(tech);
+        }
+        sys::gs_technique_end(tech);
+        sys::gs_enable_blending(true);
+        sys::gs_enable_framebuffer_srgb(false);
+    }
+}
+
+/// One plane's pass, as `render_convert_plane` in `obs-video.c`.
+///
+/// # Safety
+/// The graphics context is entered.
+unsafe fn convert_plane(
+    tech: *mut sys::gs_technique_t,
+    target: *mut sys::gs_texture_t,
+    size: (u32, u32),
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        sys::gs_set_render_target(target, std::ptr::null_mut());
+        set_render_size(size.0, size.1);
+        let passes = sys::gs_technique_begin(tech);
+        for pass in 0..passes {
+            sys::gs_technique_begin_pass(tech, pass);
+            sys::gs_draw(sys::GS_TRIS, 0, 3);
+            sys::gs_technique_end_pass(tech);
+        }
+        sys::gs_technique_end(tech);
+    }
+}
+
+/// Scales `canvas` if the output is scaled and converts it to NV12 in
+/// `targets.y` and `targets.uv`, as libobs does for its outputs, leaving
+/// OBS's render state as it found it: its render continues after the
+/// callback.
+///
+/// # Safety
+/// The graphics context is entered, inside OBS's render.
+unsafe fn convert(
+    converter: &Converter,
+    canvas: *mut sys::gs_texture_t,
+    targets: &Targets,
+    color: &OutputColor,
+    scale_type: sys::obs_scale_type,
+) {
+    let vec4 = |v: [f32; 4]| sys::vec4 {
+        __bindgen_anon_1: sys::vec4__bindgen_ty_1 { ptr: v },
+    };
+    // SAFETY: the caller's contract; every pointer is one libobs returned
+    // and this readback keeps alive.
+    unsafe {
+        let target = sys::gs_get_render_target();
+        let zstencil = sys::gs_get_zstencil_target();
+        let space = sys::gs_get_color_space();
+        let cull = sys::gs_get_cull_mode();
+        let srgb = sys::gs_framebuffer_srgb_enabled();
+        sys::gs_viewport_push();
+        sys::gs_projection_push();
+        sys::gs_blend_state_push();
+        sys::gs_enable_framebuffer_srgb(false);
+
+        let mut source = canvas;
+        if !targets.scaled.is_null() {
+            scale(
+                canvas,
+                targets,
+                scale_effect(scale_type, targets.canvas, targets.out),
+            );
+            source = targets.scaled;
+        }
+
+        sys::gs_enable_blending(false);
+        sys::gs_effect_set_texture(converter.image, source);
+        sys::gs_effect_set_vec4(converter.color_vec0, &vec4(color.vecs[0]));
+        convert_plane(converter.y, targets.y, targets.out);
+        sys::gs_effect_set_texture(converter.image, source);
+        sys::gs_effect_set_vec4(converter.color_vec1, &vec4(color.vecs[1]));
+        sys::gs_effect_set_vec4(converter.color_vec2, &vec4(color.vecs[2]));
+        sys::gs_effect_set_float(converter.width_i, 1.0 / targets.out.0 as f32);
+        convert_plane(
+            converter.uv,
+            targets.uv,
+            (targets.out.0 / 2, targets.out.1 / 2),
+        );
+
+        sys::gs_set_render_target_with_color_space(target, zstencil, space);
+        sys::gs_blend_state_pop();
+        sys::gs_projection_pop();
+        sys::gs_viewport_pop();
+        sys::gs_set_cull_mode(cull);
+        sys::gs_enable_framebuffer_srgb(srgb);
+    }
+}
+
+/// A set of stage surfaces for one frame, one per plane (the second null
+/// for BGRX). Created, staged and destroyed under the graphics context;
+/// mapped by the mapper thread under it too.
 struct Surface {
-    ptr: *mut sys::gs_stagesurf_t,
+    planes: [*mut sys::gs_stagesurf_t; 2],
     busy: bool,
+}
+
+impl Surface {
+    /// # Safety
+    /// The graphics context is entered.
+    unsafe fn create(format: ReadbackFormat, (w, h): (u32, u32)) -> Option<Surface> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let planes = match format {
+                ReadbackFormat::Bgrx => [
+                    sys::gs_stagesurface_create(w, h, sys::GS_BGRA),
+                    std::ptr::null_mut(),
+                ],
+                ReadbackFormat::Nv12 => [
+                    sys::gs_stagesurface_create(w, h, sys::GS_R8),
+                    sys::gs_stagesurface_create(w / 2, h / 2, sys::GS_R8G8),
+                ],
+            };
+            let surface = Surface {
+                planes,
+                busy: false,
+            };
+            if planes[0].is_null() || (format == ReadbackFormat::Nv12 && planes[1].is_null()) {
+                surface.destroy();
+                return None;
+            }
+            Some(surface)
+        }
+    }
+
+    /// # Safety
+    /// The graphics context is entered and nothing stages or maps it, or
+    /// will again.
+    unsafe fn destroy(&self) {
+        for plane in self.planes {
+            if !plane.is_null() {
+                // SAFETY: the caller's contract.
+                unsafe { sys::gs_stagesurface_destroy(plane) };
+            }
+        }
+    }
 }
 
 /// One staged frame waiting to be mapped.
 struct Job {
-    surface: *mut sys::gs_stagesurf_t,
+    planes: [*mut sys::gs_stagesurf_t; 2],
+    format: ReadbackFormat,
     size: (u32, u32),
+    color: ColorParams,
     tick: u64,
     staged: u64,
 }
@@ -109,14 +584,27 @@ struct Samples {
     skipped: u32,
     /// Maps that failed.
     failed: u32,
-    /// Ticks whose canvas was not 8-bit BGRA.
+    /// Ticks that could not be read back: the canvas not 8-bit BGRA, an
+    /// odd output size, textures or surfaces that could not be made.
     unsupported: u32,
 }
 
-#[derive(Default)]
+/// What was last staged, for the timing line.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    format: Option<ReadbackFormat>,
+    canvas: (u32, u32),
+    out: (u32, u32),
+}
+
 struct State {
+    /// `None` reads the canvas back as BGRX.
+    converter: Option<Converter>,
+    targets: Option<Targets>,
+    color: Option<OutputColor>,
     surfaces: Vec<Surface>,
-    size: (u32, u32),
+    /// What `surfaces` were made for.
+    surfaces_for: Option<(ReadbackFormat, (u32, u32))>,
     /// Surfaces of an earlier size, destroyed once no longer being read.
     retired: Vec<Surface>,
     next: usize,
@@ -124,17 +612,19 @@ struct State {
     last_tick: u64,
     pending: VecDeque<Job>,
     samples: Samples,
+    shape: Shape,
     stop: bool,
 }
 
-// SAFETY: the surface pointers are only dereferenced by libobs, under the
+// SAFETY: the graphics pointers are only dereferenced by libobs, under the
 // graphics context; the state itself is behind a mutex.
 unsafe impl Send for State {}
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// BGRX frames' stamp.
+    jfif: ColorParams,
 }
 
 impl Shared {
@@ -147,6 +637,7 @@ impl Shared {
 pub struct MainReadback {
     shared: Arc<Shared>,
     mapper: Option<JoinHandle<()>>,
+    format: ReadbackFormat,
 }
 
 impl MainReadback {
@@ -155,12 +646,96 @@ impl MainReadback {
     /// Mapping at once can hold the graphics context while the GPU finishes
     /// the copy; waiting a little lets it finish first. `name` labels the
     /// timing lines it logs every minute.
-    pub fn start(name: &str, map_after: Duration, mut sink: impl ReadbackSink) -> Option<Self> {
-        let shared = Arc::new(Shared::default());
+    ///
+    /// Reads NV12 at the output size if OBS's conversion effect loads, the
+    /// canvas as BGRX otherwise; fails, saying why, if neither can work
+    /// now: the canvas not 8-bit, an odd output size, or BGRX with the
+    /// output scaled.
+    pub fn start(
+        name: &str,
+        map_after: Duration,
+        mut sink: impl ReadbackSink,
+    ) -> Result<Self, String> {
+        let jfif = jfif_color().ok_or("no JFIF colour parameters")?;
+        let mut info = sys::obs_video_info::default();
+        // SAFETY: `info` is a valid out-pointer; entering graphics from any
+        // thread is allowed, and the texture is only read while entered.
+        let (canvas, converter) = unsafe {
+            if !sys::obs_get_video_info(&mut info) {
+                return Err("OBS has no video".into());
+            }
+            sys::obs_enter_graphics();
+            let texture = sys::obs_get_main_texture();
+            let canvas = if texture.is_null() {
+                Err("OBS has not drawn the canvas yet")
+            } else if sys::gs_texture_get_color_format(texture) != sys::GS_BGRA {
+                Err(
+                    "the canvas is not 8-bit (OBS uses 16-bit floats for HDR and 10-bit colour formats)",
+                )
+            } else {
+                Ok((
+                    sys::gs_texture_get_width(texture),
+                    sys::gs_texture_get_height(texture),
+                ))
+            };
+            let converter = canvas.is_ok().then(|| take_converter());
+            sys::obs_leave_graphics();
+            (canvas?, converter)
+        };
+        let out = (info.output_width, info.output_height);
+        let converter = match converter {
+            Some(Ok(converter)) => {
+                if out.0 % 2 != 0 || out.1 % 2 != 0 {
+                    keep_converter(converter);
+                    return Err(format!(
+                        "the output size {}x{} is odd; NV12 needs an even width and height",
+                        out.0, out.1
+                    ));
+                }
+                Some(converter)
+            }
+            Some(Err(why)) if canvas != out => {
+                return Err(format!(
+                    "{why}, and the {}x{} canvas is scaled to {}x{} for output; set Settings → Video → Output (Scaled) Resolution to the Base (Canvas) Resolution",
+                    canvas.0, canvas.1, out.0, out.1
+                ));
+            }
+            Some(Err(why)) => {
+                log(
+                    Level::Warning,
+                    &format!("{name}: faster frame capture reads the canvas as BGRX: {why}"),
+                );
+                None
+            }
+            None => None,
+        };
+        let format = if converter.is_some() {
+            ReadbackFormat::Nv12
+        } else {
+            ReadbackFormat::Bgrx
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                converter,
+                targets: None,
+                color: None,
+                surfaces: Vec::new(),
+                surfaces_for: None,
+                retired: Vec::new(),
+                next: 0,
+                last_tick: 0,
+                pending: VecDeque::new(),
+                samples: Samples::default(),
+                shape: Shape::default(),
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            jfif,
+        });
         let map_after = u64::try_from(map_after.as_nanos()).unwrap_or(u64::MAX);
-        let name = name.to_owned();
         let mapper = {
             let shared = shared.clone();
+            let name = name.to_owned();
             std::thread::Builder::new()
                 .name("teleport-readback".into())
                 .spawn(move || {
@@ -168,7 +743,13 @@ impl MainReadback {
                         map_frames(&shared, map_after, &name, &mut sink);
                     });
                 })
-                .ok()?
+        };
+        let mapper = match mapper {
+            Ok(mapper) => mapper,
+            Err(e) => {
+                release(&shared);
+                return Err(format!("its thread could not start: {e}"));
+            }
         };
         // SAFETY: the pointer is the `Shared` this handle keeps alive until
         // `drop` has removed the callback.
@@ -178,10 +759,42 @@ impl MainReadback {
                 Arc::as_ptr(&shared).cast_mut().cast(),
             );
         }
-        Some(MainReadback {
+        Ok(MainReadback {
             shared,
             mapper: Some(mapper),
+            format,
         })
+    }
+
+    /// What this readback hands its sink.
+    pub fn format(&self) -> ReadbackFormat {
+        self.format
+    }
+}
+
+/// Destroys every graphics object of `shared` once nothing uses them,
+/// keeping the converter for the next readback.
+fn release(shared: &Shared) {
+    let (surfaces, targets, converter) = {
+        let mut state = shared.lock();
+        let mut all = std::mem::take(&mut state.surfaces);
+        all.append(&mut state.retired);
+        (all, state.targets.take(), state.converter.take())
+    };
+    // SAFETY: nothing stages, maps or draws with these any more;
+    // destroying needs the graphics context.
+    unsafe {
+        sys::obs_enter_graphics();
+        for surface in surfaces {
+            surface.destroy();
+        }
+        if let Some(targets) = targets {
+            targets.destroy();
+        }
+        sys::obs_leave_graphics();
+    }
+    if let Some(converter) = converter {
+        keep_converter(converter);
     }
 }
 
@@ -200,21 +813,7 @@ impl Drop for MainReadback {
         if let Some(mapper) = self.mapper.take() {
             let _ = mapper.join();
         }
-        let surfaces: Vec<Surface> = {
-            let mut state = self.shared.lock();
-            let mut all = std::mem::take(&mut state.surfaces);
-            all.append(&mut state.retired);
-            all
-        };
-        // SAFETY: nothing stages or maps these any more; destroying needs
-        // the graphics context.
-        unsafe {
-            sys::obs_enter_graphics();
-            for surface in surfaces {
-                sys::gs_stagesurface_destroy(surface.ptr);
-            }
-            sys::obs_leave_graphics();
-        }
+        release(&self.shared);
     }
 }
 
@@ -230,8 +829,10 @@ unsafe extern "C" fn on_rendered(param: *mut c_void) {
     });
 }
 
-/// Stages the main texture once per tick, while it is the render target:
-/// the callback also runs for other canvases' mixes.
+/// Stages one frame per tick, while the main texture is the render target:
+/// the callback also runs for other canvases' mixes. With a converter the
+/// canvas is scaled and converted first, so the frame is NV12 at the output
+/// size; without, it is the canvas as BGRX.
 unsafe fn stage(shared: &Shared) {
     let begin = crate::os_gettime_ns();
     // SAFETY: called with the graphics context entered (`on_rendered`).
@@ -250,37 +851,79 @@ unsafe fn stage(shared: &Shared) {
             if surface.busy {
                 return true;
             }
-            sys::gs_stagesurface_destroy(surface.ptr);
+            surface.destroy();
             false
         });
         if sys::gs_texture_get_color_format(texture) != sys::GS_BGRA {
             state.samples.unsupported += 1;
             return;
         }
-        let size = (
+        let canvas = (
             sys::gs_texture_get_width(texture),
             sys::gs_texture_get_height(texture),
         );
-        if size != state.size || state.surfaces.is_empty() {
+        // Not locked by libobs: a plain copy of the main canvas's settings,
+        // replaced only by a video reset, which stops this thread first.
+        let mut info = sys::obs_video_info::default();
+        if !sys::obs_get_video_info(&mut info) {
+            state.samples.unsupported += 1;
+            return;
+        }
+        let (format, size, color) = if state.converter.is_some() {
+            let out = (info.output_width, info.output_height);
+            if out.0 % 2 != 0 || out.1 % 2 != 0 || out.0 == 0 || out.1 == 0 {
+                state.samples.unsupported += 1;
+                return;
+            }
+            let fresh = state
+                .color
+                .as_ref()
+                .is_some_and(|c| c.space == info.colorspace && c.range == info.range);
+            if !fresh {
+                state.color = OutputColor::new(info.colorspace, info.range);
+            }
+            let Some(color) = state.color else {
+                state.samples.unsupported += 1;
+                return;
+            };
+            if state
+                .targets
+                .as_ref()
+                .is_none_or(|t| t.canvas != canvas || t.out != out)
+            {
+                if let Some(old) = state.targets.take() {
+                    old.destroy();
+                }
+                state.targets = Targets::create(canvas, out);
+            }
+            if state.targets.is_none() {
+                state.samples.unsupported += 1;
+                return;
+            }
+            (ReadbackFormat::Nv12, out, color.params)
+        } else {
+            (ReadbackFormat::Bgrx, canvas, shared.jfif)
+        };
+        if state.surfaces_for != Some((format, size)) || state.surfaces.is_empty() {
             let old = std::mem::take(&mut state.surfaces);
             state.retired.extend(old);
+            state.surfaces_for = None;
             let mut surfaces = Vec::with_capacity(SURFACES);
             for _ in 0..SURFACES {
-                let ptr = sys::gs_stagesurface_create(size.0, size.1, sys::GS_BGRA);
-                if ptr.is_null() {
-                    break;
+                match Surface::create(format, size) {
+                    Some(surface) => surfaces.push(surface),
+                    None => break,
                 }
-                surfaces.push(Surface { ptr, busy: false });
             }
             if surfaces.len() < SURFACES {
                 for surface in surfaces {
-                    sys::gs_stagesurface_destroy(surface.ptr);
+                    surface.destroy();
                 }
                 state.samples.unsupported += 1;
                 return;
             }
             state.surfaces = surfaces;
-            state.size = size;
+            state.surfaces_for = Some((format, size));
             state.next = 0;
         }
         let i = state.next;
@@ -288,14 +931,28 @@ unsafe fn stage(shared: &Shared) {
             state.samples.skipped += 1;
             return;
         }
-        let surface = state.surfaces[i].ptr;
-        sys::gs_stage_texture(surface, texture);
+        let planes = state.surfaces[i].planes;
+        match (&state.converter, &state.targets, &state.color) {
+            (Some(converter), Some(targets), Some(output)) => {
+                convert(converter, texture, targets, output, info.scale_type);
+                sys::gs_stage_texture(planes[0], targets.y);
+                sys::gs_stage_texture(planes[1], targets.uv);
+            }
+            _ => sys::gs_stage_texture(planes[0], texture),
+        }
         state.surfaces[i].busy = true;
         state.next = (i + 1) % SURFACES;
+        state.shape = Shape {
+            format: Some(format),
+            canvas,
+            out: size,
+        };
         let staged = crate::os_gettime_ns();
         state.pending.push_back(Job {
-            surface,
+            planes,
+            format,
             size,
+            color,
             tick,
             staged,
         });
@@ -341,38 +998,41 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
         if now < due {
             std::thread::sleep(Duration::from_nanos(due - now));
         }
-        let (w, h) = (job.size.0 as usize, job.size.1 as usize);
-        let row = w * 4;
+        let shape = job.format.planes(job.size.0, job.size.1);
         // Asked for before entering graphics, so nothing of the sink's runs
         // while OBS cannot render. A buffer too small is skipped like `None`.
         let target = sink
-            .buffer(job.size.0, job.size.1)
-            .filter(|(dst, pitch)| *pitch >= row && dst.len() >= pitch * (h - 1) + row);
+            .buffer(job.format, job.size.0, job.size.1)
+            .filter(|planes| {
+                planes.iter().zip(shape).all(|(plane, (row, rows))| {
+                    rows == 0
+                        || (plane.linesize >= row
+                            && plane.data.len() >= plane.linesize * (rows - 1) + row)
+                })
+            });
         let asked = crate::os_gettime_ns();
-        // SAFETY: the surface stays alive while `busy` (destroyed only by
-        // the callback once cleared, or by `drop` after this thread ended),
-        // and is not staged again until then. Mapping needs the graphics
-        // context; no lock of ours is held while entering it. `dst` holds
-        // `h` rows `pitch` apart, checked above.
-        let mapped = target.map(|(dst, pitch)| unsafe {
+        // SAFETY: the surfaces stay alive while `busy` (destroyed only by
+        // the callback once cleared, or once this thread ended), and are
+        // not staged again until then. Mapping needs the graphics context;
+        // no lock of ours is held while entering it. Each destination
+        // holds its rows, checked above.
+        let mapped = target.map(|mut planes| unsafe {
             sys::obs_enter_graphics();
             let entered = crate::os_gettime_ns();
-            let (mut data, mut linesize) = (std::ptr::null_mut(), 0u32);
-            let ok = sys::gs_stagesurface_map(job.surface, &mut data, &mut linesize);
-            if ok {
-                let linesize = linesize as usize;
-                if linesize == row && pitch == row {
-                    std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), row * h);
-                } else {
-                    for y in 0..h {
-                        std::ptr::copy_nonoverlapping(
-                            data.add(y * linesize),
-                            dst.as_mut_ptr().add(y * pitch),
-                            row,
-                        );
-                    }
+            let mut ok = true;
+            for ((surface, plane), (row, rows)) in
+                job.planes.iter().zip(planes.iter_mut()).zip(shape)
+            {
+                if rows == 0 {
+                    continue;
                 }
-                sys::gs_stagesurface_unmap(job.surface);
+                let (mut data, mut linesize) = (std::ptr::null_mut(), 0u32);
+                ok = sys::gs_stagesurface_map(*surface, &mut data, &mut linesize);
+                if !ok {
+                    break;
+                }
+                copy_rows(data, linesize as usize, plane, row, rows);
+                sys::gs_stagesurface_unmap(*surface);
             }
             sys::obs_leave_graphics();
             (entered, ok)
@@ -386,7 +1046,7 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
             if let Some(surface) = surfaces
                 .iter_mut()
                 .chain(retired.iter_mut())
-                .find(|s| s.ptr == job.surface)
+                .find(|s| s.planes[0] == job.planes[0])
             {
                 surface.busy = false;
             }
@@ -402,10 +1062,35 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
             }
         }
         if let Some((_, true)) = mapped {
-            sink.filled(job.tick);
+            sink.filled(job.tick, &job.color);
         }
         if report.due() {
             report.log(name, shared, false);
+        }
+    }
+}
+
+/// Copies `rows` rows of `row` bytes from a mapped surface into `plane`.
+///
+/// # Safety
+/// `data` holds `rows` rows `linesize` apart, each at least `row` bytes;
+/// `plane` holds them too (checked by the caller).
+unsafe fn copy_rows(
+    data: *const u8,
+    linesize: usize,
+    plane: &mut ReadbackPlane<'_>,
+    row: usize,
+    rows: usize,
+) {
+    let (dst, pitch) = (plane.data.as_mut_ptr(), plane.linesize);
+    // SAFETY: the caller's contract.
+    unsafe {
+        if linesize == row && pitch == row {
+            std::ptr::copy_nonoverlapping(data, dst, row * rows);
+        } else {
+            for y in 0..rows {
+                std::ptr::copy_nonoverlapping(data.add(y * linesize), dst.add(y * pitch), row);
+            }
         }
     }
 }
@@ -430,9 +1115,9 @@ impl Report {
     }
 
     fn log(&mut self, name: &str, shared: &Shared, last: bool) {
-        let (samples, size) = {
+        let (samples, shape) = {
             let mut state = shared.lock();
-            (std::mem::take(&mut state.samples), state.size)
+            (std::mem::take(&mut state.samples), state.shape)
         };
         let now = crate::os_gettime_ns();
         // SAFETY: no preconditions.
@@ -443,15 +1128,24 @@ impl Report {
             )
         };
         let seconds = now.saturating_sub(self.since) as f64 / 1e9;
+        let what = match shape.format {
+            Some(ReadbackFormat::Nv12) if shape.canvas != shape.out => format!(
+                "NV12 from the GPU, scaled from {}x{}",
+                shape.canvas.0, shape.canvas.1
+            ),
+            Some(ReadbackFormat::Nv12) => "NV12 from the GPU".to_owned(),
+            Some(format @ ReadbackFormat::Bgrx) => format.name().to_owned(),
+            None => "none".to_owned(),
+        };
         let line = format!(
-            "{name}: faster frame capture{}, {seconds:.0} s: {} frames of {}x{} read back; \
+            "{name}: faster frame capture{}, {seconds:.0} s: {} frames of {}x{} read back ({what}); \
              tick to frame in memory {}; waiting for graphics {}; graphics held {}; \
              staging in OBS's render {}; {} ticks skipped (reader behind), {} failed maps, \
              {} unsupported; OBS renders in {:.2} ms on average, {} frames lagged",
             if last { " (stopped)" } else { "" },
             samples.ready.len(),
-            size.0,
-            size.1,
+            shape.out.0,
+            shape.out.1,
             spread(samples.ready),
             spread(samples.wait),
             spread(samples.held),
