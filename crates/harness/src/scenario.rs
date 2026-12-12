@@ -67,6 +67,14 @@ fn format_name<S: serde::Serializer>(format: &PixelFormat, s: S) -> Result<S::Ok
 }
 
 impl Scenario {
+    /// Only JPEG uses the quality slider. Hardware encoders have a bitrate.
+    pub fn encoder_setting(&self) -> String {
+        match &self.encoder {
+            Some(e) => format!("{} Mbit/s configured", e.mbps),
+            None => format!("JPEG quality {}", self.quality),
+        }
+    }
+
     pub fn expects_drops(&self) -> bool {
         self.slow_sink_ms.is_some()
     }
@@ -86,7 +94,7 @@ pub fn all() -> Vec<Scenario> {
     let mut all = vec![
         Scenario {
             name: "jpeg-1080p60",
-            description: "OBS's default output: NV12 1080p60, JPEG quality 90, Open mode.",
+            description: "OBS's default output format, NV12 1080p60 in Open mode.",
             scene: Scene::Card,
             format: PixelFormat::Nv12,
             width: 1920,
@@ -100,7 +108,7 @@ pub fn all() -> Vec<Scenario> {
         },
         Scenario {
             name: "game-1080p60",
-            description: "The defaults on a game-like scene in a fast pan: NV12 1080p60, quality 90, Open mode.",
+            description: "A fast pan over a game-like scene, NV12 1080p60 in Open mode.",
             scene: Scene::Game,
             format: PixelFormat::Nv12,
             width: 1920,
@@ -114,7 +122,7 @@ pub fn all() -> Vec<Scenario> {
         },
         Scenario {
             name: "jpeg-1440p60",
-            description: "OBS's default output at 1440p: NV12 2560×1440 at 60 fps, JPEG quality 90, Open mode.",
+            description: "OBS's default output format at 1440p, NV12 2560×1440 at 60 fps in Open mode.",
             scene: Scene::Card,
             format: PixelFormat::Nv12,
             width: 2560,
@@ -128,7 +136,7 @@ pub fn all() -> Vec<Scenario> {
         },
         Scenario {
             name: "game-1440p60",
-            description: "The defaults at 1440p on the game-like scene in a fast pan: NV12 2560×1440 at 60 fps, quality 90, Open mode.",
+            description: "A fast pan over the game-like scene, NV12 2560×1440 at 60 fps in Open mode.",
             scene: Scene::Game,
             format: PixelFormat::Nv12,
             width: 2560,
@@ -1107,4 +1115,130 @@ fn checks(scenario: &Scenario, o: &Outcome) -> Vec<Check> {
         );
     }
     checks
+}
+
+/// Mean structural similarity on the original 8-bit luma planes, before
+/// RGB conversion. Use 8×8 windows with a four-pixel stride and population
+/// moments. Scaling the constants by 64² lets us use integer sums.
+#[cfg(test)]
+fn luma_ssim(a: engine::media::Plane<'_>, b: engine::media::Plane<'_>, w: usize, h: usize) -> f64 {
+    const C1: f64 = (0.01 * 255.0 * 64.0) * (0.01 * 255.0 * 64.0);
+    const C2: f64 = (0.03 * 255.0 * 64.0) * (0.03 * 255.0 * 64.0);
+    assert!(w >= 8 && h >= 8);
+    let mut total = 0.0;
+    let mut count = 0;
+    for y in (0..=h - 8).step_by(4) {
+        for x in (0..=w - 8).step_by(4) {
+            let (mut u, mut v, mut uu, mut vv, mut uv) = (0, 0, 0, 0, 0);
+            for row in y..y + 8 {
+                let i = row * a.linesize + x;
+                let j = row * b.linesize + x;
+                for (&a, &b) in a.data[i..i + 8].iter().zip(&b.data[j..j + 8]) {
+                    let (a, b) = (i32::from(a), i32::from(b));
+                    u += a;
+                    v += b;
+                    uu += a * a;
+                    vv += b * b;
+                    uv += a * b;
+                }
+            }
+            let light = (f64::from(2 * u * v) + C1) / (f64::from(u * u + v * v) + C1);
+            let structure = (f64::from(2 * (64 * uv - u * v)) + C2)
+                / (f64::from(64 * (uu + vv) - u * u - v * v) + C2);
+            total += light * structure;
+            count += 1;
+        }
+    }
+    total / f64::from(count)
+}
+
+#[test]
+fn luma_ssim_ignores_padding_and_detects_lost_detail() {
+    use engine::media::Plane;
+    let mut data = [255; 16 * 12];
+    for row in data.chunks_mut(16) {
+        row[..12].fill(0);
+    }
+    let dark = Plane {
+        data: &[0; 144],
+        linesize: 12,
+    };
+    let bright = Plane {
+        data: &[255; 144],
+        linesize: 12,
+    };
+    let padded = Plane {
+        data: &data,
+        linesize: 16,
+    };
+    assert_eq!(luma_ssim(dark, padded, 12, 12), 1.0);
+    assert!((luma_ssim(bright, padded, 12, 12) - 1.0 / 10001.0).abs() < 1e-12);
+    data[11 * 16 + 11] = 255;
+    let dot = Plane {
+        data: &data,
+        linesize: 16,
+    };
+    let score = luma_ssim(dark, dot, 12, 12);
+    assert!((0.75..1.0).contains(&score));
+    assert_eq!(score, luma_ssim(dot, dark, 12, 12));
+}
+
+/// Reproduce the JPEG measurements in docs/PERFORMANCE.md without a
+/// network, live bitrate window or scheduler jitter. Use a release build.
+#[test]
+#[ignore = "encodes 72 seconds of game footage at 1080p, 1440p and 4K"]
+fn game_jpeg_bandwidth_and_detail() {
+    use engine::media::jpeg;
+
+    const SECONDS: u64 = 8;
+    let mut encoder = jpeg::Encoder::new().unwrap();
+    let mut decoder = jpeg::Decoder::new().unwrap();
+    let mut jpeg = Vec::new();
+    let mut decoded = OwnedFrame::new();
+    let game = all()
+        .into_iter()
+        .filter(|s| s.encoder.is_none() && s.scene == Scene::Game);
+    for s in game {
+        let frames = SECONDS * u64::from(s.fps);
+        let samples = sample_indices(frames, s.fps);
+        for quality in [90, 95, 100] {
+            let mut pattern = Pattern::new(s.scene, s.format, s.width, s.height);
+            let mut bytes = 0u64;
+            let mut minimum = 99.0_f64;
+            let mut ssim = 1.0_f64;
+            for i in 0..frames {
+                let source = pattern.frame(i);
+                encoder
+                    .encode_parts(&source, quality, &mut jpeg, &mut |_| {})
+                    .unwrap();
+                bytes += jpeg.len() as u64;
+                if samples.contains(&(i as u32)) {
+                    decoder.decode(&jpeg, &mut decoded).unwrap();
+                    let frame = decoded.as_frame_ref().unwrap();
+                    assert_eq!(pattern::read_stamp(&frame), Some(i as u32));
+                    ssim = ssim.min(luma_ssim(
+                        source.planes()[0],
+                        frame.planes()[0],
+                        s.width as usize,
+                        s.height as usize,
+                    ));
+                    let received = pattern::to_rgba(&frame).unwrap();
+                    minimum = minimum.min(psnr(&pattern.rgba(i), &received).0);
+                }
+            }
+            let rate = bytes as f64 * 8.0 / SECONDS as f64 / 1e6;
+            println!(
+                "{} Q{quality} {bytes} bytes, {rate:.2} Mbit/s, {minimum:.2} dB, Y SSIM {ssim:.6}",
+                s.name
+            );
+            assert!(minimum >= s.min_psnr_db());
+            if quality == 90 {
+                assert!(
+                    rate < 940.0,
+                    "{} exceeds gigabit at the default quality",
+                    s.name
+                );
+            }
+        }
+    }
 }

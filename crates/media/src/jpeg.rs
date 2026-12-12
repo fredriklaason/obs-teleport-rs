@@ -1,5 +1,7 @@
 //! JPEG encode and decode on reused libjpeg-turbo handles. Each frame is cut
-//! into strips that are coded in parallel (see [`strips`]).
+//! into strips that are coded in parallel and joined into a standard JPEG.
+//! Planar 4:2:0 and NV12 frames with widths divisible by 16 use custom
+//! tables at qualities 76–98. See [`Encoder::encode_parts`] for streaming.
 //!
 //! Packed RGB frames become RGB-colourspace 4:4:4 JPEGs, so colour survives
 //! without knowing the sender's YUV matrix; they decode to [`PixelFormat::Bgrx`].
@@ -21,6 +23,7 @@
 //! part arrives, on a few decode threads of its own.
 
 mod parts;
+mod planar;
 pub use parts::{Canceller, Done, PartDecoder, PartedFrame, shutdown};
 use std::ffi::c_int;
 use std::fmt;
@@ -193,10 +196,8 @@ fn each_lane<L: Send, T: Send>(
     }
 }
 
-/// Compresses frames. Keep one per worker; handles, output buffers and
-/// conversion scratch are reused across frames. Each frame is cut into
-/// strips that compress in parallel and are joined into one standard JPEG
-/// (see [`strips`]).
+/// Compresses frames in parallel strips. Keep one per worker to reuse
+/// compressor handles, output buffers and conversion scratch across frames.
 pub struct Encoder {
     /// One per strip. Lane k is locked by the thread coding strip k, then
     /// by the caller to join it: the crew finishes one before the other
@@ -213,6 +214,7 @@ pub struct Encoder {
 struct Lane {
     compressor: Compressor,
     output: OutputBuf<'static>,
+    planar: planar::Encoder,
     /// This strip's chroma, split from NV12.
     chroma: Chroma,
     /// How coding the strip went, until the caller joins it.
@@ -221,14 +223,23 @@ struct Lane {
 
 // SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
 // references; it is not Send solely because it holds a raw pointer.
-// `Compressor` is Send.
+// The planar compressor is owned and used exclusively by this lane too.
 unsafe impl Send for Lane {}
 
 impl Lane {
+    fn jpeg(&self) -> &[u8] {
+        if self.planar.bytes.is_empty() {
+            &self.output
+        } else {
+            &self.planar.bytes
+        }
+    }
+
     fn new() -> Result<Lane, Error> {
         Ok(Lane {
             compressor: Compressor::new()?,
             output: OutputBuf::new_owned(),
+            planar: planar::Encoder::default(),
             chroma: Chroma::default(),
             result: Ok(()),
         })
@@ -275,7 +286,7 @@ impl Source<'_> {
         }
     }
 
-    /// Compresses the rows `strip` covers into `lane.output`.
+    /// Compresses the rows `strip` covers into the lane.
     fn compress(
         &self,
         lane: &mut Lane,
@@ -286,11 +297,12 @@ impl Source<'_> {
         let Lane {
             compressor,
             output,
+            planar,
             chroma,
             ..
         } = lane;
-        compressor.set_quality(i32::from(quality))?;
-        match self {
+        planar.bytes.clear();
+        let yuv = match self {
             Source::Packed {
                 data,
                 pitch,
@@ -298,6 +310,7 @@ impl Source<'_> {
                 subsamp,
                 colorspace,
             } => {
+                compressor.set_quality(quality.into())?;
                 compressor.set_subsamp(*subsamp)?;
                 compressor.set_colorspace(*colorspace)?;
                 let image = Image {
@@ -307,23 +320,18 @@ impl Source<'_> {
                     height: strip.rows,
                     format: *format,
                 };
-                compressor.compress(image, output)?;
+                return Ok(compressor.compress(image, output)?);
             }
-            Source::Planes(yuv) => {
-                compress_planes(
-                    compressor,
-                    output,
-                    &yuv.rows_from(strip.y),
-                    width,
-                    strip.rows,
-                )?;
-            }
-            Source::Nv12(nv12) => {
-                let yuv = nv12.strip(strip.y, strip.rows, chroma);
-                compress_planes(compressor, output, &yuv, width, strip.rows)?;
-            }
+            Source::Planes(yuv) => yuv.rows_from(strip.y),
+            Source::Nv12(nv12) => nv12.strip(strip.y, strip.rows, chroma),
+        };
+        // The raw 4:2:0 writer takes full MCU widths. TurboJPEG pads
+        // partial columns itself and handles the other subsamplings.
+        if yuv.subsamp == Subsamp::Sub2x2 && width.is_multiple_of(16) {
+            return planar.compress(&yuv, width, strip.rows, quality);
         }
-        Ok(())
+        compressor.set_quality(quality.into())?;
+        compress_planes(compressor, output, &yuv, width, strip.rows)
     }
 }
 
@@ -378,8 +386,8 @@ fn compress(
         let lane = lane.get_mut().unwrap_or_else(PoisonError::into_inner);
         std::mem::replace(&mut lane.result, Ok(()))?;
         if count == 1 {
-            out.extend_from_slice(&lane.output);
-        } else if !strips::append_part(out, &lane.output, k, count, interval, height) {
+            out.extend_from_slice(lane.jpeg());
+        } else if !strips::append_part(out, lane.jpeg(), k, count, interval, height) {
             return Err(Error::Codec("could not join JPEG strips".into()));
         }
     }
@@ -454,7 +462,7 @@ fn code_in_order(
         let start = out.len();
         if let Err(e) = std::mem::replace(&mut lane.result, Ok(())) {
             failure = Some(e);
-        } else if !strips::append_part(out, &lane.output, k, count, interval, height) {
+        } else if !strips::append_part(out, lane.jpeg(), k, count, interval, height) {
             failure = Some(Error::Codec("could not join JPEG strips".into()));
         } else {
             drop(lane);
@@ -475,8 +483,8 @@ fn code_in_order(
     failure.map_or(Ok(()), Err)
 }
 
-/// One part of a frame that travels in parts: a strip's bytes of the
-/// stitched JPEG (see [`strips`]). In order, the parts are the whole JPEG.
+/// One strip of a frame from [`Encoder::encode_parts`]. In order, the
+/// parts are the whole JPEG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part<'a> {
     /// 0 for the first part, which carries the header.
@@ -688,8 +696,8 @@ fn packed<'a>(frame: &FrameRef<'a>, format: turbojpeg::PixelFormat) -> Source<'a
     }
 }
 
-/// Decompresses JPEGs. Keep one per worker; handles are reused. A JPEG made
-/// of strips (see [`strips`]) decodes them in parallel.
+/// Decompresses JPEGs, decoding strips in parallel when present. Keep one
+/// per worker to reuse the handles.
 pub struct Decoder {
     /// Reads and checks headers.
     decompressor: Decompressor,

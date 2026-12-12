@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo harness [--out <dir>] [--seconds <s>] [--only <scenario>]...
-//!               [--load <cores>] [--link <Mbit/s>] [--baseline <report.json>] [--check]
+//!               [--load <cores>] [--link <Mbit/s>] [--jpeg-quality <1..100>]
+//!               [--baseline <report.json>] [--check]
 //!               [--fail-on-regression] [--list]
 //! cargo harness --soak <duration> [--fast [--cpu <percent>]] [--only <scenario>]
 //!               [--link <Mbit/s>] [--check]
@@ -24,6 +25,8 @@
 //! - `--rate` halves the link's rate for 30 s, once at fixed JPEG quality
 //!   and once with the sender adapting it, and compares drops (see
 //!   `rate.rs`).
+//! - `--jpeg-quality` overrides the quality of JPEG scenarios, including
+//!   the ceiling in `--rate`. It leaves the separate `--sync` test alone.
 //!
 //! - `--load` keeps that many cores busy in child processes while scenarios
 //!   run (default 1), the way OBS's own rendering does on a streaming
@@ -66,6 +69,7 @@ struct Args {
     baseline: Option<PathBuf>,
     load: usize,
     link_mbps: Option<f64>,
+    jpeg_quality: Option<u8>,
     check: bool,
     fail_on_regression: bool,
     list: bool,
@@ -135,6 +139,7 @@ fn parse() -> Result<Args, String> {
         only: Vec::new(),
         load: 1,
         link_mbps: None,
+        jpeg_quality: None,
         baseline: None,
         check: false,
         fail_on_regression: false,
@@ -159,6 +164,14 @@ fn parse() -> Result<Args, String> {
                     .map_err(|_| "--seconds takes a number".to_string())?;
             }
             "--only" => args.only.push(value()?),
+            "--jpeg-quality" => {
+                let q = value()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|q| (1..=100).contains(q))
+                    .ok_or("--jpeg-quality takes a number from 1 to 100")?;
+                args.jpeg_quality = Some(q);
+            }
             "--load" => {
                 args.load = value()?
                     .parse()
@@ -311,7 +324,7 @@ fn main() -> ExitCode {
     } else {
         &default_only
     };
-    let scenarios: Vec<_> = scenario::all()
+    let mut scenarios: Vec<_> = scenario::all()
         .into_iter()
         .filter(|s| only.is_empty() || only.iter().any(|o| o == s.name))
         .collect();
@@ -328,6 +341,11 @@ fn main() -> ExitCode {
         } else {
             ExitCode::from(2)
         };
+    }
+    if let Some(quality) = args.jpeg_quality {
+        for scenario in scenarios.iter_mut().filter(|s| s.encoder.is_none()) {
+            scenario.quality = quality;
+        }
     }
     let baseline = match &args.baseline {
         Some(path) => match std::fs::read_to_string(path)

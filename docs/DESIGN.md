@@ -164,14 +164,19 @@ which never lists id 5 and sends everything, it drops video before
 decoding. A 1.2.x receiver reads id 5 as `Unknown(5)`.
 
 **Receiver reports.** A sender lists the pseudo-codec `Reports` (id 6)
-after `Subscribe`. A receiver sends such a sender a `ReceiverReport` after
-every `Ping`, twice a second, covering the frames since the last report:
-capture-to-arrival transit (median, 90th percentile, and the lowest median
-of the connection as the empty-link floor; for a frame in parts, to its
-first part, so it measures the wait behind earlier bytes and not the
-frame's own size), the latest and fastest clock
-round trip, frames it dropped as behind, and the link capacity in kbit/s
-(0 until known). The floor leaves out a connection's first reports. Until
+after `Subscribe`. A receiver sends such a sender a `ReceiverReport`
+twice a second, halfway between regular pings. The sender then hears
+from the receiver every 250 ms without extra messages. A path probe
+can still request a ping at once. The receiver reports median and 90th
+percentile transit times for frames since the previous report, plus
+the lowest median on the connection as the empty-link floor. Transit
+runs from capture to first arrival. For a frame in parts, stopping at
+the first part separates waiting behind earlier bytes from sending
+the rest of the frame. The report also gives the latest and fastest
+clock round trips, frames dropped as behind and link capacity in kbit/s
+(0 until known).
+
+The floor leaves out a connection's first reports. Until
 the second clock exchange the first alone places the sender's clock, off
 by up to half its round trip (§7), so transits can read that much too
 short, or 0; the estimate then moves to the better one at 20 ms a second.
@@ -280,7 +285,7 @@ for it with a Hello capability, as `VideoPart` is.
   is not ended by receiver id: duplicated sources share one. Its backed-up
   queue does not lower the JPEG quality (§8): the sender counts a queue
   that backed up, or video dropped for a receiver, only once that
-  receiver is heard from after it (it pings every 500 ms), and nothing
+  receiver is heard from after it (a ping or a report), and nothing
   arrives over the path it left.
 - **Coming back.** While a connection streams over a path whose kind of
   link ranks below wired (by the ranking above), its watcher tries the
@@ -396,10 +401,29 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
 
 ### JPEG path
 
-- `turbojpeg` crate with bundled static libjpeg-turbo.
-- Compress from planar YUV with **explicit strides** (`tj3CompressFromYUVPlanes8`),
-  so padded `linesize` costs nothing. NV12/YUY2/UYVY/YVYU are converted to planar
-  in `media::convert`, row by row using `linesize`. BGRA/BGRX/RGBA/BGR3 each
+- The `turbojpeg` crate builds a static libjpeg-turbo. Both JPEG APIs
+  below use this one copy. All strips use the same tables. The first
+  carries them on the wire, so the stitched frame remains a baseline
+  JPEG older receivers can decode.
+- Compress from planar YUV with **explicit strides**. For 4:2:0 at
+  whole MCU widths (multiples of 16), `media::jpeg::planar` feeds the
+  planes to `jpeg_write_raw_data` in groups of 16 luma rows. A short
+  final group repeats the last row of each plane. Each lane reuses its
+  compressor and a bounded output buffer. The C wrapper catches libjpeg
+  errors within the C call and Rust discards a failed compressor.
+  At quality 76–98 the sender keeps the standard steps for DC and the
+  two lowest luma AC bands. It spends more bits on fine lines, colour
+  edges and gradients, fewer on mid-frequency luma. At 76–89 the steps blend from
+  the standard table at 75 to the new one at 90. No step gets coarser
+  as the slider goes up. Qualities 76–95 also use a fixed Huffman table
+  for luma AC coefficients, built from run lengths and magnitude sizes
+  on textures, test cards, graphics and photos. It covers every baseline
+  symbol, changes no pixels and needs no pass over the frame to gather
+  statistics. Other planar layouts use `tj3CompressFromYUVPlanes8`
+  and the standard tables.
+  NV12 uses the original luma and splits interleaved chroma per strip.
+  YUY2/UYVY/YVYU are converted to planar in `media::convert`, row by
+  row using `linesize`. BGRA/BGRX/RGBA/BGR3 each
   have their own correct conversion; there is no shared "4 bytes per pixel" path.
   Packed RGB becomes an RGB-colourspace 4:4:4 JPEG, except `BgrxJfif` (the
   canvas read back), which becomes YCbCr 4:2:0 with JFIF's matrix.
@@ -416,9 +440,11 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   stitched into one baseline JPEG with a restart marker between them
   (`media::strips`), so any JPEG decoder, including 1.0.0 receivers, reads
   it whole. A receiver cuts such a JPEG at its restart markers and decodes
-  the strips at once, straight into the frame's planes; a JPEG without them
-  decodes whole. Latency per frame drops roughly with the strip count; see
-  `docs/PERFORMANCE.md`.
+  the strips in parallel, straight into the frame's planes. Each standalone
+  strip ends at or before the next restart. Clearing the interval in its
+  private header lets libjpeg-turbo use its fast Huffman decoder. The
+  original frame and the bytes on the network keep their restart interval.
+  JPEGs without restart markers decode whole.
 - To a receiver that takes parts (§4), the frame is cut into about four
   strips per crew thread (at most 64) and each strip leaves as soon as it
   and those above it are coded (`Crew::for_each_in_order`), so the first
@@ -505,12 +531,26 @@ out darker on the receiver.
   20 ms/s: the first exchange sets the start, and one stalled under load can
   be 10 ms off, which at 1 ms/s would skew timestamps and the latency
   readout (down to 0) for 10 s.
+- **Replies queued behind video.** A nearly full link can delay every
+  reply for more than eight seconds. Even the fastest exchange can then
+  put the clock several milliseconds off. Each connection remembers its
+  shortest round trip, starting with the handshake before media. For a
+  round trip more than 1 ms longer, try attributing the extra time to
+  one direction. Use that offset only if it is closer than the midpoint
+  to the reference, within 1 ms of it and at most 2 s later. A clear
+  exchange sets the reference directly. A match can move it by at
+  most 200 ppm, allowing for two clocks each off by 100 ppm. This
+  limits how far a queue growing in both directions can shift the
+  reference. If both directions could explain a jump above 1 ms, keep
+  the recent offset for that sample. Other ambiguous exchanges use the
+  midpoint. Neither renews the reference.
+  Selection and stats always use the measured round trip. A new
+  connection starts with a fresh round-trip history.
 - **One estimate per sender.** Every receiver in a process connected to the
-  same sender id feeds and reads one shared estimate. Each connection's
-  exchanges are skewed by half the queueing on its own path, and a video
-  connection's pongs wait behind video on a slow link (24 ms off at
-  250 Mbit/s) while an audio-only connection's do not; the shared window's
-  fastest exchange maps a packet to the same local time on both, within
+  same sender id feeds and reads one shared estimate. A video
+  connection's pongs can wait behind video on a slow link while an
+  audio-only connection's do not. The shared window's fastest
+  exchange maps a packet to the same local time on both, within
   5 µs (`cargo harness --sync`). A session whose first exchange is over 1 s
   from the shared estimate means the sender's clock changed (a reboot), and
   the estimate starts over. A connection that takes over from a quiet one
@@ -522,9 +562,13 @@ out darker on the receiver.
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
 - **Fixed delay.** A picture source runs unbuffered, and a pacer
-  (`engine::pacer`) hands OBS each frame just before the render tick
-  nearest capture + the connection's delay. Audio is stamped with the
-  same delay and handed to OBS as it arrives, which holds it until then.
+  (`engine::pacer`) aims for the render tick nearest capture + the
+  connection's delay. The delay budget reserves 4 ms for handoff. When
+  a frame is already decoded the pacer hands it to OBS up to 8 ms
+  ahead of the tick, capped at half a frame interval. This leaves
+  time for a late wake without adding to the delay. Audio is stamped
+  with the same delay and handed to OBS as it arrives, which holds it
+  until then.
   The delay is picked once per connection, 1 s in, from how
   late frames arrive, in 5 ms steps, and shown in the Timing row. A
   connection that took over from a quiet one (§5) picks it from 10 frames
@@ -650,29 +694,41 @@ out darker on the receiver.
   to avoid drops", off by default; `SenderConfig::adaptive_quality`,
   `engine::governor`). One encode serves every receiver, so one governor
   per sender follows the busiest video receiver. The network is busy when
-  a receiver's reports show its median transit over its floor by more than
-  max(2 ms, 15 % of the frame interval) twice in a row, when a report says
-  it dropped frames as behind (a frame that waited while the receiver
-  connected is not in the report: §4, "Receiver reports"; reported, it
-  cost a step of quality at one failover in some twenty on loopback),
-  when the
-  sender dropped video for it, or
-  when more than one frame interval of video waits in its queue (the last
-  two also cover receivers too old to report). Those last two count once
-  the receiver is heard from after them, within 2 s: a receiver pings
-  every 500 ms, and one left behind a dead path by a failover (§5) is
-  heard from no more, so its queue backing up does not lower the quality
-  for the path it moved to (it took two steps, 90 to 82, before). While
-  busy, quality drops by 4, at most once a second, to 70 at the lowest
-  (or the user's quality, if lower); after 5 s clear it climbs one point
-  a second back to
-  "JPEG Quality". It logs when it starts lowering and when quality is back,
+  two consecutive reports put median transit over the receiver's floor
+  by more than max(2 ms, 15% of the frame interval). If transit has
+  fallen by more than that same margin, the queue is draining. This
+  only holds off a rise, as does a single high reading. A reported drop
+  still counts as busy. Reports exclude frames that waited for the
+  receiver to connect (§4). Counting them cost a step of quality at
+  one failover in some twenty on loopback.
+  The sender also treats a local video drop or more than one frame
+  interval of video backed up for 50 ms as busy. These checks cover
+  receivers too old to report. Both require a message from the receiver
+  after the problem began. A queue that drains before then no longer
+  counts. Local drops remain pending for up to 2 s. After 2 s without
+  a reply the local queue stops counting too, so a connection left
+  behind after failover (§5) cannot keep lowering quality. Evidence from
+  reports expires after 1 s, including the first of a pair. The sender
+  considers each report for a cut only once, even during the one-second
+  wait between cuts.
+  While busy, quality drops by 4, at most once a second. If the current
+  quality is at least 95 and a sustained queue on a live connection
+  holds at least 25 ms of video, it drops by 8 instead. This gives
+  a large frame backlog time to drain before the next step. The floor
+  is 70 (or the user's quality, if lower). After 5 s without congestion,
+  quality can climb one point a second back to "JPEG Quality". For receivers taking
+  strips, the sender compares bytes written between reports, including
+  audio, with the receiver's estimated capacity. At 90% usage or more
+  it holds off a rise for 1.5 s, enough to hear two more reports even
+  if they arrive a little late. The hold can renew, but an estimate alone
+  never lowers quality. Reports without frames or capacity, or arriving
+  outside 250–1000 ms of the previous report, cannot renew the hold.
+  It logs when it starts lowering and when quality is back,
   the minute log gives the mean and lowest quality, and the Tools dialog
   shows the quality while it is lowered. `cargo harness --rate` halves a
-  940 Mbit/s link for 30 s under game-1440p60: at fixed quality 90 that
-  dropped 170 to 241 frames with p50 latency over 300 ms; adapting dropped
-  none, settled at 82 to 88 with p95 latency 26 to 41 ms, and was back at 90
-  within seconds of the link recovering. Stepping down at most every
+  940 Mbit/s link for 30 s under game-1440p60 and measures drops, latency
+  and recovery (see [the performance log](PERFORMANCE.md)).
+  Stepping down at most every
   500 ms instead overshot to the floor on a burst: the backlog takes time
   to drain, and the busy signals last until it has.
 

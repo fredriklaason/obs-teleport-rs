@@ -706,9 +706,10 @@ pub fn summary_markdown(r: &ChaosReport) -> String {
     for c in &r.scenarios {
         let t = &c.totals;
         s += &format!(
-            "\n### {} for {}\n\nSender clock {:+} ppm. Recovery limit {:.0} ms.\n\n",
+            "\n### {} for {}\n\n{} · sender clock {:+} ppm. Recovery limit {:.0} ms.\n\n",
             c.scenario.name,
             crate::report::human_duration(c.seconds),
+            c.scenario.encoder_setting(),
             c.drift_ppm,
             c.recovery_limit_ms
         );

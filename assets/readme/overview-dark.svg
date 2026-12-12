@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 266" width="880" height="266" role="img" aria-label="Teleport RS sends OBS's program output, one source or a scene from the gaming PC to the streaming PC over the network, as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader; the streaming PC streams and records. 6.4 ms end to end at 1080p60 over gigabit Ethernet.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 266" width="880" height="266" role="img" aria-label="Teleport RS sends OBS's program output, one source or a scene from the gaming PC as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader. The streaming PC streams and records. Median delivery time for 1080p60 JPEG over simulated gigabit Ethernet was 6.3 ms.">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
     .t { fill: #f0f6fc; }
@@ -46,8 +46,8 @@
   <line x1="300.5" y1="161" x2="579.5" y2="161" class="as" stroke-width="2"/>
   <circle cx="300.5" cy="161" r="5" class="bg"/><circle cx="300.5" cy="161" r="3.5" class="a"/>
   <circle cx="579.5" cy="161" r="5" class="bg"/><circle cx="579.5" cy="161" r="3.5" class="a"/>
-  <text x="440.0" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">6.4 ms</text>
-  <text x="440.0" y="101" text-anchor="middle" font-size="12" class="m">end to end, 1080p60 over gigabit</text>
+  <text x="440.0" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">6.3 ms</text>
+  <text x="440.0" y="101" text-anchor="middle" font-size="12" class="m">1080p60 JPEG over gigabit</text>
   <text x="440.0" y="150" text-anchor="middle" font-size="13" class="t">JPEG, HEVC or H.264</text>
   <text x="440.0" y="181" text-anchor="middle" font-size="12" class="m">over Ethernet or Wi-Fi</text>
   <text x="440.0" y="228" text-anchor="middle" font-size="12" class="m">found by name, no IP addresses</text>

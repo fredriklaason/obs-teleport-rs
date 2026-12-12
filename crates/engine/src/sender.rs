@@ -7,20 +7,20 @@
 //!
 //! A receiver that lists [`Codec::JpegStrips`] gets each JPEG frame in parts,
 //! a strip at a time as the strips are coded ([`proto::VideoPart`]); every
-//! other receiver gets the whole frame ([`Video`]) once it is done.
+//! other receiver gets the whole frame ([`proto::Video`]) once it is done.
 //!
 //! A receiver may [`Subscribe`] to part of the stream before its first
 //! Ping: no video, or some audio tracks. It then gets only those; one that
 //! does not subscribe gets everything.
 //!
-//! With [`SenderConfig::adaptive_quality`], the JPEG quality follows the
-//! network ([`crate::governor`]): lower while any video receiver's reports,
-//! queue or drops say the link is busy, back up once it is clear.
+//! With [`SenderConfig::adaptive_quality`], a video receiver's reports,
+//! queue or drops can lower JPEG quality. The sender raises it again
+//! when all video receivers have room for more data.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use proto::{
 
 use crate::clock;
 use crate::discovery::{Announcer, Discovery};
-use crate::governor::{self, Governor};
+use crate::governor::{self, Governor, Load};
 use crate::tcpinfo::{self, TcpLog};
 use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock};
 
@@ -57,13 +57,6 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 /// Connections allowed to be handshaking at once; more are closed at accept.
 const MAX_HANDSHAKING: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// A receiver's queue that backed up, or video dropped for it, counts as a
-/// busy network once the receiver is heard from after it, within this
-/// long. A receiver pings every 500 ms, so one that is still there is
-/// heard well within it; one behind a path that carries nothing, such as a
-/// path it failed over from (docs/DESIGN.md §5), is not, and lowering the
-/// quality for it would ease nothing.
-const HEARD_AFTER_NS: u64 = 2_000_000_000;
 /// Unsent pongs kept per receiver.
 const MAX_PONGS: usize = 8;
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
@@ -513,17 +506,18 @@ impl Shared {
         );
     }
 
-    /// Whether any video receiver's link is busy (see [`Conn::busy`]).
-    fn network_busy(&self) -> bool {
+    /// The busiest video receiver, including links too full to raise quality.
+    fn network_load(&self, now: u64) -> Load {
         let interval = self.frame_interval_ns();
         let conns = lock(&self.conns);
         // Ask every receiver, not just until one is busy: asking resets
         // each one's "since last asked".
-        let mut busy = false;
-        for conn in conns.iter().filter(|c| c.video) {
-            busy |= conn.busy(interval);
-        }
-        busy
+        conns
+            .iter()
+            .filter(|c| c.video)
+            .map(|c| c.load(now, interval))
+            .max()
+            .unwrap_or(Load::Clear)
     }
 
     fn set_video_info(&self, video: VideoInfo) {
@@ -632,7 +626,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
         let quality = match governor.as_mut() {
             Some(governor) => {
                 let now = clock::now();
-                let quality = governor.update(now, shared.network_busy());
+                let quality = governor.update(now, shared.network_load(now));
                 match (&mut lowered, quality < ceiling) {
                     (None, true) => {
                         log::info!(
@@ -1049,14 +1043,20 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         // Only a message is word from the receiver. The read returns when
         // the connection ends too, and over a path that carries nothing
         // it is this sender's own write timeout that ends it.
+        let now = clock::now();
         if matches!(message, Ok(Some(_))) {
-            conn.heard_ns.store(clock::now(), Ordering::Relaxed);
+            conn.heard_ns.store(now, Ordering::Relaxed);
         }
         match message {
             Ok(Some(Message::Bye(_)) | None) => break,
-            Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, clock::now()),
+            Ok(Some(Message::Ping(ping))) => conn.answer_ping(ping.t1, now),
             Ok(Some(Message::ReceiverReport(report))) => {
-                conn.reported(report, shared.frame_interval_ns());
+                conn.reported(
+                    report,
+                    shared.frame_interval_ns(),
+                    now,
+                    shared.config.adaptive_quality,
+                );
             }
             Ok(Some(Message::KeyframeRequest)) => {
                 let _stream = lock(&shared.stream);
@@ -1257,19 +1257,8 @@ struct Conn {
     awaiting_keyframe: AtomicBool,
     /// Last time this receiver was sent the cached group of pictures.
     last_gop: Mutex<Option<Instant>>,
-    /// Its latest [`ReceiverReport`], if it sends them.
-    report: Mutex<Option<ReceiverReport>>,
-    /// Reports in a row that showed frames queueing on the way.
-    congested_reports: AtomicU32,
-    /// A report since the governor last asked said frames were dropped.
-    reported_drops: AtomicBool,
-    /// `dropped` when the governor last asked.
-    dropped_seen: AtomicU64,
     /// When the last message from it arrived.
     heard_ns: AtomicU64,
-    /// Since when its queue backed up or video was dropped for it, until
-    /// it was heard from; 0 for not.
-    backed_up_since: AtomicU64,
     /// When it connected, and what was written to it since, for the log.
     connected_at: u64,
     sent_frames: AtomicU64,
@@ -1281,6 +1270,11 @@ struct Conn {
 #[derive(Default)]
 struct Queue {
     items: VecDeque<Item>,
+    /// The latest receiver report, also available at fixed quality.
+    report: Option<ReceiverReport>,
+    /// Adaptive JPEG samples these under the same lock as the span.
+    feedback: governor::Feedback,
+    backlog: governor::Backlog,
     /// Queued parts after the first of their frame, which do not count
     /// toward [`MAX_QUEUED_MESSAGES`].
     continuations: usize,
@@ -1349,12 +1343,7 @@ impl Conn {
             ),
             awaiting_keyframe: AtomicBool::new(false),
             last_gop: Mutex::new(None),
-            report: Mutex::new(None),
-            congested_reports: AtomicU32::new(0),
-            reported_drops: AtomicBool::new(false),
-            dropped_seen: AtomicU64::new(0),
             heard_ns: AtomicU64::new(clock::now()),
-            backed_up_since: AtomicU64::new(0),
             connected_at: clock::now(),
             sent_frames: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
@@ -1475,57 +1464,36 @@ impl Conn {
     }
 
     /// Keeps a report and notes what it says for the quality governor.
-    fn reported(&self, report: ReceiverReport, frame_interval_ns: u64) {
-        if governor::congested(&report, frame_interval_ns) {
-            self.congested_reports.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.congested_reports.store(0, Ordering::Relaxed);
+    fn reported(&self, report: ReceiverReport, frame_interval_ns: u64, now: u64, adaptive: bool) {
+        let mut queue = lock(&self.queue);
+        queue.report = Some(report);
+        if adaptive && self.video {
+            // Only receivers of strips can estimate link capacity.
+            let sent = self.parts.then(|| self.sent_bytes.load(Ordering::Relaxed));
+            queue.feedback.record(now, &report, frame_interval_ns, sent);
         }
-        if report.dropped > 0 {
-            self.reported_drops.store(true, Ordering::Relaxed);
-        }
-        *lock(&self.report) = Some(report);
     }
 
-    /// Whether the link to this receiver is busy, since the last time this
-    /// was asked: two reports in a row showed frames queueing, a report
-    /// said frames were dropped, this sender dropped video for it, or more
-    /// than one frame interval of video waits in its queue. The last two
-    /// count receivers too old to send reports, and only once the
-    /// receiver is heard from after them ([`HEARD_AFTER_NS`]).
-    fn busy(&self, frame_interval_ns: u64) -> bool {
-        let queueing = self.congested_reports.load(Ordering::Relaxed) >= 2;
-        let reported_drops = self.reported_drops.swap(false, Ordering::Relaxed);
-        let dropped = self.dropped.load(Ordering::Relaxed);
-        let dropped_here = self.dropped_seen.swap(dropped, Ordering::Relaxed) < dropped;
-        let backed_up = dropped_here || self.queued_video_ns() > frame_interval_ns;
-        let now = clock::now();
-        let mut since = self.backed_up_since.load(Ordering::Relaxed);
-        if backed_up && since == 0 {
-            since = now;
-        } else if !backed_up && now.saturating_sub(since) > HEARD_AFTER_NS {
-            since = 0;
-        }
-        let heard_after = since != 0 && self.heard_ns.load(Ordering::Relaxed) > since;
-        if heard_after && !backed_up {
-            // Counted once now that it is heard; it has cleared since.
-            since = 0;
-        }
-        self.backed_up_since.store(since, Ordering::Relaxed);
-        queueing || reported_drops || heard_after
+    /// The worse of recent receiver reports and our own queue.
+    fn load(&self, now: u64, frame_interval_ns: u64) -> Load {
+        let mut queue = lock(&self.queue);
+        let span = queue.span_ns(Kind::Video);
+        let local = queue.backlog.load(
+            now,
+            self.heard_ns.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            span,
+            frame_interval_ns,
+        );
+        local.max(queue.feedback.load(now))
     }
 
-    /// Capture time between the oldest and newest queued video frame.
-    fn queued_video_ns(&self) -> u64 {
-        lock(&self.queue).span_ns(Kind::Video)
-    }
-
-    /// Milliseconds of media queued: the longer of the video and the audio
-    /// that wait. An audio-only receiver has only the second.
-    fn queued_ms(&self) -> u32 {
+    /// Milliseconds of media queued (the longer of audio and video)
+    /// and the latest report. Release the queue before formatting either.
+    fn queue_stats(&self) -> (u32, Option<ReceiverReport>) {
         let queue = lock(&self.queue);
         let ns = queue.span_ns(Kind::Video).max(queue.span_ns(Kind::Audio));
-        (ns / 1_000_000) as u32
+        ((ns / 1_000_000) as u32, queue.report)
     }
 
     fn answer_ping(&self, t1: u64, t2: u64) {
@@ -1544,14 +1512,15 @@ impl Conn {
     }
 
     fn info(&self) -> ReceiverInfo {
+        let (queued_ms, report) = self.queue_stats();
         ReceiverInfo {
             addr: self.addr,
             name: self.name.clone(),
-            queued_ms: self.queued_ms(),
+            queued_ms,
             dropped_frames: self.dropped.load(Ordering::Relaxed),
             video: self.video,
             tracks: self.tracks,
-            report: *lock(&self.report),
+            report,
         }
     }
 
@@ -1581,7 +1550,7 @@ impl Conn {
             }
             if clock::now().saturating_sub(last_stats) >= STATS_INTERVAL_NS {
                 last_stats = clock::now();
-                let queued_ms = self.queued_ms();
+                let (queued_ms, report) = self.queue_stats();
                 peak_queue_ms = peak_queue_ms.max(queued_ms);
                 let q = shared.quality.load(Ordering::Relaxed);
                 quality = (quality.0.min(q), quality.1 + u64::from(q), quality.2 + 1);
@@ -1592,7 +1561,7 @@ impl Conn {
                         self.dropped.load(Ordering::Relaxed),
                     );
                     let seconds = last_stats.saturating_sub(last_log) as f64 / 1e9;
-                    let mut link = lock(&self.report)
+                    let mut link = report
                         .and_then(|r| link_text(r.capacity_kbps))
                         .map_or(String::new(), |link| format!(", {link}"));
                     if shared.config.adaptive_quality && self.video && quality.2 > 0 {
@@ -1686,10 +1655,144 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
-    use proto::Subscribe;
+    use proto::{ReceiverReport, Subscribe};
 
-    use super::{Conn, Item, Kind, link_text, lock};
+    use super::{Conn, Item, Kind, Load, governor, link_text, lock};
+
+    const INTERVAL: u64 = 16_666_667;
+    const MS: u64 = 1_000_000;
+
+    fn video_conn() -> Conn {
+        Conn::new(
+            ([127, 0, 0, 1], 1).into(),
+            "test".into(),
+            None,
+            true,
+            Subscribe {
+                video: true,
+                tracks: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn utilization_expires_and_cannot_mask_a_drop() {
+        let conn = video_conn();
+        let report = ReceiverReport {
+            frames: 30,
+            capacity_kbps: 400_000,
+            ..Default::default()
+        };
+        let now = 500_000_000;
+        conn.reported(report, INTERVAL, 0, true);
+        assert_eq!(conn.load(0, INTERVAL), Load::Clear);
+        conn.sent_bytes.store(24_000_000, Ordering::Relaxed);
+        conn.reported(report, INTERVAL, now, true);
+        assert_eq!(conn.load(now, INTERVAL), Load::Full);
+        let drop = ReceiverReport {
+            dropped: 1,
+            ..report
+        };
+        conn.reported(drop, INTERVAL, now + 1, true);
+        assert_eq!(conn.load(now + 1, INTERVAL), Load::Busy);
+        assert_eq!(conn.load(now + 2, INTERVAL), Load::Full);
+        assert_eq!(conn.load(now + governor::HOLD_NS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn fixed_quality_keeps_receiver_stats_without_tracking_load() {
+        let conn = video_conn();
+        let report = ReceiverReport {
+            frames: 30,
+            dropped: 1,
+            transit_p50_us: 10_000,
+            ..Default::default()
+        };
+        conn.reported(report, INTERVAL, 0, false);
+        conn.reported(report, INTERVAL, 500 * MS, false);
+        assert_eq!(conn.info().report, Some(report));
+        assert_eq!(conn.load(500 * MS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn congestion_reports_cannot_keep_lowering_quality_on_an_abandoned_path() {
+        let conn = video_conn();
+        let delayed = ReceiverReport {
+            frames: 30,
+            transit_p50_us: 10_000,
+            ..Default::default()
+        };
+        conn.reported(delayed, INTERVAL, 0, true);
+        // One report can delay a rise but cannot cut quality.
+        assert_eq!(conn.load(0, INTERVAL), Load::Full);
+        conn.reported(delayed, INTERVAL, 500 * MS, true);
+        assert_eq!(conn.load(500 * MS, INTERVAL), Load::Busy);
+        assert_eq!(conn.load(1500 * MS, INTERVAL), Load::Clear);
+        // A report after the silence starts a fresh pair.
+        conn.reported(delayed, INTERVAL, 2000 * MS, true);
+        assert_eq!(conn.load(2000 * MS, INTERVAL), Load::Full);
+        conn.reported(delayed, INTERVAL, 2500 * MS, true);
+        assert_eq!(conn.load(2500 * MS, INTERVAL), Load::Busy);
+        conn.reported(ReceiverReport::default(), INTERVAL, 3000 * MS, true);
+        assert_eq!(conn.load(3000 * MS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn a_drop_report_during_a_long_pause_is_stale_when_capture_resumes() {
+        let conn = video_conn();
+        let dropped = ReceiverReport {
+            dropped: 1,
+            ..Default::default()
+        };
+        conn.reported(dropped, INTERVAL, 0, true);
+        assert_eq!(conn.load(3000 * MS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn a_stall_that_drains_before_the_next_ping_does_not_lower_quality() {
+        let conn = video_conn();
+        conn.heard_ns.store(0, Ordering::Relaxed);
+        for i in [1, 2, 3] {
+            conn.push(Item::video(i * INTERVAL, true, Arc::default()), "test");
+        }
+        assert_eq!(conn.load(100 * MS, INTERVAL), Load::Clear);
+        lock(&conn.queue).items.clear();
+        assert_eq!(conn.load(135 * MS, INTERVAL), Load::Clear);
+        conn.heard_ns.store(500 * MS, Ordering::Relaxed);
+        assert_eq!(conn.load(550 * MS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn only_a_sustained_backlog_on_a_live_path_counts() {
+        let conn = video_conn();
+        conn.heard_ns.store(0, Ordering::Relaxed);
+        for i in [1, 2, 3] {
+            conn.push(Item::video(i * INTERVAL, true, Arc::default()), "test");
+        }
+        assert_eq!(conn.load(100 * MS, INTERVAL), Load::Clear);
+        conn.heard_ns.store(105 * MS, Ordering::Relaxed);
+        assert_eq!(conn.load(120 * MS, INTERVAL), Load::Clear);
+        assert_eq!(conn.load(160 * MS, INTERVAL), Load::BackedUp);
+        // The connection stays open but the receiver has moved away.
+        assert_eq!(conn.load(2200 * MS, INTERVAL), Load::Clear);
+    }
+
+    #[test]
+    fn sender_drops_wait_for_a_reply_and_expire_on_a_silent_path() {
+        let conn = video_conn();
+        conn.heard_ns.store(0, Ordering::Relaxed);
+        conn.dropped.store(1, Ordering::Relaxed);
+        assert_eq!(conn.load(100 * MS, INTERVAL), Load::Clear);
+        conn.heard_ns.store(500 * MS, Ordering::Relaxed);
+        assert_eq!(conn.load(550 * MS, INTERVAL), Load::Busy);
+        assert_eq!(conn.load(570 * MS, INTERVAL), Load::Clear);
+        conn.dropped.store(2, Ordering::Relaxed);
+        assert_eq!(conn.load(600 * MS, INTERVAL), Load::Clear);
+        conn.heard_ns.store(2700 * MS, Ordering::Relaxed);
+        assert_eq!(conn.load(2750 * MS, INTERVAL), Load::Clear);
+    }
 
     /// The queue as labels: C for control, A and V with their timestamp,
     /// a part's index after a dot.
@@ -1708,17 +1811,7 @@ mod tests {
 
     #[test]
     fn audio_goes_ahead_of_queued_video_but_not_past_control_or_into_a_frame() {
-        let subscribe = Subscribe {
-            video: true,
-            tracks: 1,
-        };
-        let conn = Conn::new(
-            ([127, 0, 0, 1], 1).into(),
-            "test".into(),
-            None,
-            true,
-            subscribe,
-        );
+        let conn = video_conn();
         let push = |item: Item| conn.push(item, "test");
         let bytes = || Arc::new(Vec::new());
 

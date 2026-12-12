@@ -5,6 +5,26 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.0 (2026-12-12)
+
+- JPEG at quality 90 keeps more colour detail in HUD text, trees and
+  textures. Our two 1440p60 scenes used 3–4.5% less bandwidth than in 1.7.0.
+- The streaming PC spent 6–10% less CPU time decoding and receiving those
+  scenes on an M5 Pro. The faster decoder also works with 1.7.0 senders.
+- OBS now groups the stream, video and audio settings by task. Click
+  **Refresh status** to see who is connected and check for dropped frames.
+- New streams start at JPEG 90 with buffered playback. Automatic quality
+  reduction remains off by default. Upgrading keeps your saved settings.
+- "Lower quality to avoid drops" reacts faster to sustained slowdowns
+  at high JPEG quality and ignores stalls that have already cleared.
+- Audio and video timestamps stay closer to the sender's clock when
+  timing replies have to wait behind large frames.
+- Buffered playback hands ready frames to OBS earlier to reduce stutter
+  at the same playback delay.
+
+[Set up both PCs](https://github.com/fredriklaason/obs-teleport-rs/blob/v1.8.0/README.md#quick-start) ·
+[Compare gameplay screenshots](https://github.com/fredriklaason/obs-teleport-rs/blob/v1.8.0/README.md#picture)
+
 ## 1.7.0 (2026-12-11)
 
 - Video keeps playing when a slow start gives way to a fast connection.

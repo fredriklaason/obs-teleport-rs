@@ -426,6 +426,13 @@ pub fn summary_markdown(report: &Report) -> String {
             .as_ref()
             .map_or(String::new(), |b| format!(" · baseline {b}"))
     );
+    if let Some(s) = report
+        .scenarios
+        .iter()
+        .find(|s| s.scenario.encoder.is_none())
+    {
+        let _ = writeln!(md, "{}\n", s.scenario.encoder_setting());
+    }
     md += "| Scenario | Checks | fps in | Latency p50 / p95 ms | Encode / decode ms | Mbit/s | CPU % of machine | Min PSNR dB | Missing | Audio |\n";
     md += "|---|---|---|---|---|---|---|---|---|---|\n";
     for s in &report.scenarios {
@@ -624,13 +631,13 @@ pub fn html(report: &Report) -> String {
         let o = &s.outcome;
         let _ = write!(
             h,
-            "<h2 id='{n}'>{n}</h2><p>{}</p><p class=muted>{:?} {}×{} at {} fps · quality {} · {} · {} sent, {} received, {} missing, {} skipped at start, {} dropped by the sender · push p95 {:.2} ms</p>",
+            "<h2 id='{n}'>{n}</h2><p>{}</p><p class=muted>{:?} {}×{} at {} fps · {} · {} · {} sent, {} received, {} missing, {} skipped at start, {} dropped by the sender · push p95 {:.2} ms</p>",
             esc(sc.description),
             sc.format,
             sc.width,
             sc.height,
             sc.fps,
-            sc.quality,
+            sc.encoder_setting(),
             if sc.paired {
                 "paired (encrypted)"
             } else {
@@ -772,6 +779,64 @@ pub fn write_long_run(out: &Path, summary: &str, json: &impl Serialize) -> Resul
 mod tests {
     use super::*;
     use crate::scenario::Percentiles;
+
+    /// Recreate the README comparison without bundling the full recording.
+    /// Use the same RGB conversion and error map as the synthetic samples.
+    #[test]
+    #[ignore = "requires a 2560×1440 NV12 frame, see docs/HARNESS.md"]
+    fn gameplay_screenshot() {
+        use crate::pattern::to_rgba;
+        use engine::media::{FrameRef, OwnedFrame, PixelFormat, Plane, jpeg};
+
+        const W: usize = 2560;
+        const H: usize = 1440;
+        let input = std::env::var_os("TELEPORT_GAME_FRAME").expect("set TELEPORT_GAME_FRAME");
+        let path = Path::new(&input);
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.len(), W * H * 3 / 2);
+        let (y, uv) = bytes.split_at(W * H);
+        let frame = FrameRef::new(
+            PixelFormat::Nv12,
+            W as u32,
+            H as u32,
+            &[
+                Plane {
+                    data: y,
+                    linesize: W,
+                },
+                Plane {
+                    data: uv,
+                    linesize: W,
+                },
+            ],
+        )
+        .unwrap();
+        let mut encoded = Vec::new();
+        jpeg::Encoder::new()
+            .unwrap()
+            .encode_parts(&frame, 90, &mut encoded, &mut |_| {})
+            .unwrap();
+        let mut output = OwnedFrame::new();
+        jpeg::Decoder::new()
+            .unwrap()
+            .decode(&encoded, &mut output)
+            .unwrap();
+        let source = to_rgba(&frame).unwrap();
+        let received = to_rgba(&output.as_frame_ref().unwrap()).unwrap();
+        let error = difference(&source, &received, 1);
+        for (name, image) in [
+            ("source", &source),
+            ("received", &received),
+            ("difference", &error),
+        ] {
+            write_png(&path.with_extension(format!("{name}.png")), image).unwrap();
+        }
+        println!(
+            "{} bytes, {:.6} dB RGB PSNR",
+            encoded.len(),
+            crate::scenario::psnr(&source, &received).0
+        );
+    }
 
     fn outcome(p95: f64, push_p95: f64, psnr: f64) -> Outcome {
         Outcome {

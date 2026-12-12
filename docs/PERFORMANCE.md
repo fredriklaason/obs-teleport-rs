@@ -1,11 +1,366 @@
 # Performance log
 
-The goal and the measured steps toward it. Every number is from `cargo
-harness` on one machine (Apple M-series, 18 cores, macOS), `--seconds 8`,
-with the load stated. Latency is from `push_video` to the receiver handing
+The goal and the measured steps toward it. Unless noted, measurements use
+`cargo harness` on one machine (Apple M-series, 18 cores, macOS),
+`--seconds 8`, with the load stated. Latency is from `push_video` to the receiver handing
 the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
+
+## 1440p60 at default settings, 2026-12-12
+
+The 1.8.0 candidate uses JPEG quality 90, NV12, Open mode and buffered
+OBS playback. Adaptive quality and Faster Frame Capture stayed off. The
+comparison uses 1.7.0, the performance preview described below and the
+candidate on one M5 Pro. A TCP relay limits payload to 940 Mbit/s to
+simulate gigabit Ethernet. The two OBS processes share a host clock.
+
+### Picture and bandwidth
+
+The candidate gives some of the preview's bandwidth savings back to
+fine lines and colour gradients. At quality 90 it uses 3% less video
+bandwidth than 1.7.0 on the pan and 4.5% less on the race. RGB PSNR
+increased in both scenes. Luma SSIM improved over the preview but
+remains slightly below 1.7.0. The candidate at 90 still trails 1.7.0
+at 95 by 2.68 dB on the pan and 1.87 dB on the race.
+
+| Scene and build | Video Mbit/s | RGB PSNR, dB | Luma PSNR, dB | Luma SSIM |
+|---|---:|---:|---:|---:|
+| Pan, 1.7.0 | 509.5 | 36.51 | 39.23 | 0.96583 |
+| Pan, preview | 477.6 | 36.87 | 39.08 | 0.96355 |
+| Pan, candidate | **494.4** | **37.17** | 39.35 | 0.96573 |
+| Pan, 1.7.0 at 95 | 765.9 | 39.85 | 43.07 | 0.98499 |
+| Race, 1.7.0 | 177.5 | 44.66 | 50.02 | 0.99668 |
+| Race, preview | 166.0 | 45.07 | 49.12 | 0.99600 |
+| Race, candidate | **169.5** | **45.39** | 49.43 | 0.99616 |
+| Race, 1.7.0 at 95 | 261.0 | 47.27 | 53.05 | 0.99819 |
+
+Video rate counts all JPEG bytes across 480 frames. The figures here
+average 16 samples, one every 30 frames. The synthetic crops in the setup guide and the regular harness
+use the minimum across frames 120, 240 and 360 instead.
+SSIM uses 8×8 windows every four pixels in the original luma plane.
+The pan is the harness game scene. The race uses 00:45–00:53 of
+[SuperTuxKart by kimden STK](https://commons.wikimedia.org/wiki/File%3ASuperTuxKart_2.x_GP_with_24%25_handicap_and_road_tracks_%28open_source_Mario_Kart-like_Linux_game%29.webm)
+([CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)), decoded at
+its native 2560×1440, 60 fps. The reference is the decoded VP9 clip.
+This measures the additional loss from Teleport. Relative to 1.7.0,
+mean RGB PSNR rose by 0.72 dB in the HUD region, 0.46 dB around the
+horizon and trees, 0.35 dB in the sky and 0.66 dB on the road.
+
+On 22 still frames interleaved to NV12 at quality 90, the candidate
+improved RGB PSNR over both earlier builds on every frame. Compared
+with 1.7.0 the text sample gained 3.76 dB for 2.1% more bytes and the
+gradient gained 1.07 dB for 3.4% more bytes. Fifteen frames used fewer
+bytes than 1.7.0. The largest increase was 9.95%. Luma SSIM rose on
+eight frames and fell on fourteen, by at most 0.00075. Several samples
+were used in tuning, so these counts describe only this set.
+
+### Processing and delivery
+
+Three 8 s runs per build and scene, rotating the order, with one core
+kept busy. These are medians. CPU time sums work on all threads of
+each endpoint process per frame. The relay runs separately. The timing
+starts at the sender's push and ends at the decoder's hand-off, before
+buffered playback. All 8,640 frames arrived in order with 8,640 exact
+audio packets.
+
+| Scene and build | Sender CPU ms | Receiver CPU ms | Hand-off p50 / p95, ms |
+|---|---:|---:|---:|
+| Pan, 1.7.0 | 8.31 | 8.93 | 9.85 / 10.22 |
+| Pan, preview | 8.10 | 8.46 | 9.30 / 9.72 |
+| Pan, candidate | 8.16 | 8.40 | 9.54 / 9.85 |
+| Race, 1.7.0 | 6.19 | 4.72 | 3.95 / 4.38 |
+| Race, preview | 6.17 | 4.37 | 3.76 / 4.35 |
+| Race, candidate | 6.09 | 4.27 | 3.77 / 4.14 |
+
+The busiest codec routines in samples of the preview were Huffman
+coding and decoding. The candidate lets libjpeg-turbo use its fast
+decoder on each [standalone strip](DESIGN.md#jpeg-path). Sending 30
+strips instead of 45 saved little CPU and made local hand-off slower
+in a separate trial. The strip count stays unchanged. On the candidate
+pan the median push call took 0.16 ms. Just sending 494.4 Mbit/s at
+60 fps takes 8.77 ms per frame on a 940 Mbit/s link.
+
+The regular single-process harness on the same pan gave these results.
+All 28 runs including the other resolutions and the test card passed,
+with 13,440/13,440 frames and 10,500/10,500 audio packets.
+
+| Build | Local p50 / p95, ms | Gigabit p50 / p95, ms | Gigabit p99, ms |
+|---|---:|---:|---:|
+| 1.7.0 | 1.37 / 1.52 | 9.82 / 10.09 | 10.36 |
+| Preview | 1.36 / 1.60 | 9.21 / 9.56 | 9.76 |
+| Candidate | 1.32 / 1.51 | 9.57 / 9.86 | 10.12 |
+
+At 1080p60 and 4K60, single 8 s runs of the candidate gave 6.63 and
+20.51 ms p95 on the relay, using 317 and 916 Mbit/s. At 4K60 this
+leaves little room for competing traffic. Prefer 2.5 GbE.
+
+### Buffered playback in OBS
+
+Two headless OBS 33.0.3 instances ran the program sender and the
+receiving source. Each build delivered all 480 video and audio markers
+in the measured 8 s after warmup. All chose a 50 ms delay. The
+candidate took 22.35 ms from the sender render tick to its raw callback
+and 50.00 ms from sender tick to receiver tick, with audio at 49.99 ms.
+The relative phase of the two render loops can move that video result
+by half a frame in either direction. A single run per build cannot
+establish a change in end-to-end delay.
+
+A separate test fed the receiver from the engine at nine offsets
+across one frame interval, omitting OBS sender readback. All builds
+chose 30 ms, rendered at 38 ms p95 and kept picture and sound within
+8.1 ms at p95. All 2,700 sound markers played per build. The candidate
+decoded all frames and OBS showed 2,698 of 2,700, compared with 2,700
+for both earlier builds. The two skips coincided with readback taking
+about 46 ms. A recheck at 15.8, 16 and 16.2 ms showed all 900 frames
+and played all 900 markers. A busy host can still miss a render tick.
+
+In 12 mixed-version and same-version runs the candidate and 1.7.0
+delivered 180 ordered frames and 180 exact audio packets each. Both
+receivers produced the same pixels at five sampled frames from each
+sender. This covered both scenes at quality 90 and the pan in Paired
+mode at 95.
+
+### Sustained delivery
+
+The candidate ran the pan for 21 minutes at quality 90 with one busy
+core, a 940 Mbit/s relay and the sender clock 100 ppm fast. The engine
+pushed 75,601 frames and handed off 75,600 by shutdown, with zero
+sender drops, gaps between frame numbers, repeats or reversals. All
+59,065 audio packets arrived in order and sample-exact. The median of
+the minute p95s was 10.75 ms, the worst 11.25 ms and the slowest
+frame took 40.52 ms. Clock error peaked at 0.813 ms and the largest
+minute of audio-to-video drift was under 0.001 ms. Resident memory
+peaked at 83.5 MiB and grew by 0.07 MiB/h after the first ten minutes.
+These counts end at engine hand-off, before OBS renders the frame.
+
+```sh
+cargo harness --only game-1440p60 --soak 21m --link 940 --check --out harness-report/steady
+```
+
+## JPEG detail and link headroom, 2026-12-12
+
+This section records the earlier performance preview, including its
+longer stability and fault tests. Its quality 90 tables and receiver
+predate the candidate above.
+
+Game scene in a fast pan, Apple M5 Pro, one core kept busy. Latencies
+are medians of three interleaved pairs of 8 s runs, comparing the codec
+in `b3da5c3` (same as 1.7.0) with the new one at the same quality. The relay
+limits TCP payload to 940 Mbit/s. Latency ends at the receiver hand-off,
+before OBS displays the frame. Picture quality is the lowest RGB PSNR
+of three frames sampled by the harness. Higher is better.
+
+| Scene and quality | Video Mbit/s before → after | Min PSNR before → after | Video p95 before → after |
+|---|---|---|---|
+| 1080p60, 90 | 321 → 307 | 35.8 → 36.3 dB | 6.4 → 6.2 ms |
+| 1440p60, 90 | 510 → 478 | 36.5 → 36.8 dB | 10.1 → 9.5 ms |
+| 1440p60, 95 | 766 → 752 | 39.8 → 41.0 dB | 16.2 → 15.6 ms |
+| 4K60, 90 | 965 → 882 | 37.4 → 37.6 dB | 254.1 → 20.9 ms |
+
+After the receiver feedback changes, the build used for the plugin
+package repeated these tests and the localhost tests below three times.
+The four link medians in table order were 6.2, 9.5, 15.9 and 20.7 ms.
+All 10,080 frames and 7,873 audio packets arrived. The sampled pictures,
+crops and difference images matched the earlier preview byte for byte.
+
+Video rate is the mean over the entire 8 s pan at 60 fps. For each
+encoder, sum `part.data.len()` from `Encoder::stream_parts` on frames
+0–479 of the harness game pattern, multiply by eight bits per byte
+and divide by eight seconds. This excludes audio and transport headers.
+The live harness rate samples the last second and varies with timing.
+
+The original 4K60 stream needed 965 Mbit/s of video alone. The relay
+delivered about 930 Mbit/s, so frames queued and the run took
+longer to finish (58.2 fps). The new stream delivered 60.0 fps,
+with 480/480 frames and 375/375 sample-exact audio packets in each run.
+The large latency change comes from crossing that bandwidth threshold.
+The new p95 still exceeds a 60 Hz frame interval. Different content or
+other traffic can fill the remaining headroom. Prefer 2.5 GbE for 4K60.
+
+The encoder uses one pass and changes how it quantizes 4:2:0 JPEGs
+at whole MCU widths. It keeps the lowest frequencies intact relative
+to the standard tables and gives more precision to colour edges and
+fine lines. The trade-off is less precision in mid-frequency brightness
+detail. Some scenes can lose luma fidelity even when RGB PSNR improves,
+and heavy noise can cost more bits. A fixed luma AC Huffman table at
+76–95 saves bytes without changing decoded pixels or waiting for the
+rest of the frame. Quality 75 and below, 99 and 100 use the standard
+tables. Neither the decoder nor the wire format changes.
+
+For a check beyond the pan, both builds also encoded and decoded 22
+local I420 frames using the strip encoder. Twelve were the game and
+test card at two offsets and three resolutions. The others included
+text, colour bars, a gradient, photos and random noise. Several were
+used to tune the tables, so these counts describe this set only.
+
+| Quality | Smaller JPEGs | Higher RGB PSNR | Largest size increase | Worst change in luma PSNR |
+|---|---|---|---|---|
+| 85 | 17/22 | 20/22 | 3.7% | −0.48 dB |
+| 90 | 18/22 | 21/22 | 7.3% | −1.03 dB |
+| 95 | 19/22 | 22/22 | 7.2% | −1.09 dB |
+| 98 | 3/22 | 22/22 | 13.5% | −1.14 dB |
+
+At 90 the one RGB decrease was 0.03 dB on the gradient. Random noise
+cost 5.9% more bytes. At 98 the six game frames used 0.2–0.6% more
+bytes and gained 1.3–1.7 dB in RGB and about 0.6 dB in luma. Other
+content can cost substantially more bandwidth. At 75 and 100 the
+sizes and both PSNR readings matched on all 22 frames.
+
+For compatibility, separate sender and receiver processes ran every
+pairing of 1.7.0 and the preview. The four settings were 1080p NV12 at
+90 (open), 1440p NV12 at 95 (paired), 4K I420 at 98 (open) and 1080p
+NV12 at 100 (paired). All 16 runs delivered 180 ordered frames and 180
+sample-exact audio packets each. Both receivers decoded identical pixels
+at five sampled frames from each sender. At 100 both senders also matched.
+
+Without the relay, localhost p95 changed from 1.26 to 1.22 ms at
+1080p60, 1.78 to 1.74 ms at 1440p60 and 2.99 to 2.88 ms at 4K60.
+CPU at 4K60 went from 10.2% to 9.7% of the machine. The encode time
+there went from 1.51 to 1.43 ms. Most of the gain over the link
+comes from sending fewer bytes.
+
+Reproduce the two 1440p runs with the same load on both builds. The
+offline test counts all the parts as a complete JPEG per frame.
+
+```sh
+cargo harness --seconds 8 --link 940 --only game-1440p60 --out harness-report/q90
+cargo harness --seconds 8 --link 940 --only game-1440p60 --jpeg-quality 95 --out harness-report/q95
+cargo test --release -p harness game_jpeg_bandwidth_and_detail -- --ignored --nocapture
+```
+
+### Adaptive JPEG quality
+
+“Lower quality to avoid drops” remains off by default. The release
+build ran `cargo harness --rate --check` at 1440p60, first at fixed
+quality and then adapting. The relay ran at 940 Mbit/s for 15 s, at
+470 for 30 s, then at 940 for another 40 s. All rows use the updated
+encoder. The control restores the 1.7.0 sender logic and the original
+feedback schedule. Each column gives the median of three runs.
+
+| Adaptive logic and ceiling | Fixed drops | Adaptive drops | Adaptive p95 | Mean quality | Back to ceiling |
+|---|---|---|---|---|---|
+| 1.7.0, 90 | 71 | 0 | 53.9 ms | 87.0 | 4 s |
+| Preview, 90 | 63 | 0 | 21.6 ms | 87.6 | 3 s |
+| 1.7.0, 95 | 698 | 0 | 270.3 ms | 85.6 | 12 s |
+| Preview, 95 | 690 | 0 | 67.5 ms | 86.8 | 8 s |
+
+Drops, delivery and mean quality cover the 30 s slowdown. Recovery
+starts when the full link rate returns. All six adapting preview runs
+settled at 88 and had no further cuts after the first 5 s. Early
+queueing varied with the timing of the cut. At 95, p95 ranged from
+187.4 to 276.8 ms in the control and 64.5 to 95.6 ms in the preview.
+One control run lost 30 frames in the first five seconds. The other
+two and all preview runs lost none. To run at that ceiling, add
+`--jpeg-quality 95`.
+
+Two timing effects mattered. A sender sometimes cut quality again
+using an old report just before a clear one arrived. It now considers
+each report once and holds quality steady when transit is falling
+quickly. In another trace, a rise from 88 to 89 just 8 ms before the
+next capacity estimate caused a fall to 85. Waiting long enough for
+two reports plus scheduling jitter avoided this cycle.
+
+To isolate the effect of the first reduction and feedback timing,
+an earlier diagnostic build cut the link rate in half at five
+offsets (0, 110, 220, 330 and 440 ms) after four seconds at the full
+rate. Each slowdown lasted ten seconds. These runs used the new encoder
+and a quality ceiling of 95 on the 1440p60 pan. Response is the time to
+the first quality reduction. The last column averages the five runs.
+
+| Rate change, Mbit/s | Initial action | Slowest response | Median p95 | Longest delay | Mean quality |
+|---|---|---|---|---|---|
+| 940 → 470 | Step of 4 | 572 ms | 349 ms | 540 ms | 81.2 |
+| 940 → 470 | Step of 8 on a deep queue | 663 ms | 269 ms | 456 ms | 81.9 |
+| 940 → 470 | Same, staggered reports | 390 ms | 188 ms | 273 ms | 82.9 |
+| 1250 → 625 | Step of 4 | 761 ms | 127 ms | 215 ms | 88.7 |
+| 1250 → 625 | Step of 8 on a deep queue | 799 ms | 99 ms | 220 ms | 88.0 |
+| 1250 → 625 | Same, staggered reports | 499 ms | 52 ms | 147 ms | 87.6 |
+
+No frames dropped during these slowdowns. Spacing pings and reports
+apart reduced the worst delay on both links, though some individual
+offsets were slower. The larger step costs about one quality point on
+the faster link, where a smaller cut would sometimes suffice. It only
+applies at quality 95 or higher, after the queue has stayed backed up
+for 50 ms and the receiver has confirmed the connection is still live.
+In a separate test, five brief 80 ms stalls used to cost two cuts, one
+450 ms after the queue drained. Ignoring drained queues kept quality
+at 90 and delivered all 1,200 frames.
+
+### Clock measurements on a busy link
+
+Timing a stream by halving each round trip can shift its timestamps if
+the reply has to wait behind video. In a 70 s 4K60 trace at 940 Mbit/s,
+the median request took 0.04 ms and the median reply took 13.95 ms.
+Even the fastest reply in an eight-second window could be delayed by
+several milliseconds. Varying the ping interval did not solve this.
+
+Replaying the same 139 exchanges with a sender clock 100 ppm fast and
+sampling the estimate every millisecond gave a maximum clock error of
+7.57 ms with the old estimator and 0.82 ms with per-connection timing.
+In two more 70 s traces with different ping intervals the maxima were
+14.45 → 0.80 ms and 4.34 → 1.06 ms. The round trips reported to users
+were identical throughout. See [timing](DESIGN.md#7-timing-latency-and-stats-protoclock-engine)
+for how the receiver handles ambiguous exchanges.
+
+Two 21-minute 4K60 runs used fixed quality, a sender clock 100 ppm
+fast and one busy core, with no builds or other benchmarks alongside.
+The first used the new clock estimator and the second also included
+the staggered receiver reports. Each run pushed 75,599 frames and
+showed 75,598, with no gaps, repeats, reordering or unreadable frames.
+All 59,066 audio packets in each run arrived sample-exact.
+
+| Quality | TCP payload limit | Worst minute p95 | Largest clock error | Peak RSS | RSS growth after minute 10 |
+|---|---|---|---|---|---|
+| 90 | 940 Mbit/s | 26.5 ms | 1.436 ms | 94 MiB | 0.21 MiB/h |
+| 95 | 2350 Mbit/s | 14.0 ms | 0.848 ms | 101 MiB | 0.74 MiB/h |
+
+The harness checks a 2 ms limit on clock error and 8 MiB/h on memory
+growth. At 95 the largest one-minute change in audio-to-video timing
+was 0.001 ms.
+
+The packaged preview also ran at quality 90 for an hour on the
+940 Mbit/s link with the same clock drift and load. It pushed 215,998
+frames and showed 215,996. The harness detects loss from gaps between
+stamps, so frames still in flight at shutdown do not count as lost.
+There were no gaps, repeats, reordering or unreadable frames. All
+168,752 audio packets arrived in order and sample-exact. The worst
+minute's latency p95 was 26.7 ms and the slowest frame took 77.5 ms.
+Clock error peaked at 1.809 ms. Resident memory peaked at 94 MiB and
+grew by 0.27 MiB/h after minute 10.
+
+```sh
+cargo harness --soak 1h --only game-4k60 --link 940 --check --out harness-report/4k
+cargo harness --soak 21m --only game-4k60 --link 2350 --jpeg-quality 95 --check --out harness-report/4k95
+```
+
+There is little headroom at 940 Mbit/s. An earlier run of the same encoder
+overlapped other 4K streams and builds and lost 216 frames in 21
+minutes. The relay, sender and receiver share one machine in these
+tests. These runs cannot predict exactly what a game and two PCs on a real link
+will deliver.
+
+### Recovery from interruptions
+
+The fault harness interrupted the link, restarted each endpoint, changed
+video formats and resolutions, and disturbed the timestamps. The sender
+clock ran 100 ppm slow. All 240 faults recovered inside the three-second
+limit. OBS can hold the last picture during an interruption. The harness
+recorded no blanks with the five-second hold, and no repeated or
+out-of-order submissions. Frames were lost during the interruptions.
+
+| Scene and link | Duration | Faults | Slowest recovery | Frames lost | Exact audio packets |
+|---|---|---|---|---|---|
+| 1080p60 Q90, 940 Mbit/s | 3 min | 32 | 616 ms | 575 | 8,288 |
+| 1440p60 Q95, 2350 Mbit/s | 20 min | 208 | 1,526 ms | 4,532 | 53,921 |
+
+The 1,526 ms recovery followed a sender restart. The 29 simulated path
+failures in that run took at most 641 ms to recover.
+
+```sh
+cargo harness --chaos 3m --only game-1080p60 --link 940 --seed 7 --check --out harness-report/recovery
+cargo harness --chaos 20m --only game-1440p60 --link 2350 --jpeg-quality 95 --seed 13 --check --out harness-report/recovery95
+```
 
 ## Goal
 
@@ -18,10 +373,10 @@ Deliberately out of reach, to show where the limits are:
 | Bits at equal or better quality | 135 Mbit/s at 35.9 dB (1080p60)¹ | −25 % |
 | 10 minutes of 1080p60 | not measured | 0 lost, 0 reordered |
 
-¹ Every Mbit/s figure in this file before the 1440p section was read half a
-second after the stream ended, while the bitrate covers the last second, so
-it is about half the true rate (135 is really about 265). Ratios between
-them hold. Fixed in the harness on 2026-12-09.
+¹ The original 135 Mbit/s reading was taken half a second after the
+stream ended. The bitrate covers the last second, so the true rate was
+about 265 Mbit/s. Ratios between readings taken the same way hold.
+Fixed in the harness on 2026-12-09.
 
 The project's main use is games, so from the game scene on, the headline
 numbers are `game-1080p60` (the shipped defaults: NV12, quality 90,
@@ -234,6 +589,50 @@ plays in OBS's mix.
   3 ms later.
 - Cost: each frame is copied once more, into the pacer's queue (3 MB at
   1080p I420), outside any lock the pacer's thread waits on.
+
+### Getting ready frames to OBS on time, 2026-12-12
+
+The sender can deliver every frame and still have the picture stutter.
+OBS uses the newest submitted picture at each render tick. A late
+submission can miss its tick and get replaced before the next one.
+
+Measured in OBS 33.0.3 on the same Mac, using a local instrumented
+version of the smoke test's 1080p60 latency run. Start the sender at
+0, 2, …, 16 ms after a render tick. For each of these nine connections,
+warm up for 120 frames, then identify 300 distinct frames in OBS's raw
+output. Record the scheduled handoff, the actual wake time and when OBS
+finished taking the frame. All 27 connections picked a 25 ms delay.
+
+| Build | Handoffs finished past the target tick | Distinct frames shown |
+|---|---|---|
+| 1.7.0 | 519 | 2,600 / 2,700 |
+| New encoder and clock, original handoff | 530 | 2,615 / 2,700 |
+| Same build with earlier handoff | 0 | 2,700 / 2,700 |
+
+The pacer sometimes woke more than 7 ms late. OBS itself can also
+run late, so some submissions past the scheduled tick still made it.
+Every missing frame in this test was a late submission. The pacer now
+hands a ready frame over up to 8 ms before the chosen tick, never more
+than half a tick early. A frame decoded after that goes straight through.
+The delay calculation still budgets 4 ms for handoff. This changes
+neither the target tick nor audio timing, and adds no polling or spinning.
+Immediate playback bypasses the pacer as before.
+
+The standard smoke test loaded two successive builds of the extracted
+universal plugin in OBS 33.0.3 on Apple Silicon. All six buffered runs
+showed 300 of 300 frames. Immediate playback showed 252 and 220 of 300.
+Both audio tracks returned 94 of 94 packets unchanged in the round-trip
+checks. The failover test showed a new frame 863 and 797 ms after the
+cut, respectively, and moved back to the preferred network when it
+recovered.
+
+With `smoke --drift`, the sender ran 500 ppm fast and then 500 ppm
+slow for three minutes each. Ten-second medians from capture to OBS's
+mix were 25 ms and 24–25 ms in the first build, 20 ms and 19–20 ms
+in the second. Both ran a further 60 s with stalls of 60 and 150 ms.
+The first build saw a 21.3 ms jump in sound timing at the shorter
+stall. The second showed no jump to the nearest 0.1 ms. The
+ten-second medians stayed at 25 and 20 ms respectively.
 
 ### Where the delay goes, and a shorter one
 
@@ -604,8 +1003,9 @@ Game scene (`game-1080p60` runs the defaults: paired until the Open default, the
 | Open default, fewer hand-offs | 1.9 ms | 5.2 ms | 161 | 3.2 % | Open is the default now, so the scenario no longer encrypts. One encode thread sends each frame itself; one decode thread presents each itself (no orderer, no presenter). `jpeg-1080p60` 1.7 → 1.6 ms; `slow-receiver` p50 48 → 37 ms |
 | NV12 luma read in place | 1.5 ms | 3.7 ms | 317 | 3.4 % | 2026-12-09, against 1.2.0 (1.7 / 3.8 ms), median of three interleaved runs; Mbit/s is the true rate (see ¹). NV12's luma goes to the encoder without a copy: game-1440p60 encode 0.88 → 0.72 ms, p95 2.3 → 2.1 ms, over gigabit 10.6 → 10.4 ms. game-4k60 is I420, which the change does not touch, so its 0.1 ms is the noise |
 | Re-measured | 1.5 ms | 3.3 ms | 322 | 3.4 % | 2026-12-10 at d26ff83, game-4k60 and game-1440p60 over three runs: game-4k60 p95 3.3–3.4 ms (not traced to one change), game-1440p60 p95 2.0–2.4 ms. Over `--link 940`: game-1440p60 10.0 / 10.2 ms, hevc-game-1440p60 9.1 / 10.2 ms. Over `--link 2500`: game-1080p60 2.9 / 3.1, game-1440p60 4.3 / 4.6, game-4k60 7.7 / 8.2 ms. All 18 cores busy (`--load 16` plus other apps): game-1080p60 p95 8.9–11.1 ms, nothing lost |
+| 4:2:0 JPEG tables | 1.22 ms | 2.88 ms | 307 | 3.1 % | 2026-12-12, median of three interleaved runs against `b3da5c3` (1.26 / 2.99 ms, 321 Mbit/s, 3.2 %). Bitrates averaged over 480 frames. On the 940 Mbit/s relay, game-1440p60 at quality 95 improved from 39.8 to 41.0 dB at 752 Mbit/s. |
 
-JPEG quality on the game scene, load 1:
+JPEG quality on the game scene, load 1, original tables:
 
 | Quality | 1080p60 p95 | 1080p60 Mbit/s | 1080p60 PSNR | 4K60 p95 | 4K60 Mbit/s |
 |---|---|---|---|---|---|

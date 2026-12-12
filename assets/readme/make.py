@@ -22,6 +22,14 @@ THEMES = {
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
 
+# Median and p95 in milliseconds, at 940 and 2350 Mbit/s, respectively.
+LATENCY = [
+    ("1080p60", "JPEG", (6.3, 6.6), (2.9, 3.2)),
+    ("1440p60", "JPEG", (9.6, 9.9), (4.3, 4.6)),
+    ("4K60", "JPEG", (18.5, 20.5), (7.8, 8.3)),
+    ("1440p60", "HEVC", (8.9, 9.9), (8.8, 9.5)),
+]
+
 
 def style(t):
     return f"""<style>
@@ -104,28 +112,23 @@ def overview(t):
     out.append(port(px, py))
     out.append(port(R, py))
     cx = (px + R) / 2
-    out.append(f'<text x="{cx}" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">6.4 ms</text>')
-    out.append(f'<text x="{cx}" y="101" text-anchor="middle" font-size="12" class="m">end to end, 1080p60 over gigabit</text>')
+    median = LATENCY[0][2][0]
+    out.append(f'<text x="{cx}" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">{median:.1f} ms</text>')
+    out.append(f'<text x="{cx}" y="101" text-anchor="middle" font-size="12" class="m">1080p60 JPEG over gigabit</text>')
     out.append(f'<text x="{cx}" y="150" text-anchor="middle" font-size="13" class="t">JPEG, HEVC or H.264</text>')
     out.append(f'<text x="{cx}" y="181" text-anchor="middle" font-size="12" class="m">over Ethernet or Wi-Fi</text>')
     out.append(f'<text x="{cx}" y="228" text-anchor="middle" font-size="12" class="m">found by name, no IP addresses</text>')
     out.append(f'<text x="{cx}" y="246" text-anchor="middle" font-size="12" class="m">optional encryption with a code</text>')
-    return svg(880, 266, "Teleport RS sends OBS's program output, one source or a scene from the gaming PC to the streaming PC over the network, as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader; the streaming PC streams and records. 6.4 ms end to end at 1080p60 over gigabit Ethernet.", "\n".join("  " + s for s in out), t)
+    return svg(880, 266, f"Teleport RS sends OBS's program output, one source or a scene from the gaming PC as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader. The streaming PC streams and records. Median delivery time for 1080p60 JPEG over simulated gigabit Ethernet was {median:.1f} ms.", "\n".join("  " + s for s in out), t)
 
 
 # ---------------------------------------------------------------- latency chart
 def latency(t):
-    X0, X1, MAX = 196, 860, 18.0
+    X0, X1, MAX = 196, 860, 24
     def X(ms): return X0 + (X1 - X0) * ms / MAX
-    rows = [
-        ("1080p60", "JPEG", (6.4, 6.6), (2.9, 3.1)),
-        ("1440p60", "JPEG", (10.0, 10.2), (4.3, 4.6)),
-        ("4K60", "JPEG", None, (7.7, 8.2)),
-        ("1440p60", "HEVC", (9.1, 10.2), "same"),
-    ]
     out = []
-    out.append('<text x="0" y="18" font-size="15" font-weight="600" class="t">End-to-end latency by network</text>')
-    out.append('<text x="0" y="38" font-size="12" class="m">Bar: median (p50). Tick: p95. Game scene; JPEG at quality 90 unless noted. Measured with cargo harness.</text>')
+    out.append('<text x="0" y="18" font-size="15" font-weight="600" class="t">Frame delivery time by network</text>')
+    out.append('<text x="0" y="38" font-size="12" class="m">Median (bar) / p95 (tick) in milliseconds. Game scene at 60 fps on simulated links, JPEG quality 90 or HEVC.</text>')
     # legend
     out.append(f'<rect x="{X1-232}" y="8" width="12" height="12" rx="2" class="a"/>')
     out.append(f'<text x="{X1-214}" y="18.5" font-size="12" class="t">Gigabit Ethernet</text>')
@@ -133,9 +136,9 @@ def latency(t):
     out.append(f'<text x="{X1-76}" y="18.5" font-size="12" class="t">2.5 GbE</text>')
 
     top, step, bh, gap = 68, 50, 14, 4
-    bottom = top + step * len(rows) - 8
+    bottom = top + step * len(LATENCY) - 8
     # grid and axis
-    for ms in range(0, 19, 2):
+    for ms in range(0, MAX + 1, 4):
         x = X(ms)
         out.append(f'<line x1="{x}" y1="{top-10}" x2="{x}" y2="{bottom}" class="grid"/>')
         out.append(f'<text x="{x}" y="{bottom+18}" text-anchor="middle" font-size="11" class="m">{ms}</text>')
@@ -144,8 +147,7 @@ def latency(t):
     fx = X(1000 / 60)
     out.append(f'<line x1="{fx}" y1="{top-14}" x2="{fx}" y2="{bottom}" class="ms" stroke-width="1.5" stroke-dasharray="4 3"/>')
     out.append(f'<text x="{fx-8}" y="{top+6}" text-anchor="end" font-size="12" class="t">one frame at 60 fps</text>')
-    out.append(f'<text x="{fx-8}" y="{top+22}" text-anchor="end" font-size="12" class="m">what a capture card</text>')
-    out.append(f'<text x="{fx-8}" y="{top+38}" text-anchor="end" font-size="12" class="m">typically adds, or more</text>')
+    out.append(f'<text x="{fx-8}" y="{top+22}" text-anchor="end" font-size="12" class="m">16.7 ms</text>')
 
     def bar(y, v, cls):
         p50, p95 = v
@@ -154,22 +156,21 @@ def latency(t):
         d = f"M{X0} {y} H{x-r} Q{x} {y} {x} {y+r} V{y+bh-r} Q{x} {y+bh} {x-r} {y+bh} H{X0} Z"
         out.append(f'<path d="{d}" class="{cls}"/>')
         out.append(f'<line x1="{X(p95)}" y1="{y-2}" x2="{X(p95)}" y2="{y+bh+2}" class="ts" stroke-width="2"/>')
-        out.append(f'<text x="{X(p95)+6}" y="{y+11}" font-size="12" class="t">{p50:.1f}</text>')
+        out.append(f'<text x="{X(p95)+6}" y="{y+11}" font-size="12" class="t">{p50:.1f} / {p95:.1f}</text>')
 
-    for i, (res, codec, gbe, two) in enumerate(rows):
+    for i, (res, codec, gbe, two) in enumerate(LATENCY):
         y = top + i * step
         out.append(f'<text x="{X0-14}" y="{y+13}" text-anchor="end" font-size="13" font-weight="600" class="t">{res}</text>')
         out.append(f'<text x="{X0-14}" y="{y+30}" text-anchor="end" font-size="12" class="m">{codec}</text>')
-        if gbe:
-            bar(y, gbe, "a")
-        else:
-            out.append(f'<text x="{X0+4}" y="{y+11}" font-size="12" class="m">does not fit gigabit (963 Mbit/s)</text>')
-        if two == "same":
-            out.append(f'<text x="{X0+4}" y="{y+bh+gap+11}" font-size="12" class="m">about the same: HEVC sends 16 Mbit/s</text>')
-        else:
-            bar(y + bh + gap, two, "b")
+        bar(y, gbe, "a")
+        bar(y + bh + gap, two, "b")
     out.append(f'<line x1="{X0}" y1="{top-10}" x2="{X0}" y2="{bottom}" class="ms" stroke-width="1"/>')
-    return svg(880, bottom + 40, "End-to-end latency, p50 and p95, measured with cargo harness. 1080p60 JPEG: 6.4 and 6.6 ms over gigabit, 3.0 and 3.3 ms over 2.5 GbE. 1440p60 JPEG: 10.0 and 10.4 ms over gigabit, 4.5 and 4.9 ms over 2.5 GbE. 4K60 JPEG does not fit gigabit; 8.4 and 9.0 ms over 2.5 GbE. 1440p60 HEVC: 9.2 and 10.6 ms over gigabit, about the same over 2.5 GbE. All are below one frame at 60 fps, 16.7 ms.", "\n".join("  " + s for s in out), t)
+    label = "Median and p95 frame delivery times in milliseconds on simulated Ethernet links. "
+    label += " ".join(
+        f"{res} {codec} took {a:.1f} and {b:.1f} over gigabit, {c:.1f} and {d:.1f} over 2.5 GbE."
+        for res, codec, (a, b), (c, d) in LATENCY
+    )
+    return svg(880, bottom + 40, label, "\n".join("  " + s for s in out), t)
 
 
 # ---------------------------------------------------------------- audio tracks

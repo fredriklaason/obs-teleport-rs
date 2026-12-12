@@ -18,6 +18,15 @@ av_hwdevice_ctx_create|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref|av
 av_strerror|av_dict_set|av_dict_free";
 
 fn main() {
+    // The TurboJPEG API has no custom quantization tables. Use the public
+    // libjpeg API in the very same static library for planar 4:2:0.
+    println!("cargo:rerun-if-changed=src/jpeg/planar.c");
+    let includes = env::var("DEP_TURBOJPEG_INCLUDE").expect("libjpeg-turbo headers");
+    cc::Build::new()
+        .includes(includes.split(','))
+        .file("src/jpeg/planar.c")
+        .compile("teleport_planar");
+
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=wrapper.h");
