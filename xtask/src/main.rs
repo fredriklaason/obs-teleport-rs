@@ -883,6 +883,12 @@ unsafe fn run_smoke(
             }
             let settings = (api.source_settings)(source);
             let quality = (api.data_get_int)(settings, c"quality".as_ptr());
+            let adaptive = (api.data_get_bool)(settings, c"adaptive-quality".as_ptr());
+            let immediate = (api.data_get_bool)(settings, c"unbuffered".as_ptr());
+            let fast = (api.data_get_bool)(settings, c"fast-capture".as_ptr());
+            let program = id == c"obs-teleport-rs-settings";
+            let jpeg = program
+                && CStr::from_ptr((api.data_get_string)(settings, c"codec".as_ptr())) == c"jpeg";
             (api.data_release)(settings);
 
             let props = (api.source_properties)(source);
@@ -896,8 +902,16 @@ unsafe fn run_smoke(
                     Err(format!(
                         "{id:?}: {hidden:?} visible at default settings; its modified callback did not run"
                     ))
-                } else if !id.to_bytes().ends_with(b"-source") && quality != 90 {
-                    Err(format!("{id:?}: default quality is {quality}, expected 90"))
+                } else if id == c"obs-teleport-rs-source" && immediate {
+                    Err(format!("{id:?}: expected buffered playback by default"))
+                } else if program && (!jpeg || fast) {
+                    Err(format!(
+                        "{id:?}: expected JPEG and normal frame capture by default"
+                    ))
+                } else if !id.to_bytes().ends_with(b"-source") && (quality != 90 || adaptive) {
+                    Err(format!(
+                        "{id:?}: expected fixed quality 90, got {quality}, adaptive={adaptive}"
+                    ))
                 } else {
                     check_controls(api, id, source, props).map(|()| format!(
                         "  {id:?}: defaults hid {hidden:?}, checked pairing, Refresh and Show Advanced"

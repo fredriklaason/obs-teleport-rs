@@ -415,3 +415,33 @@ fn a_frame_cut_into_strips_is_one_standard_jpeg() {
         }
     }
 }
+
+/// Only the last real sample of the last row is in bounds. Switch back
+/// and forth between the raw MCU writer, partial widths and packed pixels
+/// with one set of lanes, including changes to the quality mid-stream.
+#[test]
+fn short_last_row_groups_match_tightly_packed_frames_and_fresh_encoders() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut padded = Vec::new();
+    let mut tight = Vec::new();
+    for height in 1..=33 {
+        for (format, width, quality) in [
+            (PixelFormat::Nv12, 64, 95),
+            (PixelFormat::I420, 63, 90),
+            (PixelFormat::I420, 64, 81),
+            (PixelFormat::Bgra, 64, 75),
+            (PixelFormat::I40a, 64, 90),
+        ] {
+            let source = gradient(format, width, height, 7);
+            let reference = gradient(format, width, height, 0);
+            encoder
+                .encode(&source.frame(), quality, &mut padded)
+                .unwrap();
+            Encoder::new()
+                .unwrap()
+                .encode(&reference.frame(), quality, &mut tight)
+                .unwrap();
+            assert!(padded == tight, "{format:?} {width}x{height} at {quality}");
+        }
+    }
+}

@@ -761,7 +761,7 @@ fn the_receiver_reports_latency_and_rates_and_the_sender_lists_it() {
     assert_eq!(receivers.len(), 1);
     assert_eq!(receivers[0].name, "test receiver");
 
-    // Reports go out with every ping, twice a second, and count the frames
+    // Reports go out between pings, twice a second, and count the frames
     // since the one before and their transit: frames keep coming, so
     // whichever report is the latest has some.
     let deadline = Instant::now() + WAIT;

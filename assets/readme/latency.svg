@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-label="End-to-end latency, p50 and p95, measured with cargo harness. 1080p60 JPEG: 6.4 and 6.6 ms over gigabit, 3.0 and 3.3 ms over 2.5 GbE. 1440p60 JPEG: 10.0 and 10.4 ms over gigabit, 4.5 and 4.9 ms over 2.5 GbE. 4K60 JPEG does not fit gigabit; 8.4 and 9.0 ms over 2.5 GbE. 1440p60 HEVC: 9.2 and 10.6 ms over gigabit, about the same over 2.5 GbE. All are below one frame at 60 fps, 16.7 ms.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-label="Median and p95 frame delivery times in milliseconds on simulated Ethernet links. 1080p60 JPEG took 6.3 and 6.6 over gigabit, 2.9 and 3.2 over 2.5 GbE. 1440p60 JPEG took 9.6 and 9.9 over gigabit, 4.3 and 4.6 over 2.5 GbE. 4K60 JPEG took 18.5 and 20.5 over gigabit, 7.8 and 8.3 over 2.5 GbE. 1440p60 HEVC took 8.9 and 9.9 over gigabit, 8.8 and 9.5 over 2.5 GbE.">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
     .t { fill: #1f2328; }
@@ -18,64 +18,61 @@
     .ms { stroke: #59636e; fill: none; }
     .hatch-line { stroke: #afb8c1; stroke-width: 1.5; }
   </style>
-  <text x="0" y="18" font-size="15" font-weight="600" class="t">End-to-end latency by network</text>
-  <text x="0" y="38" font-size="12" class="m">Bar: median (p50). Tick: p95. Game scene; JPEG at quality 90 unless noted. Measured with cargo harness.</text>
+  <text x="0" y="18" font-size="15" font-weight="600" class="t">Frame delivery time by network</text>
+  <text x="0" y="38" font-size="12" class="m">Median (bar) / p95 (tick) in milliseconds. Game scene at 60 fps on simulated links, JPEG quality 90 or HEVC.</text>
   <rect x="628" y="8" width="12" height="12" rx="2" class="a"/>
   <text x="646" y="18.5" font-size="12" class="t">Gigabit Ethernet</text>
   <rect x="766" y="8" width="12" height="12" rx="2" class="b"/>
   <text x="784" y="18.5" font-size="12" class="t">2.5 GbE</text>
   <line x1="196.0" y1="58" x2="196.0" y2="260" class="grid"/>
   <text x="196.0" y="278" text-anchor="middle" font-size="11" class="m">0</text>
-  <line x1="269.77777777777777" y1="58" x2="269.77777777777777" y2="260" class="grid"/>
-  <text x="269.77777777777777" y="278" text-anchor="middle" font-size="11" class="m">2</text>
-  <line x1="343.55555555555554" y1="58" x2="343.55555555555554" y2="260" class="grid"/>
-  <text x="343.55555555555554" y="278" text-anchor="middle" font-size="11" class="m">4</text>
+  <line x1="306.6666666666667" y1="58" x2="306.6666666666667" y2="260" class="grid"/>
+  <text x="306.6666666666667" y="278" text-anchor="middle" font-size="11" class="m">4</text>
   <line x1="417.33333333333337" y1="58" x2="417.33333333333337" y2="260" class="grid"/>
-  <text x="417.33333333333337" y="278" text-anchor="middle" font-size="11" class="m">6</text>
-  <line x1="491.1111111111111" y1="58" x2="491.1111111111111" y2="260" class="grid"/>
-  <text x="491.1111111111111" y="278" text-anchor="middle" font-size="11" class="m">8</text>
-  <line x1="564.8888888888889" y1="58" x2="564.8888888888889" y2="260" class="grid"/>
-  <text x="564.8888888888889" y="278" text-anchor="middle" font-size="11" class="m">10</text>
+  <text x="417.33333333333337" y="278" text-anchor="middle" font-size="11" class="m">8</text>
+  <line x1="528.0" y1="58" x2="528.0" y2="260" class="grid"/>
+  <text x="528.0" y="278" text-anchor="middle" font-size="11" class="m">12</text>
   <line x1="638.6666666666667" y1="58" x2="638.6666666666667" y2="260" class="grid"/>
-  <text x="638.6666666666667" y="278" text-anchor="middle" font-size="11" class="m">12</text>
-  <line x1="712.4444444444445" y1="58" x2="712.4444444444445" y2="260" class="grid"/>
-  <text x="712.4444444444445" y="278" text-anchor="middle" font-size="11" class="m">14</text>
-  <line x1="786.2222222222222" y1="58" x2="786.2222222222222" y2="260" class="grid"/>
-  <text x="786.2222222222222" y="278" text-anchor="middle" font-size="11" class="m">16</text>
+  <text x="638.6666666666667" y="278" text-anchor="middle" font-size="11" class="m">16</text>
+  <line x1="749.3333333333334" y1="58" x2="749.3333333333334" y2="260" class="grid"/>
+  <text x="749.3333333333334" y="278" text-anchor="middle" font-size="11" class="m">20</text>
   <line x1="860.0" y1="58" x2="860.0" y2="260" class="grid"/>
-  <text x="860.0" y="278" text-anchor="middle" font-size="11" class="m">18</text>
+  <text x="860.0" y="278" text-anchor="middle" font-size="11" class="m">24</text>
   <text x="860" y="294" text-anchor="end" font-size="11" class="m">milliseconds</text>
-  <line x1="810.8148148148149" y1="54" x2="810.8148148148149" y2="260" class="ms" stroke-width="1.5" stroke-dasharray="4 3"/>
-  <text x="802.8148148148149" y="74" text-anchor="end" font-size="12" class="t">one frame at 60 fps</text>
-  <text x="802.8148148148149" y="90" text-anchor="end" font-size="12" class="m">what a capture card</text>
-  <text x="802.8148148148149" y="106" text-anchor="end" font-size="12" class="m">typically adds, or more</text>
+  <line x1="657.1111111111111" y1="54" x2="657.1111111111111" y2="260" class="ms" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="649.1111111111111" y="74" text-anchor="end" font-size="12" class="t">one frame at 60 fps</text>
+  <text x="649.1111111111111" y="90" text-anchor="end" font-size="12" class="m">16.7 ms</text>
   <text x="182" y="81" text-anchor="end" font-size="13" font-weight="600" class="t">1080p60</text>
   <text x="182" y="98" text-anchor="end" font-size="12" class="m">JPEG</text>
-  <path d="M196 68 H429.0888888888889 Q432.0888888888889 68 432.0888888888889 71 V79 Q432.0888888888889 82 429.0888888888889 82 H196 Z" class="a"/>
-  <line x1="439.46666666666664" y1="66" x2="439.46666666666664" y2="84" class="ts" stroke-width="2"/>
-  <text x="445.46666666666664" y="79" font-size="12" class="t">6.4</text>
-  <path d="M196 86 H299.97777777777776 Q302.97777777777776 86 302.97777777777776 89 V97 Q302.97777777777776 100 299.97777777777776 100 H196 Z" class="b"/>
-  <line x1="310.35555555555555" y1="84" x2="310.35555555555555" y2="102" class="ts" stroke-width="2"/>
-  <text x="316.35555555555555" y="97" font-size="12" class="t">2.9</text>
+  <path d="M196 68 H367.29999999999995 Q370.29999999999995 68 370.29999999999995 71 V79 Q370.29999999999995 82 367.29999999999995 82 H196 Z" class="a"/>
+  <line x1="378.6" y1="66" x2="378.6" y2="84" class="ts" stroke-width="2"/>
+  <text x="384.6" y="79" font-size="12" class="t">6.3 / 6.6</text>
+  <path d="M196 86 H273.23333333333335 Q276.23333333333335 86 276.23333333333335 89 V97 Q276.23333333333335 100 273.23333333333335 100 H196 Z" class="b"/>
+  <line x1="284.53333333333336" y1="84" x2="284.53333333333336" y2="102" class="ts" stroke-width="2"/>
+  <text x="290.53333333333336" y="97" font-size="12" class="t">2.9 / 3.2</text>
   <text x="182" y="131" text-anchor="end" font-size="13" font-weight="600" class="t">1440p60</text>
   <text x="182" y="148" text-anchor="end" font-size="12" class="m">JPEG</text>
-  <path d="M196 118 H561.8888888888889 Q564.8888888888889 118 564.8888888888889 121 V129 Q564.8888888888889 132 561.8888888888889 132 H196 Z" class="a"/>
-  <line x1="572.2666666666667" y1="116" x2="572.2666666666667" y2="134" class="ts" stroke-width="2"/>
-  <text x="578.2666666666667" y="129" font-size="12" class="t">10.0</text>
-  <path d="M196 136 H351.6222222222222 Q354.6222222222222 136 354.6222222222222 139 V147 Q354.6222222222222 150 351.6222222222222 150 H196 Z" class="b"/>
-  <line x1="365.68888888888887" y1="134" x2="365.68888888888887" y2="152" class="ts" stroke-width="2"/>
-  <text x="371.68888888888887" y="147" font-size="12" class="t">4.3</text>
+  <path d="M196 118 H458.59999999999997 Q461.59999999999997 118 461.59999999999997 121 V129 Q461.59999999999997 132 458.59999999999997 132 H196 Z" class="a"/>
+  <line x1="469.90000000000003" y1="116" x2="469.90000000000003" y2="134" class="ts" stroke-width="2"/>
+  <text x="475.90000000000003" y="129" font-size="12" class="t">9.6 / 9.9</text>
+  <path d="M196 136 H311.96666666666664 Q314.96666666666664 136 314.96666666666664 139 V147 Q314.96666666666664 150 311.96666666666664 150 H196 Z" class="b"/>
+  <line x1="323.26666666666665" y1="134" x2="323.26666666666665" y2="152" class="ts" stroke-width="2"/>
+  <text x="329.26666666666665" y="147" font-size="12" class="t">4.3 / 4.6</text>
   <text x="182" y="181" text-anchor="end" font-size="13" font-weight="600" class="t">4K60</text>
   <text x="182" y="198" text-anchor="end" font-size="12" class="m">JPEG</text>
-  <text x="200" y="179" font-size="12" class="m">does not fit gigabit (963 Mbit/s)</text>
-  <path d="M196 186 H477.0444444444445 Q480.0444444444445 186 480.0444444444445 189 V197 Q480.0444444444445 200 477.0444444444445 200 H196 Z" class="b"/>
-  <line x1="498.4888888888888" y1="184" x2="498.4888888888888" y2="202" class="ts" stroke-width="2"/>
-  <text x="504.4888888888888" y="197" font-size="12" class="t">7.7</text>
+  <path d="M196 168 H704.8333333333333 Q707.8333333333333 168 707.8333333333333 171 V179 Q707.8333333333333 182 704.8333333333333 182 H196 Z" class="a"/>
+  <line x1="763.1666666666666" y1="166" x2="763.1666666666666" y2="184" class="ts" stroke-width="2"/>
+  <text x="769.1666666666666" y="179" font-size="12" class="t">18.5 / 20.5</text>
+  <path d="M196 186 H408.79999999999995 Q411.79999999999995 186 411.79999999999995 189 V197 Q411.79999999999995 200 408.79999999999995 200 H196 Z" class="b"/>
+  <line x1="425.6333333333333" y1="184" x2="425.6333333333333" y2="202" class="ts" stroke-width="2"/>
+  <text x="431.6333333333333" y="197" font-size="12" class="t">7.8 / 8.3</text>
   <text x="182" y="231" text-anchor="end" font-size="13" font-weight="600" class="t">1440p60</text>
   <text x="182" y="248" text-anchor="end" font-size="12" class="m">HEVC</text>
-  <path d="M196 218 H528.6888888888889 Q531.6888888888889 218 531.6888888888889 221 V229 Q531.6888888888889 232 528.6888888888889 232 H196 Z" class="a"/>
-  <line x1="572.2666666666667" y1="216" x2="572.2666666666667" y2="234" class="ts" stroke-width="2"/>
-  <text x="578.2666666666667" y="229" font-size="12" class="t">9.1</text>
-  <text x="200" y="247" font-size="12" class="m">about the same: HEVC sends 16 Mbit/s</text>
+  <path d="M196 218 H439.23333333333335 Q442.23333333333335 218 442.23333333333335 221 V229 Q442.23333333333335 232 439.23333333333335 232 H196 Z" class="a"/>
+  <line x1="469.90000000000003" y1="216" x2="469.90000000000003" y2="234" class="ts" stroke-width="2"/>
+  <text x="475.90000000000003" y="229" font-size="12" class="t">8.9 / 9.9</text>
+  <path d="M196 236 H436.4666666666667 Q439.4666666666667 236 439.4666666666667 239 V247 Q439.4666666666667 250 436.4666666666667 250 H196 Z" class="b"/>
+  <line x1="458.8333333333333" y1="234" x2="458.8333333333333" y2="252" class="ts" stroke-width="2"/>
+  <text x="464.8333333333333" y="247" font-size="12" class="t">8.8 / 9.5</text>
   <line x1="196" y1="58" x2="196" y2="260" class="ms" stroke-width="1"/>
 </svg>

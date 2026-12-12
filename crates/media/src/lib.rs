@@ -1,8 +1,8 @@
 //! Media for obs-teleport-rs: OBS pixel formats with real row strides, and
 //! JPEG encode/decode on reused libjpeg-turbo handles. No OBS dependency.
 //!
-//! [`format`] owns the layout rules; [`FrameRef`] borrows a validated frame,
-//! [`OwnedFrame`] owns one; [`jpeg`] compresses and decompresses them.
+//! [`mod@format`] owns the layout rules. [`FrameRef`] borrows a validated
+//! frame, [`OwnedFrame`] owns one and [`jpeg`] compresses and decompresses them.
 
 mod convert;
 mod crew;

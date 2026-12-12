@@ -68,8 +68,8 @@ struct Header {
     height: usize,
     /// MCU size in pixels.
     mcu: (usize, usize),
-    /// The DRI segment's interval, if any.
-    restart: Option<u16>,
+    /// Offset of the two-byte restart interval in the last DRI segment.
+    restart_at: Option<usize>,
     /// The SOS segment: from its marker to the first entropy-coded byte.
     sos: (usize, usize),
 }
@@ -107,7 +107,7 @@ fn header(jpeg: &[u8]) -> Option<Header> {
     }
     let mut at = 2;
     let mut sof = None;
-    let mut restart = None;
+    let mut restart_at = None;
     loop {
         if *jpeg.get(at)? != 0xFF {
             return None;
@@ -139,7 +139,8 @@ fn header(jpeg: &[u8]) -> Option<Header> {
                 };
                 sof = Some((at + 5, be16(jpeg, at + 7)?, be16(jpeg, at + 5)?, mcu));
             }
-            0xDD => restart = Some(be16(jpeg, at + 4)? as u16),
+            0xDD if len == 4 => restart_at = Some(at + 4),
+            0xDD => return None,
             0xDA => {
                 let (height_at, width, height, mcu) = sof?;
                 return Some(Header {
@@ -147,7 +148,7 @@ fn header(jpeg: &[u8]) -> Option<Header> {
                     width,
                     height,
                     mcu,
-                    restart,
+                    restart_at,
                     sos: (at, end),
                 });
             }
@@ -217,6 +218,7 @@ pub(crate) struct Head {
     /// End of the header (after the SOS segment).
     header_end: usize,
     height_at: usize,
+    restart_at: Option<usize>,
 }
 
 impl Head {
@@ -226,16 +228,18 @@ impl Head {
     /// malformed header.
     pub(crate) fn read(jpeg: &[u8]) -> Option<Head> {
         let h = header(jpeg)?;
-        let strip_rows = match h.restart {
-            None | Some(0) => h.height,
-            Some(interval) => {
-                let per_row = h.width.div_ceil(h.mcu.0).max(1);
-                let interval = usize::from(interval);
-                if !interval.is_multiple_of(per_row) {
-                    return None;
-                }
-                interval / per_row * h.mcu.1
+        let interval = match h.restart_at {
+            Some(at) => be16(jpeg, at)?,
+            None => 0,
+        };
+        let strip_rows = if interval == 0 {
+            h.height
+        } else {
+            let per_row = h.width.div_ceil(h.mcu.0).max(1);
+            if !interval.is_multiple_of(per_row) {
+                return None;
             }
+            interval / per_row * h.mcu.1
         };
         if h.height == 0 || strip_rows == 0 || h.height.div_ceil(strip_rows) > MAX_STRIPS {
             return None;
@@ -251,6 +255,7 @@ impl Head {
             strips,
             header_end: h.sos.1,
             height_at: h.height_at,
+            restart_at: h.restart_at,
         })
     }
 
@@ -283,6 +288,12 @@ impl Head {
         out.extend_from_slice(&first[..self.header_end]);
         let rows = self.strips[k].rows as u16;
         out[self.height_at..self.height_at + 2].copy_from_slice(&rows.to_be_bytes());
+        // The restart markers are between strips. A nonzero interval
+        // disables libjpeg-turbo's fast Huffman decoder even if no marker
+        // occurs in this strip. Clear it only in the standalone copy.
+        if let Some(at) = self.restart_at {
+            out[at..at + 2].fill(0);
+        }
         out.extend_from_slice(data);
         out.extend_from_slice(&[0xFF, 0xD9]);
     }
@@ -384,5 +395,26 @@ mod tests {
     fn a_jpeg_without_restarts_is_decoded_whole() {
         assert!(split(&[0xFF, 0xD8, 0xFF, 0xD9]).is_none());
         assert!(split(b"not a jpeg").is_none());
+    }
+
+    #[test]
+    fn a_standalone_strip_has_no_internal_restarts() {
+        // A 16×17 greyscale image. DRI is not next to SOS, and a comment
+        // contains the same bytes. Only the real interval may be cleared.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 17, 0, 16, 1, 1, 0x11, 0, 0xff, 0xdd, 0, 4, 0, 4,
+            0xff, 0xfe, 0, 8, 0xff, 0xdd, 0, 4, 0, 4, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 11,
+            0xff, 0xd0, 22, 0xff, 0xd9,
+        ];
+        let cuts = split(&jpeg).unwrap();
+        let mut strip = Vec::new();
+        for (k, rows) in [16, 1].into_iter().enumerate() {
+            cuts.write(&jpeg, k, &mut strip);
+            let mut expected = jpeg[..41].to_vec();
+            expected[8] = rows;
+            expected[20] = 0;
+            expected.extend_from_slice(&[if k == 0 { 11 } else { 22 }, 0xff, 0xd9]);
+            assert_eq!(strip, expected);
+        }
     }
 }

@@ -693,7 +693,7 @@ fn opt(v: Option<f64>) -> String {
 pub fn summary_markdown(r: &SoakReport) -> String {
     let t = &r.totals;
     let mut s = format!(
-        "## Soak{}: {} for {}\n\n{} · commit {} · {} busy core(s) · link {} · sender clock {}\n\n",
+        "## Soak{}: {} for {}\n\n{} · commit {} · {} busy core(s) · {} · link {} · sender clock {}\n\n",
         r.fast.as_ref().map_or(String::new(), |f| format!(
             " (fast, CPU ≤ {:.0} %)",
             f.cpu_budget_percent
@@ -703,6 +703,7 @@ pub fn summary_markdown(r: &SoakReport) -> String {
         std::env::consts::OS,
         r.commit.as_deref().unwrap_or("?"),
         r.busy_cores,
+        r.scenario.encoder_setting(),
         r.link_mbps
             .map_or("localhost".into(), |m| format!("{m} Mbit/s")),
         r.drift_ppm

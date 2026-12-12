@@ -23,7 +23,7 @@ mod video;
 use jpeg::{Parts, decode_worker};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::Auth;
-use proto::clock::{ClockEstimator, Exchange};
+use proto::clock::{ClockEstimator, ClockPath, Exchange};
 use proto::pairing::PairingCode;
 use proto::secure::{HandshakeError, Session};
 use proto::{
@@ -201,8 +201,8 @@ pub enum Status {
         addr: SocketAddr,
         /// The local link it is reached over.
         link: Link,
-        /// A direct cable to the sender that its firewall blocks (see
-        /// [`blocked_cable`]), while this connection goes another way.
+        /// A direct cable to the sender that its firewall blocks while
+        /// this connection goes another way.
         blocked_cable: Option<SocketAddr>,
         sender: String,
         /// The video codec the sender sends.
@@ -309,8 +309,8 @@ struct Shared {
     /// Sender clock → local clock: from the sender's Hello on, the estimate
     /// every receiver of that sender shares ([`sender_clock`]).
     clock: Mutex<Arc<Mutex<ClockEstimator>>>,
-    /// This connection's own exchanges, for its round trip in the stats.
-    own_clock: Mutex<ClockEstimator>,
+    /// This connection's own round trips, before any clock correction.
+    clock_path: Mutex<ClockPath>,
     /// The newest JPEG frame shown, by generation and timestamp.
     newest_jpeg: Mutex<(u64, u64)>,
     stats: Mutex<Recorder>,
@@ -645,7 +645,7 @@ impl Receiver {
             behind: Episode::new("receiver behind, dropping video"),
             last_behind_ns: AtomicU64::new(0),
             clock: Mutex::new(Arc::new(Mutex::new(ClockEstimator::new()))),
-            own_clock: Mutex::new(ClockEstimator::new()),
+            clock_path: Mutex::new(ClockPath::default()),
             newest_jpeg: Mutex::new((0, 0)),
             stats: Mutex::new(Recorder::default()),
             // Nothing is shown yet: whatever the sink shows from before
@@ -824,7 +824,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
             0
         };
         shared.moved.store(moved, Ordering::Release);
-        *lock(&shared.own_clock) = ClockEstimator::new();
+        *lock(&shared.clock_path) = ClockPath::default();
         lock(&shared.stats).reset();
         let mut connected_at = None;
         let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1441,9 +1441,30 @@ fn stream(
         let shared = shared.clone();
         let liveness = liveness.clone();
         spawn("teleport-ping", move || {
+            // Stagger the two half-second messages. A sender waiting for
+            // proof that a backed-up path is live can then hear from us
+            // every 250 ms without extra round trips or reports.
+            let interval = if reports {
+                PING_INTERVAL / 2
+            } else {
+                PING_INTERVAL
+            };
+            let mut report_next = false;
             while !done.load(Ordering::Acquire) {
-                // A probe for the watcher is a ping alone.
-                let probe = liveness.wait_to_ping(&done, PING_INTERVAL);
+                let probe = liveness.wait_for_probe(&done, interval);
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                // A probe for the watcher always gets a ping right away.
+                if report_next && !probe {
+                    let report = lock(&shared.stats).report(clock::now());
+                    if proto::write_message(&mut writer, &Message::ReceiverReport(report)).is_err()
+                    {
+                        return;
+                    }
+                    report_next = false;
+                    continue;
+                }
                 if shared.keyframe_wanted.swap(false, Ordering::Relaxed)
                     && proto::write_message(&mut writer, &Message::KeyframeRequest).is_err()
                 {
@@ -1451,18 +1472,10 @@ fn stream(
                 }
                 let t1 = clock::now();
                 liveness.ping_sent(t1);
-                let ping = Message::Ping(Ping { t1 });
-                if done.load(Ordering::Acquire) || proto::write_message(&mut writer, &ping).is_err()
-                {
+                if proto::write_message(&mut writer, &Message::Ping(Ping { t1 })).is_err() {
                     return;
                 }
-                if reports && !probe {
-                    let report = lock(&shared.stats).report(clock::now());
-                    if proto::write_message(&mut writer, &Message::ReceiverReport(report)).is_err()
-                    {
-                        return;
-                    }
-                }
+                report_next = reports;
             }
         })?
     };
@@ -1546,10 +1559,9 @@ impl Liveness {
         lock(&self.pings).retain(|&sent| sent > t1);
     }
 
-    /// Waits until the next ping is due: `interval` from now, or sooner if
-    /// the watcher asks for one. Returns early once `done`. Whether it was
-    /// asked.
-    fn wait_to_ping(&self, done: &AtomicBool, interval: Duration) -> bool {
+    /// Waits for the next regular ping or report, or returns early on
+    /// shutdown. Returns true if the path watcher asks for a ping now.
+    fn wait_for_probe(&self, done: &AtomicBool, interval: Duration) -> bool {
         let deadline = Instant::now() + interval;
         let mut asked = lock(&self.probe);
         loop {
@@ -2453,11 +2465,11 @@ fn record_pong(shared: &Shared, pong: Pong) {
 
 fn add_exchange(shared: &Shared, exchange: Exchange) {
     let estimate = lock(&shared.clock).clone();
-    lock(&estimate).add(exchange);
-    let mut own = lock(&shared.own_clock);
-    own.add(exchange);
-    let rtt = own.rtt_ns();
-    drop(own);
+    let rtt = {
+        let mut path = lock(&shared.clock_path);
+        lock(&estimate).add_on_path(exchange, &mut path);
+        path.rtt_ns()
+    };
     let mut stats = lock(&shared.stats);
     stats.rtt_ns = rtt;
     let round_trip = exchange.t4.saturating_sub(exchange.t1);

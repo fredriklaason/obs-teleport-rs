@@ -3,9 +3,10 @@
 //! The receiver sends `Ping { t1 }`, the sender answers `Pong { t1, t2, t3 }`
 //! and the receiver notes `t4` on arrival. Each exchange gives an offset
 //! estimate `((t2 - t1) + (t3 - t4)) / 2` whose error is at most half the
-//! round trip, so the estimate from the fastest exchange in a sliding window
-//! is used. The offset handed out moves toward new estimates at no more than
-//! [`MAX_SLEW_PER_SECOND`], so OBS never sees a timestamp jump.
+//! round trip. Use the fastest exchange in a sliding window, correcting
+//! for one-sided queueing when the connection has a recent reference
+//! (see [`ClockPath`]). The offset handed out moves toward new estimates at
+//! no more than [`MAX_SLEW_PER_SECOND`], so OBS never sees a timestamp jump.
 //!
 //! The first exchange sets the starting offset, and it can be off by half
 //! a stalled round trip (a pong held 20 ms behind video under load reads as
@@ -52,6 +53,73 @@ impl Exchange {
     }
 }
 
+/// Timing for one TCP connection. Paths to the same sender share a clock,
+/// but have different round trips. Start afresh on every new connection.
+#[derive(Debug, Default)]
+pub struct ClockPath {
+    recent: VecDeque<u64>,
+    floor: Option<u64>,
+    /// Arrival time and reference offset after the last clear or matched exchange.
+    reference: Option<(u64, i128)>,
+}
+
+impl ClockPath {
+    /// Fastest actual round trip in the window, including any queueing.
+    pub fn rtt_ns(&self) -> Option<u64> {
+        self.recent.iter().copied().min()
+    }
+
+    /// The handshake runs before media. Once video fills the link, even
+    /// the fastest Pong in eight seconds can be behind a frame. Splitting
+    /// that delay equally between Ping and Pong shifts every timestamp.
+    fn observe(&mut self, now: u64, rtt: u64, midpoint: i128) -> i128 {
+        if self.recent.len() == WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(rtt);
+        let floor = self.floor.get_or_insert(rtt);
+        *floor = rtt.min(*floor);
+        let extra = rtt - *floor;
+        const MS: u64 = 1_000_000;
+        if extra <= MS {
+            self.reference = Some((now, midpoint));
+            return midpoint;
+        }
+        let Some((at, previous)) = self.reference else {
+            return midpoint;
+        };
+        // If all the extra time was spent on one leg, the offset is
+        // the midpoint plus or minus half that time. Only use the
+        // nearer possibility when it agrees within 1 ms and improves
+        // on the midpoint. At 100 ppm the clock moves 0.2 ms in 2 s.
+        let elapsed = now.abs_diff(at);
+        if elapsed > 2_000 * MS {
+            return midpoint;
+        }
+        let half = extra / 2;
+        let candidate = midpoint + (previous - midpoint).signum() * i128::from(half);
+        let change = midpoint.abs_diff(previous);
+        if candidate.abs_diff(previous) > u128::from(MS) || candidate.abs_diff(previous) >= change {
+            // Both legs can be delayed, even on the fastest exchange.
+            // A large apparent jump needs no clock change if splitting
+            // the extra time between the legs explains it. Keep the
+            // recent reference in that case, without renewing it.
+            return if change > u128::from(MS) && change <= u128::from(half) {
+                previous
+            } else {
+                midpoint
+            };
+        }
+        // A matched exchange can move the reference by 200 ppm (two
+        // clocks off by 100 ppm each). Otherwise two slowly growing
+        // queues could walk it away by another millisecond every ping.
+        let drift = i128::from(elapsed / 5_000);
+        let next = previous + (candidate - previous).clamp(-drift, drift);
+        self.reference = Some((now, next));
+        candidate
+    }
+}
+
 /// Maps remote timestamps onto the local clock.
 #[derive(Debug, Default)]
 pub struct ClockEstimator {
@@ -68,15 +136,27 @@ impl ClockEstimator {
 
     /// Records one exchange. Inconsistent exchanges are ignored.
     pub fn add(&mut self, exchange: Exchange) {
-        let Some(sample) = exchange.sample() else {
-            return;
-        };
+        if let Some(sample) = exchange.sample() {
+            self.record(exchange.t4, sample);
+        }
+    }
+
+    /// As [`Self::add`], with the history of the connection that carried
+    /// the exchange. The actual RTT still decides which exchange wins.
+    pub fn add_on_path(&mut self, exchange: Exchange, path: &mut ClockPath) {
+        if let Some((rtt, midpoint)) = exchange.sample() {
+            let offset = path.observe(exchange.t4, rtt, midpoint);
+            self.record(exchange.t4, (rtt, offset));
+        }
+    }
+
+    fn record(&mut self, now: u64, sample: (u64, i128)) {
         if self.window.len() == WINDOW {
             self.window.pop_front();
         }
         self.window.push_back(sample);
         if self.current.is_none() {
-            self.current = Some((sample.1 as f64, exchange.t4));
+            self.current = Some((sample.1 as f64, now));
         }
     }
 

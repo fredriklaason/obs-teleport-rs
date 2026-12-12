@@ -10,6 +10,7 @@ cargo harness                                   # every scenario, 5 s each
 cargo harness --only jpeg-4k60 --seconds 10     # one scenario, longer
 cargo harness --load 0                          # on an idle machine (see below)
 cargo harness --link 940                        # over gigabit Ethernet (see below)
+cargo harness --only game-1440p60 --jpeg-quality 95 --link 940
 cargo harness --list                            # scenario names
 cargo harness --check                           # exit 1 if a correctness check fails
 cargo harness --clip 120                        # also keep 120 received frames in a row
@@ -19,6 +20,22 @@ cargo harness --chaos 20m --seed 7              # faults every few seconds (see 
 cargo harness --sync 60s --link 250             # audio-only receiver in sync with video (below)
 cargo harness --rate                            # adaptive JPEG quality against a link that halves (below)
 ```
+
+Use `--jpeg-quality 1` through `--jpeg-quality 100` to compare picture
+quality, latency and bandwidth on the same scene. The default is 90.
+This sets the ceiling in `--rate` and leaves H.264, HEVC and the separate
+`--sync` test unchanged. Use separate `--out` directories for each run.
+The usual `--check` thresholds still apply. A low setting can fail the
+picture quality check, and a high setting can fill the link.
+
+For a repeatable comparison of JPEG size and detail without the network,
+run `cargo test --release -p harness game_jpeg_bandwidth_and_detail -- --ignored --nocapture`.
+This counts every byte of 480 frames of each game scenario at qualities
+90, 95 and 100. It decodes the same three samples as the live harness,
+checks their stamps and RGB PSNR, and reports minimum luma SSIM on the
+original 8-bit planes. SSIM uses 8×8 windows every four pixels. A score of
+1 means identical luma. The test also checks that the default video rate
+stays below 940 Mbit/s for this scene.
 
 The report goes to `harness-report/` (gitignored):
 
@@ -30,7 +47,46 @@ The report goes to `harness-report/` (gitignored):
 | `<scenario>/<frame>-*.png` | Sent, received and difference (×8 heat map, black is identical) frames, full view and 1:1 crops |
 | `<scenario>/clip/*.png` | With `--clip <frames>`: that many frames in a row as received, from a quarter of the way in, scaled like the full views. Copying them costs the receiver time, so compare latency only from runs without it |
 
-The README's picture comes from this harness. To make it again:
+## Gameplay screenshots
+
+The [README](../README.md#picture) uses two frames from
+[SuperTuxKart 2.x GP with 24% handicap and road tracks](https://commons.wikimedia.org/wiki/File%3ASuperTuxKart_2.x_GP_with_24%25_handicap_and_road_tracks_%28open_source_Mario_Kart-like_Linux_game%29.webm)
+by [kimden STK](https://www.youtube.com/@kimdenstk),
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+Save the original 2560×1440 WebM as `game.webm`. The two timestamps
+match frames 150 and 300 in the [eight-second benchmark](PERFORMANCE.md#1440p60-at-default-settings-2026-12-12).
+The comparison starts with the decoded recording. It measures the extra
+loss from Teleport's JPEG encoder and decoder. It excludes network
+timing, playback, scaling in OBS and any stream encoder.
+
+From the repository root, extract NV12 frames, run the production JPEG
+codec at quality 90 and export full-resolution PNGs. The harness writes
+the source, the received picture and an 8× error map beside each frame.
+The crops and the full-size screenshot use lossless RGB, with no scaling.
+
+```bash
+frames=$(mktemp -d)
+for time in 47.5 50; do
+  ffmpeg -v error -i game.webm -ss "$time" -frames:v 1 -pix_fmt nv12 -f rawvideo "$frames/$time.nv12"
+  TELEPORT_GAME_FRAME="$frames/$time.nv12" cargo test --release -p harness gameplay_screenshot -- --ignored --nocapture
+done
+ffmpeg -y -v error -i "$frames/50.received.png" -pix_fmt rgb24 -pred mixed -compression_level 9 assets/readme/stk-1440p-received.png
+crop() {
+  for stage in source received difference; do
+    ffmpeg -y -v error -i "$frames/$1.$stage.png" -vf "crop=$3" -pix_fmt rgb24 -pred mixed -compression_level 9 "assets/readme/stk-$2-$stage.png"
+  done
+}
+crop 50 hud 400:225:2150:15
+crop 47.5 drift 480:270:982:660
+crop 47.5 trees 480:270:1342:180
+```
+
+## Synthetic samples
+
+The [setup guide](SETUP.md#picture) also shows synthetic test crops.
+The animation there was recorded with 1.7.0. To regenerate all of the
+synthetic samples with the current build, run these commands from the
+repository root.
 
 ```bash
 cargo harness --only game-1080p60 --only game-1440p60 --seconds 8 --clip 120 --out /tmp/teleport-media
@@ -64,6 +120,11 @@ does. It records:
 - the process's CPU use over the run, as % of the whole machine, as Task Manager shows it (Unix only);
 - PSNR of three sampled frames against the frame that was sent, plus alpha
   PSNR when the format has alpha.
+
+The Mbit/s column samples video bytes received in the last second of
+the stream. A frame either side of the window can move the reading by
+about 1.7% at 60 fps. A saturated link also caps the reading. Compare
+several runs and check the delivered frame rate and latency alongside it.
 
 While scenarios run, `--load` (default 1) keeps that many cores busy in child
 processes, as OBS's own rendering does on a streaming machine. On an idle

@@ -1,0 +1,92 @@
+# Development
+
+CI runs unit tests, loopback tests between a real sender and
+receiver, golden protocol fixtures, and a smoke test that loads the plugin
+into OBS's own libobs. The release workflow installs every package and
+smoke-tests the installed plugin on macOS, Windows x64 and Linux x86_64.
+
+The toolchain is pinned in `rust-toolchain.toml`. For `bindgen`, install
+libclang via Xcode on macOS, `libclang-dev` on Debian/Ubuntu or LLVM
+on Windows.
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo xtask bundle            # target/debug/obs-teleport-rs.plugin (macOS) or target/debug/obs-teleport-rs/
+cargo xtask smoke             # load the bundle into a headless libobs from the installed OBS
+cargo xtask smoke --libobs /path/to/libobs
+cargo xtask smoke --bundle <installed .plugin or plugin folder>
+cargo xtask package           # release package for this OS in dist/
+cargo harness                 # stream test patterns, write harness-report/index.html
+```
+
+`cargo harness` runs the real sender and receiver over localhost and writes a
+visual report with latency charts, sampled frames and difference images. See
+[the harness guide](HARNESS.md).
+
+`cargo xtask smoke` starts libobs with a temporary config folder, loads the
+plugin with `obs_open_module`/`obs_init_module`, checks every source, filter
+and output type, and connects a receiver source to a sender filter on
+localhost. It does not touch your OBS profile or plugin folder.
+
+Follow the [release checklist](RELEASING.md) to prepare a new version.
+
+Building `media` needs a C compiler, CMake and, on x86_64, NASM. The
+build compiles libjpeg-turbo from source with SIMD and uses its headers
+for the planar JPEG encoder.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/obs-sys` | Raw libobs bindings generated from vendored OBS 32.0.0 headers (`vendor/VENDOR.md`) |
+| `crates/obs` | Safe layer over libobs: sources, filters, raw outputs, properties, frontend, logging, panic guard |
+| `crates/proto` | Wire protocol (version in `PROTOCOL_VERSION`) and the mDNS record |
+| `crates/media` | Pixel layouts, JPEG with alpha, and H.264/HEVC decode through OBS's FFmpeg |
+| `crates/engine` | Discovery, sender and receiver; no OBS dependency |
+| `crates/plugin` | The OBS module (`cdylib`) |
+| `crates/harness` | Visual test harness: test card, scenarios, HTML/JSON report |
+| `xtask` | Bundling, release packages and the headless smoke test |
+| `assets/readme` | Run `python3 assets/readme/make.py` to redraw the diagrams in light and dark |
+
+## Performance
+
+The [performance log](PERFORMANCE.md#1440p60-at-default-settings-2026-12-12)
+compares the new encoder with 1.7.0 on the game scene and a racing clip.
+At 1440p60 with buffered playback over simulated gigabit, the picture took
+about 50 ms from one OBS instance's render tick to the other's. This
+includes the time OBS takes to hand over the frame and the playback buffer.
+
+The table measures the shorter trip from sending a frame to handing it
+off for display, over localhost at JPEG Quality 90. Each run lasted 8 s
+on an Apple M5 Pro with one core kept busy. The 1440p row uses the
+median of three runs and the others use one run each. CPU covers both
+ends as a percentage of the whole 18-core machine. Game bitrates are
+averages over the pan. The other rates sample the last second.
+
+| Stream | Latency p50 / p95 | Bitrate | CPU |
+|---|---|---|---|
+| 1080p60, game-like scene in a fast pan | **0.93 / 1.15 ms** | 317 Mbit/s | 3.4 % |
+| 1080p60, test card | 0.73 / 0.83 ms | 246 Mbit/s | 2.6 % |
+| 1080p60, encrypted (Paired) | 1.11 / 1.33 ms | 250 Mbit/s | 2.9 % |
+| 1440p60, game-like scene | **1.32 / 1.51 ms** | 494 Mbit/s | 5.2 % |
+| 4K60, game-like scene | **2.43 / 2.76 ms** | 916 Mbit/s | 9.9 % |
+| 720p60 overlay with transparency | 1.54 / 1.72 ms | 329 Mbit/s | 3.0 % |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/strip-streaming-dark.svg">
+    <img src="../assets/readme/strip-streaming.svg" width="880" alt="Where a 1440p60 frame's time goes over gigabit, p50. Whole frames (1.1): encode 0.8 ms, about 9 ms on the wire, decode 0.8 ms, 11.0 ms in all. Strip streaming (1.2): about 45 strips, each sent as soon as it is coded and decoded as soon as it lands, so coding overlaps the wire: 10.0 ms in all">
+  </picture>
+</p>
+
+The encoder works on several strips at once. Each strip can be sent and
+decoded as soon as it is ready, so encoding, transit and decoding overlap.
+The [design notes](DESIGN.md#jpeg-path) cover the wire format and
+the [performance log](PERFORMANCE.md) includes stability tests, CPU
+measurements and comparisons with older versions.
+
+See [Which network?](SETUP.md#which-network) for simulated Ethernet
+links and the [harness guide](HARNESS.md) to measure latency, quality
+and recovery on your own machine.

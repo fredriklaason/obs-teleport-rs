@@ -74,9 +74,15 @@ fn common_files(dir: &Path, install: &str) -> Result<(), String> {
     let readme = format!(
         "Teleport RS {VERSION}\n\
          ====================\n\n\
-         Sends video and audio between OBS Studio instances on a local network.\n\
+         Send gameplay and sound over your local network to a second PC.\n\
          Requires OBS Studio 32.0 or newer.\n\n\
          Install\n-------\n\n{install}\n\n\
+         First stream\n------------\n\n\
+         1. Install on both PCs and open OBS on each. Use wired Ethernet.\n\
+         2. On the gaming PC, open Tools > Teleport RS and enable\n\
+            \"Send this OBS's output\". Use Open only on a trusted network.\n\
+         3. On the streaming PC, add a Teleport RS source and pick the stream.\n\
+            Check the picture and audio meter before going live.\n\n\
          Documentation and source code: {REPOSITORY}\n\
          Licence: GPL-2.0-or-later (see LICENSE).\n"
     );

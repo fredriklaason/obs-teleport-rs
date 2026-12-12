@@ -38,7 +38,7 @@ pub struct Stats {
     /// Frames lost on the receiver plus frames the sender dropped for it.
     pub dropped_frames: u64,
     /// Audio packets played since the connection started, and how many did
-    /// not follow on from the one before (see [`AUDIO_GAP_NS`]).
+    /// not follow on from the one before (see `AUDIO_GAP_NS`).
     pub audio_packets: u64,
     pub audio_gaps: u64,
 }

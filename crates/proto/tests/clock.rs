@@ -2,7 +2,7 @@
 //! asymmetric network jitter.
 
 use proto::clock::{
-    ClockEstimator, Exchange, MAX_SLEW_PER_SECOND, SETTLING_SLEW_PER_SECOND, WINDOW,
+    ClockEstimator, ClockPath, Exchange, MAX_SLEW_PER_SECOND, SETTLING_SLEW_PER_SECOND, WINDOW,
 };
 
 const MS: u64 = 1_000_000;
@@ -48,6 +48,16 @@ fn simulate(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (f6
 /// every exchange from `settle_s` on, by local seconds since the start, and
 /// the largest change of handed-out offset per second.
 fn errors(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (Vec<(f64, f64)>, f64) {
+    errors_with(remote, jitter_ms, seconds, settle_s, ClockEstimator::add)
+}
+
+fn errors_with(
+    remote: &Remote,
+    jitter_ms: u64,
+    seconds: u64,
+    settle_s: u64,
+    mut add: impl FnMut(&mut ClockEstimator, Exchange),
+) -> (Vec<(f64, f64)>, f64) {
     let mut clock = ClockEstimator::new();
     let mut jitter = Jitter(7);
     let start = 10_000 * MS;
@@ -62,7 +72,7 @@ fn errors(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (Vec<
         let t2 = remote.at(t1 + there);
         let t3 = t2 + 50_000;
         let t4 = t1 + there + 50_000 + back;
-        clock.add(Exchange { t1, t2, t3, t4 });
+        add(&mut clock, Exchange { t1, t2, t3, t4 });
 
         let offset = clock.offset_at(t4).expect("an estimate after one exchange");
         let settled = t4 >= start + settle_s * 1_000 * MS;
@@ -79,6 +89,169 @@ fn errors(remote: &Remote, jitter_ms: u64, seconds: u64, settle_s: u64) -> (Vec<
         }
     }
     (errors, worst_step)
+}
+
+#[test]
+fn a_busy_link_still_tracks_drift_when_even_the_fastest_reply_is_queued() {
+    for drift_ppm in [-100.0, 100.0] {
+        for delayed_reply in [true, false] {
+            let remote = Remote {
+                skew: -2_000_000_000,
+                drift_ppm,
+            };
+            let mut clock = ClockEstimator::new();
+            let mut path = ClockPath::default();
+            let mut jitter = Jitter(31);
+            for i in 0..3_600 {
+                // The handshake is clear. Then 6–26 ms of video gets in
+                // the way for the entire half hour, in one direction.
+                let queued = if i == 0 {
+                    0
+                } else {
+                    6 * MS + jitter.next(20 * MS)
+                };
+                let mut there = 100_000 + jitter.next(100_000);
+                let mut back = 100_000 + jitter.next(100_000);
+                if delayed_reply {
+                    back += queued;
+                } else {
+                    there += queued;
+                }
+                let t1 = 10_000 * MS + i * 500 * MS;
+                let t2 = remote.at(t1 + there);
+                let t3 = remote.at(t1 + there + 50_000);
+                let t4 = t1 + there + 50_000 + back;
+                clock.add_on_path(Exchange { t1, t2, t3, t4 }, &mut path);
+                let error = clock.offset_at(t4).unwrap() - remote.offset(t4);
+                assert!(error.unsigned_abs() < MS, "exchange {i}: {error} ns");
+            }
+            // Timing correction cannot hide the queue from the stats.
+            assert!(path.rtt_ns().unwrap() >= 6 * MS);
+            assert_eq!(path.rtt_ns(), clock.rtt_ns());
+        }
+    }
+}
+
+#[test]
+fn a_single_fast_but_ambiguous_exchange_does_not_move_the_clock_for_eight_seconds() {
+    let mut clock = ClockEstimator::new();
+    let mut path = ClockPath::default();
+    for i in 0..80 {
+        let t1 = i * 500 * MS;
+        // A busy sender usually queues replies by 16 ms. Once, the
+        // request is delayed 2 ms as well, but the reply by only 8 ms.
+        // That one exchange wins on RTT until it leaves the window.
+        let (there, back) = match i {
+            0 => (1, 1),
+            30 | 50.. => (3, 9),
+            _ => (1, 17),
+        };
+        let t2 = t1 + there * MS;
+        let t4 = t2 + back * MS;
+        clock.add_on_path(Exchange { t1, t2, t3: t2, t4 }, &mut path);
+        let offset = clock.offset_at(t4);
+        if i < 50 {
+            assert_eq!(offset, Some(0), "exchange {i}");
+        } else if i >= 75 {
+            // With nothing but ambiguous exchanges, the reference
+            // expires and the unadjusted midpoint takes over.
+            assert_eq!(offset, Some(-3 * MS as i64), "exchange {i}");
+        }
+        if (30..46).contains(&i) {
+            assert_eq!(path.rtt_ns(), Some(12 * MS));
+        }
+    }
+}
+
+#[test]
+fn slowly_growing_queues_in_both_directions_do_not_look_like_clock_drift() {
+    for delayed_reply in [true, false] {
+        let mut clock = ClockEstimator::new();
+        let mut path = ClockPath::default();
+        for i in 0..240u64 {
+            // Both clocks agree. After a clear handshake, one direction
+            // takes 10 ms longer. Then both queues grow by 1 ms/s for a
+            // minute, leaving the midpoint error unchanged at 5 ms.
+            let common = MS + i.saturating_sub(40).min(120) * (MS / 2);
+            let delay = if i == 0 { 0 } else { 10 * MS };
+            let t1 = i * 500 * MS;
+            let t2 = t1 + common + if delayed_reply { 0 } else { delay };
+            let t4 = t1 + 2 * common + delay;
+            clock.add_on_path(Exchange { t1, t2, t3: t2, t4 }, &mut path);
+            let error = clock.offset_at(t4).unwrap();
+            assert!(error.unsigned_abs() <= 5 * MS, "exchange {i}: {error} ns");
+        }
+    }
+}
+
+#[test]
+fn ambiguous_delays_and_a_stale_reference_keep_the_unadjusted_midpoint() {
+    let mut plain = ClockEstimator::new();
+    let mut clock = ClockEstimator::new();
+    let mut path = ClockPath::default();
+    for i in 0..40 {
+        let t1 = i * 500 * MS;
+        // Both directions slow down first. When the request becomes fast
+        // again, it has been four seconds since the last reliable sample.
+        let (there, back) = match i {
+            0 => (1, 1),
+            1..8 => (5, 5),
+            _ => (1, 9),
+        };
+        let exchange = Exchange {
+            t1,
+            t2: t1 + there * MS,
+            t3: t1 + there * MS,
+            t4: t1 + (there + back) * MS,
+        };
+        plain.add(exchange);
+        clock.add_on_path(exchange, &mut path);
+        assert_eq!(clock.offset_at(exchange.t4), plain.offset_at(exchange.t4));
+    }
+}
+
+#[test]
+fn ordinary_two_way_jitter_stays_bounded_with_path_timing() {
+    for drift_ppm in [-100.0, 100.0] {
+        let remote = Remote {
+            skew: 3_000_000_000,
+            drift_ppm,
+        };
+        let mut path = ClockPath::default();
+        let (errors, step) = errors_with(&remote, 2, 8 * 3600, 10, |clock, exchange| {
+            clock.add_on_path(exchange, &mut path);
+        });
+        let worst = errors.iter().map(|(_, e)| e.abs()).fold(0.0, f64::max);
+        assert!(worst < 2.0 * MS as f64, "worst error {worst} ns");
+        assert!(step <= 1e9 * MAX_SLEW_PER_SECOND + 4.0);
+    }
+}
+
+#[test]
+fn each_connection_measures_its_own_round_trip_and_the_fastest_still_wins() {
+    let mut clock = ClockEstimator::new();
+    let mut video = ClockPath::default();
+    let mut audio = ClockPath::default();
+    let exchange = |n: u64, there: u64, back: u64| {
+        let t1 = n * 500 * MS;
+        Exchange {
+            t1,
+            t2: t1 + there * MS,
+            t3: t1 + there * MS,
+            t4: t1 + (there + back) * MS,
+        }
+    };
+    // The video's handshake is fast. Then even the fastest video reply
+    // waits 20 ms more, while the separate audio connection stays clear.
+    clock.add_on_path(exchange(0, 1, 1), &mut video);
+    for i in 1..=WINDOW as u64 {
+        clock.add_on_path(exchange(i, 1, 21), &mut video);
+        clock.add_on_path(exchange(i, 2, 2), &mut audio);
+    }
+    assert_eq!(video.rtt_ns(), Some(22 * MS));
+    assert_eq!(audio.rtt_ns(), Some(4 * MS));
+    assert_eq!(clock.rtt_ns(), audio.rtt_ns());
+    assert_eq!(clock.offset_at(10_000 * MS), Some(0));
 }
 
 #[test]
@@ -171,12 +344,16 @@ fn while_settling_the_offset_never_moves_faster_than_the_settling_limit() {
 #[test]
 fn inconsistent_exchanges_are_ignored() {
     let mut clock = ClockEstimator::new();
-    clock.add(Exchange {
+    let mut path = ClockPath::default();
+    let invalid = Exchange {
         t1: 100,
         t2: 50,
         t3: 500,
         t4: 200,
-    });
+    };
+    clock.add(invalid);
+    clock.add_on_path(invalid, &mut path);
+    assert_eq!(path.rtt_ns(), None);
     assert_eq!(clock.offset_at(300), None);
 }
 

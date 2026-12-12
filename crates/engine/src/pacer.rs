@@ -46,9 +46,11 @@ const TOOK_OVER_SAMPLE_FROM_NS: u64 = 100_000_000;
 /// Past this, a delay is picked from the frames there are, and an audio
 /// track with no picture source to follow plays at capture time.
 const GIVE_UP_NS: u64 = 3_000_000_000;
-/// How long before its render tick a frame is handed to OBS, so it is
-/// queued when the tick looks.
+/// Time reserved for handing a frame to OBS when picking the delay.
 const LEAD_NS: u64 = 4_000_000;
+/// When a decoded frame is already available, use more of the gap
+/// between ticks. A timed wait on macOS can return 6 ms late.
+const READY_LEAD_NS: u64 = 8_000_000;
 /// How much later than its nearest tick a frame may still take the tick
 /// after its predecessor's, so timing jitter near the halfway point between
 /// ticks does not put two frames on one tick and none on the next. Only
@@ -74,23 +76,20 @@ const MAX_QUEUED_FRAMES: usize = 240;
 
 /// The delay for a connection whose frames arrived up to `late_max` after
 /// capture, with render ticks `interval` apart. A frame plays at a tick at
-/// most half an interval before its due time, and is handed over
-/// [`LEAD_NS`] before that tick.
+/// most half an interval before its due time. Leave `LEAD_NS` to
+/// hand it over, capped at half an interval.
 pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
+    let lead = LEAD_NS.min(interval / 2);
     let need = late_max
-        .saturating_add(interval / 2 + lead(interval) + MARGIN_NS)
+        .saturating_add(interval / 2 + lead + MARGIN_NS)
         .min(MAX_DELAY_NS);
     need.div_ceil(STEP_NS) * STEP_NS
-}
-
-fn lead(interval: u64) -> u64 {
-    LEAD_NS.min(interval / 2)
 }
 
 /// The render tick to show a frame due at `due`: the one after `previous`
 /// (the tick picked for the frame before) when that is no more than half an
 /// interval before `due` and no more than half an interval plus
-/// [`STICK_NS`] after it, else the nearest. `ticks` is the latest tick and
+/// `STICK_NS` after it, else the nearest. `ticks` is the latest tick and
 /// the interval; `None` without video, when the frame is shown at `due`.
 pub fn display_tick(due: u64, ticks: Option<(u64, u64)>, previous: Option<u64>) -> u64 {
     let Some((last, interval)) = ticks else {
@@ -110,10 +109,12 @@ pub fn display_tick(due: u64, ticks: Option<(u64, u64)>, previous: Option<u64>) 
     (i128::from(last) + n * interval_i).max(0) as u64
 }
 
-/// When to hand OBS a frame for `tick`: [`LEAD_NS`] before it.
+/// Hand a ready frame to OBS up to [`READY_LEAD_NS`] early, never
+/// closer to the previous tick than to this one. A frame decoded
+/// later goes straight through. Neither changes the chosen tick.
 fn release_for(tick: u64, ticks: Option<(u64, u64)>) -> u64 {
-    let interval = ticks.map_or(DEFAULT_INTERVAL_NS, |(_, interval)| interval);
-    tick.saturating_sub(lead(interval))
+    let lead = ticks.map_or(LEAD_NS, |(_, interval)| READY_LEAD_NS.min(interval / 2));
+    tick.saturating_sub(lead)
 }
 
 /// What a connection's delay follows.
@@ -154,8 +155,8 @@ impl Timing {
 
     /// A new connection that took over from another to the same sender
     /// when that one's path went quiet (docs/DESIGN.md §5): forget the old
-    /// one's delay, and pick the new one from [`MIN_SAMPLES`] frames from
-    /// [`TOOK_OVER_SAMPLE_FROM_NS`] in, rather than after [`SETTLE_NS`].
+    /// one's delay, and pick the new one from `MIN_SAMPLES` frames from
+    /// `TOOK_OVER_SAMPLE_FROM_NS` in, without waiting for [`SETTLE_NS`].
     /// The receiver kept its clock estimate of the sender across the move,
     /// so there is little to settle, and the picture is frozen until the
     /// delay is picked.
@@ -526,7 +527,25 @@ mod tests {
         assert_eq!(display_tick(1_000 * MS - T, ticks, None), 1_000 * MS - T);
         // No video: at the due time.
         assert_eq!(display_tick(50 * MS, None, None), 50 * MS);
-        assert_eq!(release_for(1_000 * MS, ticks), 996 * MS);
+        assert_eq!(release_for(1_000 * MS, ticks), 992 * MS);
+    }
+
+    #[test]
+    fn ready_frames_have_time_for_a_late_wake_without_raising_the_delay() {
+        let tick = 1_000 * MS;
+        let release = release_for(tick, Some((tick - T, T)));
+        // On macOS the pacer sometimes woke 6 ms late. Even allowing
+        // another millisecond for OBS to copy the frame, it should make
+        // its tick, without moving that tick or its sound any later.
+        assert!(release + 7 * MS < tick);
+        assert_eq!(pick_delay(4 * MS, T), 20 * MS);
+        for fps in [24, 30, 60, 120, 144, 240] {
+            let interval = 1_000 * MS / fps;
+            let at = release_for(tick, Some((tick - interval, interval)));
+            assert!((tick - interval / 2..tick).contains(&at));
+            assert!(tick - at <= 8 * MS);
+        }
+        assert_eq!(release_for(tick, None), tick - 4 * MS);
     }
 
     #[test]
