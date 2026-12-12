@@ -4299,8 +4299,8 @@ unsafe fn run_smoke(
 
     /// A picture source set to delay a microphone and a camera: once its
     /// connection picks a delay, the microphone's Sync Offset gains it on
-    /// top of the user's own and the camera gets a Teleport RS Delay filter
-    /// of it; deleting the source takes both back, keeping what the user
+    /// top of the user's own and the camera gets the nearest render delay.
+    /// Deleting the source takes both back, keeping what the user
     /// changed meanwhile. Stand-ins: an audio-track source as the
     /// microphone, a picture source as the camera. Needs OBS's obs-filters
     /// module and video.
@@ -4357,6 +4357,10 @@ unsafe fn run_smoke(
                 func(lib, b"obs_source_remove")?,
             )
         };
+        // SAFETY: signatures from obs.h.
+        let get_id: GetString = unsafe { func(lib, b"obs_source_get_id")? };
+        let frame_interval: unsafe extern "C" fn() -> u64 =
+            unsafe { func(lib, b"obs_get_frame_interval_ns")? };
         let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("no NUL");
         let (binary_c, data_c) = (cstr(&binary), cstr(&bundle.join("Resources")));
         let mut module = std::ptr::null_mut();
@@ -4450,29 +4454,31 @@ unsafe fn run_smoke(
         };
         // SAFETY (all reads below): the sources live until released at the
         // end; a filter reference is released right after use.
-        let camera_delay = || unsafe {
-            let filter = filter_by_name(camera, filter_name.as_ptr());
+        let camera_delay = |name: &CStr| unsafe {
+            let filter = filter_by_name(camera, name.as_ptr());
             if filter.is_null() {
                 return None;
             }
             let settings = (api.source_settings)(filter);
             let ms = (api.data_get_int)(settings, c"delay_ms".as_ptr());
+            let kind = CStr::from_ptr(get_id(filter)).to_owned();
             (api.data_release)(settings);
             (api.source_release)(filter);
-            Some(ms)
+            Some((kind, ms))
         };
         let added = || unsafe { get_offset(mic) } - USER_OFFSET;
         let start = Instant::now();
         let interval = Duration::from_nanos(16_666_667);
         let mut i = 0u32;
-        while start.elapsed() < Duration::from_secs(8) && (added() == 0 || camera_delay().is_none())
+        while start.elapsed() < Duration::from_secs(8)
+            && (added() == 0 || camera_delay(filter_name).is_none())
         {
             std::thread::sleep((start + interval * i).saturating_duration_since(Instant::now()));
             sender.push_video(&frame, engine::clock::now(), &color);
             i += 1;
         }
         let picked = added();
-        let filter = camera_delay();
+        let filter = camera_delay(filter_name);
         // The user nudges the microphone, then deletes the picture source.
         // SAFETY: as above.
         unsafe {
@@ -4480,8 +4486,109 @@ unsafe fn run_smoke(
             remove(picture);
         }
         let after = unsafe { get_offset(mic) };
-        let filter_after = camera_delay();
+        let filter_after = camera_delay(filter_name);
         drop(sender);
+        // A 1.4 scene opens before a sender connects. The user had added
+        // 15 ms to our 45 ms filter and turned it off. Migrate it, rename
+        // it, save and reopen. A second edit crosses a frame boundary
+        // before switching to the camera as the mic. A same-name
+        // filter added by the user must survive the swap and removal.
+        // SAFETY: the functions match obs.h. The camera, mic and each
+        // returned reference stay live until the corresponding release.
+        let migration = unsafe {
+            let save: Release = func(lib, b"obs_source_save")?;
+            let rename: unsafe extern "C" fn(*mut c_void, *const c_char) =
+                func(lib, b"obs_source_set_name")?;
+            let enabled: unsafe extern "C" fn(*mut c_void) -> bool =
+                func(lib, b"obs_source_enabled")?;
+            let count: unsafe extern "C" fn(*mut c_void) -> usize =
+                func(lib, b"obs_source_filter_count")?;
+            let add = |kind: &CStr, ms| {
+                let settings = (api.data_create)();
+                (api.data_set_int)(settings, c"delay_ms".as_ptr(), ms);
+                let filter = (api.create_private)(kind.as_ptr(), filter_name.as_ptr(), settings);
+                (api.data_release)(settings);
+                (api.filter_add)(camera, filter);
+                filter
+            };
+            let load = |settings| {
+                (api.create_private)(
+                    c"obs-teleport-rs-source".as_ptr(),
+                    c"saved lineup".as_ptr(),
+                    settings,
+                )
+            };
+            let reopen = |source, microphone| {
+                save(source);
+                let settings = (api.source_settings)(source);
+                (api.source_release)(source);
+                (api.data_set_string)(settings, c"sync-mic".as_ptr(), get_uuid(microphone));
+                let next = load(settings);
+                (api.data_release)(settings);
+                next
+            };
+
+            let legacy = add(c"async_delay_filter", 60);
+            (api.set_enabled)(legacy, false);
+            let settings = (api.data_create)();
+            (api.data_set_string)(settings, c"sync-mic".as_ptr(), get_uuid(mic));
+            (api.data_set_string)(settings, c"sync-camera".as_ptr(), get_uuid(camera));
+            (api.data_set_string)(settings, c"sync-camera-added-to".as_ptr(), get_uuid(camera));
+            (api.data_set_int)(settings, c"sync-camera-added-ms".as_ptr(), 45);
+            let saved = load(settings);
+            (api.data_release)(settings);
+            let migrated = filter_by_name(camera, filter_name.as_ptr());
+            let migrated_ok = !migrated.is_null()
+                && !enabled(migrated)
+                && (api.filter_parent)(legacy).is_null()
+                && count(camera) == 1
+                && camera_delay(filter_name) == Some((c"gpu_delay".to_owned(), 84));
+            (api.source_release)(legacy);
+            let renamed = c"Face timing";
+            if !migrated.is_null() {
+                rename(migrated, renamed.as_ptr());
+                (api.source_release)(migrated);
+            }
+            let personal = add(c"gpu_delay", 125);
+            let adjust = |ms| {
+                let filter = filter_by_name(camera, renamed.as_ptr());
+                if !filter.is_null() {
+                    let settings = (api.data_create)();
+                    (api.data_set_int)(settings, c"delay_ms".as_ptr(), ms);
+                    (api.source_update)(filter, settings);
+                    (api.data_release)(settings);
+                    (api.source_release)(filter);
+                }
+            };
+            let saved = reopen(saved, mic);
+            let stable =
+                count(camera) == 2 && camera_delay(renamed) == Some((c"gpu_delay".to_owned(), 84));
+            adjust(83); // Three frames at 60 fps.
+            let saved = reopen(saved, mic);
+            let adjusted = camera_delay(renamed) == Some((c"gpu_delay".to_owned(), 83));
+            let saved = reopen(saved, camera);
+            let camera_audio_ok = get_offset(camera) == 0
+                && count(camera) == 2
+                && camera_delay(renamed) == Some((c"async_delay_filter".to_owned(), 50));
+            // A long user adjustment must stay representable with a separate mic.
+            adjust(700);
+            let saved = reopen(saved, mic);
+            let long_ok = camera_delay(renamed) == Some((c"async_delay_filter".to_owned(), 700));
+            remove(saved);
+            (api.source_release)(saved);
+            let cleanup = count(camera) == 1
+                && (api.filter_parent)(personal) == camera
+                && camera_delay(filter_name) == Some((c"gpu_delay".to_owned(), 125));
+            (api.source_release)(personal);
+            [
+                migrated_ok,
+                stable,
+                adjusted,
+                camera_audio_ok,
+                long_ok,
+                cleanup,
+            ]
+        };
         // SAFETY: as above; nothing uses them after.
         unsafe {
             (api.source_release)(picture);
@@ -4495,9 +4602,16 @@ unsafe fn run_smoke(
                 ms(picked)
             ));
         }
-        if filter != Some(picked / 1_000_000) {
+        // OBS's Render Delay shows the oldest texture after writing the new
+        // one. At 60 fps a 45 ms target needs four textures (three ticks).
+        let tick = unsafe { frame_interval() } as i64;
+        let Some((kind, setting)) = filter else {
+            return Err(format!("{NAME}: no filter on the camera"));
+        };
+        let actual = (setting * 1_000_000 / tick - 1).max(0) * tick;
+        if kind.as_c_str() != c"gpu_delay" || (actual - picked).abs() * 2 > tick {
             return Err(format!(
-                "{NAME}: the camera's filter delays {filter:?} ms, the microphone {} ms",
+                "{NAME}: expected Render Delay within half a frame of {} ms, got {kind:?} set to {setting} ms",
                 ms(picked)
             ));
         }
@@ -4513,9 +4627,15 @@ unsafe fn run_smoke(
                 }
             ));
         }
+        if migration != [true; 6] {
+            return Err(format!(
+                "{NAME}: legacy migration, reload, slider edit, camera audio, long delay, cleanup: {migration:?}"
+            ));
+        }
         Ok(format!(
-            "{NAME}: delay {} ms added to a 40 ms Sync Offset and set on the camera's filter; deleting the source left the user's 50 ms and removed the filter",
-            ms(picked)
+            "{NAME}: {} ms added to a 40 ms Sync Offset, Render Delay {:.1} ms (setting {setting} ms), legacy migration, reload, slider edit, camera audio, long delay and cleanup passed",
+            ms(picked),
+            ms(actual)
         ))
     }
 

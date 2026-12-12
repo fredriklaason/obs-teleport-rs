@@ -94,6 +94,8 @@ pub struct Receiver<K: Kind> {
     /// Keep [`MONITOR_ONLY`] in step with the source's audio settings, and
     /// take back what [`Lineup`] added when the user deletes the source.
     _signals: Vec<SourceSignal>,
+    /// Render Delay is quantized to OBS's current output frame interval.
+    _video_reset: Option<obs::GlobalSignal>,
     kind: PhantomData<K>,
 }
 
@@ -783,18 +785,23 @@ impl<K: Kind> InputSource for Receiver<K> {
         } else {
             Lineup::default()
         };
-        if K::VIDEO {
-            let sync = sync.clone();
+        let video_reset = if K::VIDEO {
+            let on_remove = sync.clone();
             signals.extend(SourceSignal::connect(source, c"remove", move |_| {
-                sync.removed();
+                on_remove.removed();
             }));
-        }
+            let on_reset = sync.clone();
+            obs::GlobalSignal::connect(c"video_reset", move || on_reset.queue())
+        } else {
+            None
+        };
         let receiver = Receiver {
             lifecycle: Lifecycle::new(),
             sink: Arc::new(Sink::new(source, K::VIDEO, sync)),
             id,
             running: Arc::new(Mutex::new(None)),
             _signals: signals,
+            _video_reset: video_reset,
             kind: PhantomData,
         };
         lock(&SINKS).push(receiver.sink.clone());

@@ -80,6 +80,12 @@ impl SourceRef {
         unsafe { sys::obs_source_get_output_flags(self.as_ptr()) }
     }
 
+    /// Set a filter's eye icon, for example when replacing a disabled filter.
+    pub fn set_enabled(self, enabled: bool) {
+        // SAFETY: the source is valid (type docs).
+        unsafe { sys::obs_source_set_enabled(self.as_ptr(), enabled) };
+    }
+
     /// Audio Sync Offset in nanoseconds: positive plays its audio later.
     pub fn sync_offset(self) -> i64 {
         // SAFETY: the source is valid (type docs).
@@ -166,6 +172,10 @@ impl SourceHandle {
         let raw = unsafe {
             sys::obs_source_create(id.as_ptr(), name.as_ptr(), settings, std::ptr::null_mut())
         };
-        NonNull::new(raw).map(SourceHandle::from_owned)
+        // OBS can return a placeholder even for a missing type or failed
+        // create callback. Never replace a working filter with one of those.
+        let source = SourceHandle::from_owned(NonNull::new(raw)?);
+        // SAFETY: the handle owns the freshly created OBS object.
+        (!unsafe { sys::obs_obj_invalid(raw.cast()) }).then_some(source)
     }
 }

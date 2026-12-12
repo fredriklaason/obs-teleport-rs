@@ -168,10 +168,20 @@ source).
 
 - The microphone delay adds to the Sync Offset you set in Edit → Advanced
   Audio Properties.
-- The camera gets a Video Delay (Async) filter named Teleport RS Delay.
+- The camera gets a filter named **Teleport RS Delay**. With a separate
+  microphone, this is a **Render Delay** effect filter. A jump in the
+  webcam's timestamps won't empty its queue. OBS delays the picture by
+  whole frames, so Teleport RS picks the nearest frame and shows the
+  resulting delay under **Sync**. At 60 fps a 45 ms target gives 50 ms
+  of delay, even though the filter's slider reads 67 ms.
+- If you use the camera's own audio, select that camera for both devices.
+  Teleport RS uses **Video Delay (Async)** and leaves its Sync Offset alone.
+  It also uses this filter for an audio-capable camera with no separate
+  microphone selected and for delays beyond Render Delay's range.
 
-Both get the same delay, so any adjustment you made to line up your
-microphone and camera stays in place.
+When you open an older scene collection, Teleport RS switches its own
+filter automatically and keeps your timing adjustments. Leave any extra
+Render Delay filters off unless you want their delay added too.
 The delay counts from the moment the gaming PC's OBS rendered the frame.
 If the voice still leads, add a frame or so for the game's capture and
 the monitor to the microphone's Sync Offset and to the filter. Deleting

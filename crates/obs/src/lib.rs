@@ -9,6 +9,7 @@
 //!   pointer OBS hands us.
 
 mod data;
+mod delay;
 mod encoder;
 mod filter;
 mod frame;
@@ -28,6 +29,7 @@ mod view;
 use std::ffi::{CStr, CString, c_char};
 
 pub use data::{Data, DataRef};
+pub use delay::RenderDelay;
 pub use encoder::{
     EncodedOutput, EncoderHandle, EncoderType, Packet, RawAudioTap, main_video_trc,
     register_encoded_output, video_encoder_types,
@@ -72,14 +74,16 @@ pub fn os_gettime_ns() -> u64 {
 /// (`obs_get_frame_interval_ns`). Ticks fall on that grid; a tick OBS is too
 /// slow for is skipped, not moved. `None` while OBS has no video.
 pub fn render_ticks() -> Option<(u64, u64)> {
-    // SAFETY: no preconditions; both read fields of OBS's video core.
-    let (last, interval) = unsafe {
-        (
-            sys::obs_get_video_frame_time(),
-            sys::obs_get_frame_interval_ns(),
-        )
-    };
+    // SAFETY: no preconditions; reads a field of OBS's video core.
+    let last = unsafe { sys::obs_get_video_frame_time() };
+    let interval = frame_interval_ns();
     (last != 0 && interval != 0).then_some((last, interval))
+}
+
+/// The main render interval, also available on video reset before the first tick.
+pub fn frame_interval_ns() -> u64 {
+    // SAFETY: libobs is running. Zero until video is configured.
+    unsafe { sys::obs_get_frame_interval_ns() }
 }
 
 /// `s` as a C string for OBS, dropping interior NULs.

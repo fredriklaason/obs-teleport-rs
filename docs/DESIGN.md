@@ -610,13 +610,24 @@ out darker on the receiver.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A
   picture source can be told one microphone and one camera of its OBS,
   picked from lists of capture-device source types only (a source picked
-  before stays listed):
-  each picked delay is added to the microphone's Sync Offset and set on a
-  Video Delay (Async) filter named "Teleport RS Delay" on the camera. Only
-  the amount it added is ever changed (the source saves it with its
-  settings), so the user's own offset and any delay they add to the
-  filter are kept, and microphone and camera keep their relation. The
-  changes run as OBS UI tasks; removing the source takes them back.
+  before stays listed). It adds the picked delay to the microphone's
+  Sync Offset. For a separate mic or a video-only camera, it uses OBS's
+  Render Delay on the camera. Video Delay (Async) flushes on a backwards
+  camera timestamp, which can freeze the picture while its buffer refills.
+  Render Delay stores one texture more than the number of frames delayed.
+  Round to the nearest render tick, include that extra texture and round
+  the slider up to whole ms. Recalculate on OBS video reset. If the setting
+  would exceed 500 ms, Render Delay is unavailable, or the camera carries
+  the audio, use Video Delay (Async). A shared camera and mic gets no
+  additional Sync Offset.
+
+  The receiver saves its own contributions, the difference between the
+  camera's requested delay and the slider, and its filter UUID. That keeps
+  manual adjustments separate from frame rounding. Filter changes run on
+  the OBS UI thread. On load, even before a connection, an owned filter
+  can switch types while keeping its name and enabled state. The new
+  filter must be attached before the old one is removed. Removing the
+  receiver takes back its mic offset and removes only its own filter.
 - **Latency readout.** At the decoder’s handoff to the receiver sink,
   `latency = now - (capture_ts + offset)`. Playback delay and OBS compositing
   are excluded. The stages include sender queue + encode, network + receive
