@@ -2557,7 +2557,8 @@ unsafe fn run_smoke(
     /// (engine), push → the render tick that shows the frame and push → its
     /// sound in OBS's mix (receiving OBS), how far the picture trails its
     /// sound, and tick → raw output (sending OBS).
-    /// Informational: fails only if OBS shows nothing.
+    /// A separate 360p60 run checks the audio mix after a buffering
+    /// change, keeping the video workload low on software renderers.
     ///
     /// # Safety
     /// libobs is running with the plugin loaded; runs after
@@ -2639,14 +2640,14 @@ unsafe fn run_smoke(
         // and OBS's render ticks compare directly.
         engine::clock::set(obs_now);
 
-        /// (now, frame timestamp, centre luma) per output frame.
+        /// (now, frame timestamp, luma inside both frame sizes) per output frame.
         type Shown = Mutex<Vec<(u64, u64, u8)>>;
         unsafe extern "C" fn on_frame(param: *mut c_void, frame: *mut VideoData) {
             // SAFETY: libobs passes a valid NV12 1920×1080 frame; `param` is
             // the `Shown` registered below, alive until removed.
             unsafe {
                 let frame = &*frame;
-                let y = *frame.data[0].add(540 * frame.linesize[0] as usize + 960);
+                let y = *frame.data[0].add(180 * frame.linesize[0] as usize + 320);
                 let shown = &*(param as *const Shown);
                 shown.lock().unwrap().push((obs_now(), frame.timestamp, y));
             }
@@ -2701,7 +2702,7 @@ unsafe fn run_smoke(
         struct Handoffs(Mutex<Vec<(u64, u8)>>);
         impl FrameSink for Handoffs {
             fn video(&self, frame: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
-                let y = frame.planes()[0].data[frame.planes()[0].linesize * 540 + 960];
+                let y = frame.planes()[0].data[frame.planes()[0].linesize * 180 + 320];
                 self.0.lock().unwrap().push((engine::clock::now(), y));
             }
             fn audio(&self, _: &AudioFrame<'_>) {}
@@ -2946,6 +2947,14 @@ unsafe fn run_smoke(
         ];
         let mut recovery_failure = None;
         for (unbuffered, map_after, buffer_frames) in runs {
+            // Keep the 1080p latency runs unchanged. The recovery test
+            // needs the picture delay below the 100 ms audio step, even
+            // with two decoders and software rendering on a CI runner.
+            let (w, h) = if buffer_frames > 0 {
+                (640, 360)
+            } else {
+                (w, h)
+            };
             let log_from = obslog::len();
             let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
             let sender = Sender::start(

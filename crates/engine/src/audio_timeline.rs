@@ -202,9 +202,16 @@ impl Lead {
     /// OBS mixing `lag` behind now (the end of the window it mixed last, as
     /// it finished it, against the time then). All in ns on OBS's clock.
     pub fn pick(&mut self, now: u64, timestamp: u64, lag: u64) -> u64 {
-        let wants = (i128::from(now) - i128::from(timestamp) - i128::from(lag)
+        self.update(now, Self::needed(now, timestamp, lag))
+    }
+
+    fn needed(now: u64, timestamp: u64, lag: u64) -> u64 {
+        (i128::from(now) - i128::from(timestamp) - i128::from(lag)
             + i128::from(LEAD_MARGIN_NS + LEAD_CUSHION_NS))
-        .clamp(0, i128::from(u64::MAX)) as u64;
+        .clamp(0, i128::from(u64::MAX)) as u64
+    }
+
+    fn update(&mut self, now: u64, wants: u64) -> u64 {
         let Some(from) = self.span_from else {
             self.span_from = Some(now);
             self.span_most = wants;
@@ -249,17 +256,23 @@ pub struct Playout {
     timeline: AudioTimeline,
     lead: Lead,
     delay: Option<u64>,
-    /// Arrival times of the first and last rejected packets in a run.
-    skipped_span: Option<(u64, u64)>,
-    skipped: u64,
+    misses: Option<Misses>,
+}
+
+/// Missed deadlines close together can leave only fragments audible,
+/// even when an occasional packet makes it through.
+struct Misses {
+    first: u64,
+    last: u64,
+    count: u64,
+    peak: u64,
 }
 
 impl Playout {
     pub fn reset_connection(&mut self) {
         self.lead.reset();
         self.delay = None;
-        self.skipped_span = None;
-        self.skipped = 0;
+        self.misses = None;
     }
 
     /// Audio delay from capture, when adapting to late audio.
@@ -267,9 +280,9 @@ impl Playout {
         self.lead.current()
     }
 
-    /// Consecutive packets left out at the mixer.
+    /// Packets left out in the current run of missed deadlines.
     pub fn skipped(&self) -> u64 {
-        self.skipped
+        self.misses.as_ref().map_or(0, |m| m.count)
     }
 
     /// Returns the timestamp and sample adjustment to hand OBS together.
@@ -291,20 +304,8 @@ impl Playout {
             self.reset_connection();
             self.delay = Some(delay);
         }
-        // Time with no packets says nothing about the sender's buffering.
-        // In particular, don't play a second burst of stale audio as live.
-        let start = self
-            .skipped_span
-            .filter(|&(_, last)| clock.now.saturating_sub(last) < RECOVER_NS)
-            .map_or(clock.now, |(start, _)| start);
-        let starved = delay > 0 && clock.now.saturating_sub(start) >= RECOVER_NS;
-        if starved {
-            // A second increase can also starve a source already using a
-            // lead. Pick again without waiting for the normal drift filter.
-            self.lead.reset();
-        }
         let mut stamp = capture.saturating_add(delay);
-        if delay == 0 || self.lead.current().is_some() || starved {
+        if delay == 0 || self.lead.current().is_some() {
             let needed = self.lead.pick(clock.now, capture, clock.lag);
             if delay > 0 && needed <= delay {
                 self.lead.reset();
@@ -312,14 +313,45 @@ impl Playout {
                 stamp = capture.saturating_add(needed);
             }
         }
-        let Some(step) = self.timeline.adjust(stamp, frames, rate, clock.mixed) else {
-            self.skipped_span = Some((start, clock.now));
-            self.skipped += 1;
+        // A brief run of good packets need not mean recovery. Wait for
+        // 200 ms without a miss before forgetting the previous ones.
+        if self
+            .misses
+            .as_ref()
+            .is_some_and(|m| clock.now.saturating_sub(m.last) >= RECOVER_NS)
+        {
+            self.misses = None;
+        }
+        if let Some(step) = self.timeline.adjust(stamp, frames, rate, clock.mixed) {
+            return Some((stamp, step));
+        }
+        if delay == 0 {
             return None;
-        };
-        self.skipped_span = None;
-        self.skipped = 0;
-        Some((stamp, step))
+        }
+        let misses = self.misses.get_or_insert(Misses {
+            first: clock.now,
+            last: clock.now,
+            count: 0,
+            peak: 0,
+        });
+        misses.last = clock.now;
+        misses.peak = misses.peak.max(Lead::needed(clock.now, capture, clock.lag));
+        if clock.now.saturating_sub(misses.first) < RECOVER_NS {
+            misses.count += 1;
+            return None;
+        }
+        // Cover the late packets in the burst, even if this one arrived
+        // sooner. Never reduce a lead in response to a missed deadline.
+        let peak = misses.peak;
+        self.misses = None;
+        if peak <= stamp.saturating_sub(capture) {
+            return None;
+        }
+        self.lead.reset();
+        let stamp = capture.saturating_add(self.lead.update(clock.now, peak));
+        self.timeline
+            .adjust(stamp, frames, rate, clock.mixed)
+            .map(|step| (stamp, step))
     }
 }
 
@@ -708,6 +740,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn buffered_sound_recovers_when_some_packets_still_make_the_mix() {
+        // Delay now just covers the sender's buffering. Every 150 ms
+        // four packets arrive together, then regular delivery resumes.
+        for phase in [0, 7_000_000, 20_000_000] {
+            let mut playout = Playout::default();
+            let mut heard = 0;
+            for i in 0..360u64 {
+                let capture = 10_000_000_000 + i * 1_000_000_000 / 60;
+                let late = 55_000_000u64.saturating_sub((i % 9) * 1_000_000_000 / 60);
+                let now = capture + late + if i < 120 { 165_000_000 } else { 265_000_000 };
+                let clock = mix_clock(now, 0, phase);
+                let packet = playout.schedule(capture, 800, RATE, 265_000_000, clock);
+                if i >= 240 && packet.is_some() {
+                    heard += 1;
+                }
+            }
+            assert_eq!(heard, 120, "phase {phase}");
         }
     }
 
