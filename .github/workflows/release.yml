@@ -122,6 +122,10 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a cargo xtask smoke --bundle "$PLUGIN_BUNDLE"
+          elif [ "$RUNNER_OS" = macOS ]; then
+            # This runner also encodes 60 fps and decodes a second copy
+            # in xtask. Use the same optimizations as a real sender.
+            cargo run --release -p xtask -- smoke --bundle "$PLUGIN_BUNDLE"
           else
             cargo xtask smoke --bundle "$PLUGIN_BUNDLE"
           fi

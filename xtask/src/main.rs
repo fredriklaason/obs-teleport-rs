@@ -2935,15 +2935,15 @@ unsafe fn run_smoke(
 
         let mut lines = Vec::new();
         // Unbuffered first: OBS's audio mix keeps state from one source to
-        // the next, and a delayed source before it shifts its sound. After
-        // the readback runs, simulate OBS adding 100 ms of audio buffering
-        // on the sender mid-stream.
+        // the next, and a delayed source before it shifts its sound. Test
+        // the sender's 100 ms buffering step before the readback runs,
+        // which can select a full second of delay on software renderers.
         let runs: [(bool, Option<u64>, usize); 5] = [
             (true, None, 0),
+            (false, None, 6),
             (false, None, 0),
             (false, Some(0), 0),
             (false, Some(5_000_000), 0),
-            (false, None, 6),
         ];
         let mut recovery_failure = None;
         for (unbuffered, map_after, buffer_frames) in runs {
@@ -3198,7 +3198,11 @@ unsafe fn run_smoke(
                     "  sender added 100 ms audio buffering: {before}/60 tones heard before, {after}/60 in the last second, receiver added buffering: {buffered}"
                 );
                 if before < 50 || after < 50 || buffered {
-                    recovery_failure = Some(report.clone());
+                    recovery_failure = Some(format!(
+                        "{report}, {shown_count}/{FRAMES} frames shown, {} audio level changes, {lagged} lagged frames, average render {:.1} ms",
+                        heard.lock().unwrap().1.len(),
+                        frame_time as f64 / 1e6,
+                    ));
                 }
                 lines.push(report);
                 continue;
