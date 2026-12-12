@@ -13,6 +13,7 @@ use crate::bridge;
 
 pub const CODEC: &CStr = c"codec";
 const ENCODER: &CStr = c"encoder";
+const ADAPTIVE_BITRATE: &CStr = c"adaptive-bitrate";
 const BITRATE: &CStr = c"bitrate";
 const KEYFRAME_INTERVAL: &CStr = c"keyframe-interval";
 const JPEG: &str = "jpeg";
@@ -88,9 +89,14 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
     crate::sender::jpeg_properties(props);
     props.add_list(ENCODER, "Encoder");
     props
-        .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 5)
+        .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 1)
         .long_description(
-            "Constant bitrate. 100 Mbps (the default) suits 1080p60 on wired Ethernet; lower it for Wi-Fi.",
+            "Encoder target, or the ceiling with adaptive bitrate. Try 16 Mbps for HEVC on a busy network.",
+        );
+    props
+        .add_bool(ADAPTIVE_BITRATE, "Lower bitrate to avoid drops")
+        .long_description(
+            "Start at up to 16 Mbps and increase toward your setting while the network is clear. A slow video receiver can lower the rate for all receivers. Requires an encoder that supports live bitrate changes.",
         );
 }
 
@@ -105,7 +111,7 @@ pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
 }
 
 /// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
-/// and, under Show Advanced, keyframe interval for HEVC and H.264; under Show Advanced,
+/// and adaptive bitrate, then under Show Advanced, keyframe interval for HEVC and H.264; under Show Advanced,
 /// Faster Frame Capture for JPEG (the program dialog's only).
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
@@ -114,6 +120,7 @@ pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>
         (crate::sender::ADAPTIVE_QUALITY, !encoded),
         (ENCODER, encoded),
         (BITRATE, encoded),
+        (ADAPTIVE_BITRATE, encoded),
         (KEYFRAME_INTERVAL, encoded),
         (crate::program::FAST_CAPTURE, !encoded),
         (
@@ -142,6 +149,7 @@ pub fn defaults(settings: DataRef<'_>) {
     settings.set_default_string(CODEC, JPEG);
     settings.set_default_string(ENCODER, AUTOMATIC);
     settings.set_default_int(BITRATE, DEFAULT_BITRATE_MBPS);
+    settings.set_default_bool(ADAPTIVE_BITRATE, false);
     settings.set_default_string(KEYFRAME_INTERVAL, &DEFAULT_KEYFRAME_SECONDS.to_string());
 }
 
@@ -168,6 +176,7 @@ pub struct Encoding {
     /// Empty for automatic.
     encoder: String,
     bitrate_kbps: i64,
+    adaptive: bool,
     keyframe_seconds: i64,
 }
 
@@ -177,6 +186,7 @@ pub fn encoding(settings: DataRef<'_>) -> Option<Encoding> {
     (codec != Codec::Jpeg).then(|| Encoding {
         codec,
         encoder: settings.string(ENCODER),
+        adaptive: settings.bool(ADAPTIVE_BITRATE),
         bitrate_kbps: settings.int(BITRATE).clamp(1, 1_000) * 1_000,
         keyframe_seconds: keyframe_seconds(settings),
     })
@@ -242,7 +252,6 @@ fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64, keyframe_seconds:
         };
         s.set_string(c"ffmpeg_opts", &format!("usage=ultralowlatency{header}"));
     } else if id.starts_with("obs_qsv11") {
-        s.set_int(c"bitrate", bitrate_kbps.min(i64::from(u16::MAX)));
         s.set_int(c"bframes", 0);
         s.set_string(c"latency", "ultra-low");
         s.set_string(c"target_usage", "TU7");
@@ -253,10 +262,15 @@ fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64, keyframe_seconds:
     settings
 }
 
+pub struct Stream {
+    pub info: VideoInfo,
+    pub rate: Option<engine::sender::Bitrate>,
+}
+
 /// Creates the encoder for `encoding` on `video`, attaches it to the stopped
 /// encoded `output` and initializes it. Returns the stream description, or
 /// `None` (logged) if no encoder could start.
-pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) -> Option<VideoInfo> {
+pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) -> Option<Stream> {
     let Some(id) = pick_encoder(encoding) else {
         obs::log!(
             Level::Error,
@@ -265,12 +279,25 @@ pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) ->
         );
         return None;
     };
-    let settings = encoder_settings(
-        &id,
-        encoding.codec,
-        encoding.bitrate_kbps,
-        encoding.keyframe_seconds,
-    );
+    // QSV's setting is a 16-bit field, including for live updates.
+    let ceiling = if id.starts_with("obs_qsv11") {
+        encoding.bitrate_kbps.min(i64::from(u16::MAX))
+    } else {
+        encoding.bitrate_kbps
+    };
+    let rate = if !encoding.adaptive {
+        None
+    } else if EncoderHandle::supports_bitrate_update(&id) {
+        Some(engine::sender::Bitrate::new(ceiling as u32))
+    } else {
+        obs::log!(
+            Level::Warning,
+            "encoder '{id}' cannot change bitrate while active, using fixed bitrate"
+        );
+        None
+    };
+    let initial = rate.as_ref().map_or(ceiling, |r| i64::from(r.kbps()));
+    let settings = encoder_settings(&id, encoding.codec, initial, encoding.keyframe_seconds);
     let Some(encoder) = EncoderHandle::video(&id, c"Teleport RS", &settings, video) else {
         obs::log!(Level::Error, "could not create encoder '{id}'");
         return None;
@@ -286,18 +313,21 @@ pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) ->
         Level::Info,
         "encoding {:?} with '{id}' at {} kbps, a keyframe every {} s",
         encoding.codec,
-        encoding.bitrate_kbps,
+        initial,
         encoding.keyframe_seconds
     );
-    Some(VideoInfo {
-        width: info.width,
-        height: info.height,
-        color: bridge::color_info(&info.color),
-        transfer: match video.trc() {
-            Trc::Pq => Transfer::Pq,
-            Trc::Hlg => Transfer::Hlg,
-            Trc::Default => Transfer::Sdr,
+    Some(Stream {
+        rate,
+        info: VideoInfo {
+            width: info.width,
+            height: info.height,
+            color: bridge::color_info(&info.color),
+            transfer: match video.trc() {
+                Trc::Pq => Transfer::Pq,
+                Trc::Hlg => Transfer::Hlg,
+                Trc::Default => Transfer::Sdr,
+            },
+            extradata: output.video_extra_data().unwrap_or_default(),
         },
-        extradata: output.video_extra_data().unwrap_or_default(),
     })
 }

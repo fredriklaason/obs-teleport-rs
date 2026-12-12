@@ -176,7 +176,7 @@ impl Parts {
     /// still decoding, gives way to it.
     fn arrived(&mut self, shared: &Shared, timestamp_ns: u64, frame: Canceller) {
         if let Some((before, canceller)) = self.previous.replace((timestamp_ns, frame))
-            && shared.late(before)
+            && shared.late(before, Codec::Jpeg)
             && canceller.cancel()
         {
             shared.dropped_behind(before);

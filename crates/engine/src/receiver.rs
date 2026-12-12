@@ -268,6 +268,11 @@ pub trait FrameSink: Send + Sync + 'static {
             self.video(&view, timestamp_ns, color, transfer);
         }
     }
+    /// Delay already selected by the sink for buffered video. Returning
+    /// zero keeps the usual catch-up rule. This never asks for a wait.
+    fn video_playout_delay_ns(&self) -> u64 {
+        0
+    }
     fn audio(&self, audio: &AudioFrame<'_>);
     /// Stop showing anything: no frame was shown for
     /// [`ReceiverConfig::hold`] after the connection ended. Until then the
@@ -355,9 +360,32 @@ impl Default for Stream {
     }
 }
 
-/// A frame this late is not shown when a newer one is already waiting, so a
-/// receiver that falls behind catches up to live instead of queueing.
+/// Default age at which to skip a frame if a newer one is waiting.
 const LATE_NS: u64 = 50_000_000;
+/// Bound the extra work even when a slow startup picked a very long delay.
+const MAX_PLAYOUT_GRACE_NS: u64 = 100_000_000;
+
+fn skip_age_ns(codec: Codec, delay_ns: u64) -> u64 {
+    match codec {
+        // These pictures are already decoded to keep the reference chain.
+        // Let the pacer use them if their presentation time hasn't passed.
+        Codec::Hevc | Codec::H264 => delay_ns.clamp(LATE_NS, MAX_PLAYOUT_GRACE_NS),
+        _ => LATE_NS,
+    }
+}
+
+#[test]
+fn only_decoded_streams_can_use_their_remaining_playout_time() {
+    let ms = 1_000_000;
+    for codec in [Codec::H264, Codec::Hevc] {
+        assert_eq!(skip_age_ns(codec, 0), 50 * ms);
+        assert_eq!(skip_age_ns(codec, 25 * ms), 50 * ms);
+        assert_eq!(skip_age_ns(codec, 70 * ms), 70 * ms);
+        assert_eq!(skip_age_ns(codec, 900 * ms), 100 * ms);
+    }
+    assert_eq!(skip_age_ns(Codec::Jpeg, 70 * ms), 50 * ms);
+}
+
 /// JPEG frames waiting for the decoder. Each frame is decoded in strips
 /// across the cores (`media::jpeg`), so one decode thread keeps up; more
 /// waiting would only add latency.
@@ -378,12 +406,14 @@ impl Shared {
         self.behind.hit(&self.config.name);
     }
 
-    /// Whether a frame captured at `timestamp_ns` (sender clock) is late
-    /// enough to skip when a newer one waits: the one rule for dropping to
-    /// catch up, for every codec and for frames in parts.
-    fn late(&self, timestamp_ns: u64) -> bool {
-        self.to_local(timestamp_ns)
-            .is_some_and(|capture| clock::now().saturating_sub(capture) > LATE_NS)
+    /// Whether to skip a frame when a newer one is already waiting.
+    fn late(&self, timestamp_ns: u64, codec: Codec) -> bool {
+        self.to_local(timestamp_ns).is_some_and(|capture| {
+            let age = clock::now().saturating_sub(capture);
+            age > LATE_NS
+                && (codec == Codec::Jpeg
+                    || age > skip_age_ns(codec, self.sink.video_playout_delay_ns()))
+        })
     }
 
     /// Whether `job` is [`late`](Self::late) and a newer frame waits in
@@ -392,7 +422,7 @@ impl Shared {
         if job.catch_up || queue.is_empty() {
             return false;
         }
-        let late = self.late(job.timestamp_ns);
+        let late = self.late(job.timestamp_ns, job.codec);
         if late {
             self.dropped_behind(job.timestamp_ns);
         }

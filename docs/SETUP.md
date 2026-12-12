@@ -84,6 +84,7 @@ Video settings appear only on senders that can send video.
 | Codec (whole output only) | Use JPEG for low delay on Ethernet. Try HEVC or H.264 through an OBS hardware encoder to save bandwidth on Wi-Fi. |
 | JPEG Quality or Bitrate | JPEG defaults to quality 90. For HEVC and H.264, set a target bitrate in Mbit/s. |
 | Lower quality to avoid drops (JPEG) | Off by default. When frames back up, quality drops in steps to a minimum of 70 or your setting if lower. It returns to your setting when the network has room. Tools → Teleport RS shows the current quality. |
+| Lower bitrate to avoid drops (HEVC/H.264) | Off by default. Uses the Bitrate setting as a ceiling. Click **Refresh status** to see the current adaptive target while a video receiver is connected. |
 | Keyframe Interval (HEVC/H.264) | Under Show Advanced. The default is 2 s. A shorter interval helps a receiver recover sooner after a stall. |
 | Security | Open is unencrypted and meant for trusted networks. Paired encrypts the connection and requires a code. |
 | Pairing Code | In Paired mode, click Show, then copy the code to your receiver. Keep it off stream. Clearing the field creates a new code and disconnects every receiver. |
@@ -242,6 +243,31 @@ The JPEG 90 measurements use the 1.8.0 codec.
 - **4K60 with JPEG** works best on 2.5 GbE. Even when a scene fits on
   gigabit, other traffic or a more detailed picture can fill the link.
 - For **Wi-Fi, powerline or 100 Mbit/s**, use HEVC or H.264.
+
+### Choosing a bitrate
+
+For a link that is often congested, start with HEVC at **8 Mbps**.
+If the picture stays smooth, try **16 Mbps** for more detail in motion.
+Check a fast camera move and a hard scene cut. Leave room for audio,
+other traffic and large keyframes. A bitrate target is an average and
+cannot guarantee a peak wire rate. See the [local comparison](PERFORMANCE.md).
+
+If the connection is usually fast but sometimes slows down, try **Lower
+bitrate to avoid drops** on the sending PC. Set Bitrate to the highest
+target you want. Teleport RS starts at up to 16 Mbps and increases the
+target after two clear seconds. It can drop to 8 Mbps or your setting if
+lower. All video receivers share the encoder, so one slow video receiver
+can lower the quality for everyone. Audio-only receivers do not affect it.
+A sudden slowdown can still cause a freeze before the sender catches up.
+
+The encoder must support live changes. If it does not, Teleport RS keeps
+the fixed setting and logs a warning. A steady image may use much less
+bandwidth than the target because the sender leaves out encoder padding.
+The receiver needs no update for either change. To return to a fixed target,
+untick the checkbox and click **OK**. Changing this setting restarts the
+sender. Automatic adjustments during streaming do not restart it.
+
+### JPEG quality
 
 Here is how JPEG Quality affects the same game scene over 2.5 GbE
 (p50 / p95, approximate video bandwidth and minimum RGB PSNR).

@@ -75,6 +75,13 @@ unsafe impl Send for EncoderHandle {}
 unsafe impl Sync for EncoderHandle {}
 
 impl EncoderHandle {
+    /// Whether OBS advertises live bitrate changes for this encoder type.
+    pub fn supports_bitrate_update(id: &str) -> bool {
+        let id = cstring(id);
+        // SAFETY: NUL-terminated id. OBS returns zero for unknown types.
+        unsafe { sys::obs_get_encoder_caps(id.as_ptr()) & sys::OBS_ENCODER_CAP_DYN_BITRATE != 0 }
+    }
+
     /// Creates a private video encoder of type `id` encoding `video`.
     /// `None` if the type is unknown or fails to create.
     pub fn video(id: &str, name: &CStr, settings: &Data, video: crate::VideoRef) -> Option<Self> {
@@ -105,6 +112,19 @@ impl Drop for EncoderHandle {
 }
 
 impl OutputRef {
+    /// Request a bitrate change from the encoder attached to this active
+    /// output. Call from its packet callback so the attachment stays live.
+    pub fn update_video_bitrate(self, kbps: u32) {
+        // SAFETY: the active output owns the encoder for the callback.
+        let encoder = unsafe { sys::obs_output_get_video_encoder(self.as_ptr()) };
+        if !encoder.is_null() {
+            let settings = Data::new();
+            settings.view().set_int(c"bitrate", i64::from(kbps));
+            // SAFETY: OBS merges this settings object during the call.
+            unsafe { sys::obs_encoder_update(encoder, settings.as_ptr()) };
+        }
+    }
+
     /// Attaches `encoder` as the output's video encoder (the output takes its
     /// own reference). Ignored by OBS while the output is active.
     pub fn set_video_encoder(self, encoder: &EncoderHandle) {

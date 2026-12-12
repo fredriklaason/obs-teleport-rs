@@ -30,6 +30,14 @@ plugin with `obs_open_module`/`obs_init_module`, checks every source, filter
 and output type, and connects a receiver source to a sender filter on
 localhost. It does not touch your OBS profile or plugin folder.
 
+On macOS, run `cargo xtask smoke --drift --bundle <bundle.plugin>` to
+exercise clock differences and stalls for several minutes. Use the same
+build profile for the test sender on both versions. The report measures
+from each scheduled input timestamp to the OBS render tick and audio mix.
+It also records how far behind schedule the sender got and the longest
+silence inside the test signal. These can expose a missed audio window
+even when all packets arrive and the ten-second medians stay steady.
+
 Follow the [release checklist](RELEASING.md) to prepare a new version.
 
 Building `media` needs a C compiler, CMake and, on x86_64, NASM. The

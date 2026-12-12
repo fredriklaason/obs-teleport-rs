@@ -17,6 +17,10 @@
 //! queue or drops can lower JPEG quality. The sender raises it again
 //! when all video receivers have room for more data.
 
+mod bitrate;
+mod filler;
+pub use bitrate::Bitrate;
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -363,6 +367,7 @@ impl Sender {
             return;
         }
         let mut bytes = Vec::new();
+        let data = filler::picture(shared.config.codec, data);
         if let Err(e) = proto::encode_video(&mut bytes, timestamp_ns, keyframe, false, data, &[]) {
             log::warn!("{}: packet not sent: {e}", shared.context());
             return;
@@ -1272,6 +1277,7 @@ struct Queue {
     items: VecDeque<Item>,
     /// The latest receiver report, also available at fixed quality.
     report: Option<ReceiverReport>,
+    report_at: u64,
     /// Adaptive JPEG samples these under the same lock as the span.
     feedback: governor::Feedback,
     backlog: governor::Backlog,
@@ -1467,6 +1473,7 @@ impl Conn {
     fn reported(&self, report: ReceiverReport, frame_interval_ns: u64, now: u64, adaptive: bool) {
         let mut queue = lock(&self.queue);
         queue.report = Some(report);
+        queue.report_at = now;
         if adaptive && self.video {
             // Only receivers of strips can estimate link capacity.
             let sent = self.parts.then(|| self.sent_bytes.load(Ordering::Relaxed));

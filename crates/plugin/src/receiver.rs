@@ -495,6 +495,10 @@ impl Sink {
 }
 
 impl FrameSink for Sink {
+    fn video_playout_delay_ns(&self) -> u64 {
+        self.delay().unwrap_or(0)
+    }
+
     fn video(
         &self,
         frame: &FrameRef<'_>,
