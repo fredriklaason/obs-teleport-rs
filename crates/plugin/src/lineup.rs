@@ -3,11 +3,10 @@
 //!
 //! The gameplay arrives that delay after capture, while a live microphone
 //! and camera do not, so the voice and face come early. The microphone gets
-//! the delay added to its Sync Offset, the camera a "Video Delay (Async)"
-//! filter of its own. Both get the same amount, so whatever the user tuned
-//! between microphone and camera stays as it was. Only what this source
-//! added is changed later: the rest of the offset, and any delay the user
-//! sets on our filter, are kept.
+//! the delay added to its Sync Offset. For a separate camera we delay
+//! rendered frames, so a jump in camera timestamps cannot flush its queue.
+//! A camera carrying the microphone needs OBS's async filter for A/V sync.
+//! Keep the user's own offset and any adjustment to our filter.
 //!
 //! All changes run on OBS's UI thread ([`obs::queue_ui_task`]), where the
 //! Advanced Audio Properties and Filters windows make theirs.
@@ -15,7 +14,9 @@
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
-use obs::{Data, DataRef, Properties, SourceHandle, SourceInfo, sys};
+use obs::{
+    Data, DataRef, Level, Properties, RenderDelay, SourceHandle, SourceInfo, SourceRef, sys,
+};
 
 use crate::receiver::lock;
 
@@ -25,15 +26,19 @@ pub const CAMERA: &CStr = c"sync-camera";
 /// which microphone (UUID) it is in.
 const MIC_ADDED: &CStr = c"sync-mic-added-ns";
 const MIC_ADDED_TO: &CStr = c"sync-mic-added-to";
-/// The delay this source set on the camera's filter, in ms, and which
-/// camera (UUID) carries the filter.
+/// The logical delay contributed by this source, before frame rounding.
 const CAMERA_ADDED: &CStr = c"sync-camera-added-ms";
 const CAMERA_ADDED_TO: &CStr = c"sync-camera-added-to";
-
+/// Difference between the Render Delay slider and the requested total.
+/// Zero for older scenes. Do not mistake it for a user adjustment on reload.
+const CAMERA_CORRECTION: &CStr = c"sync-camera-correction-ms";
+/// Interpret edits at the FPS that produced the saved slider, even if OBS
+/// now runs at a different FPS. Zero for Video Delay (Async).
+const CAMERA_INTERVAL: &CStr = c"sync-camera-frame-ns";
 const FILTER_UUID: &CStr = c"sync-camera-filter-uuid";
 
-/// OBS's Video Delay (Async) filter and its setting (obs-filters).
-const DELAY_FILTER: &CStr = c"async_delay_filter";
+const ASYNC_DELAY: &CStr = c"async_delay_filter";
+const RENDER_DELAY: &CStr = c"gpu_delay";
 const DELAY_MS: &CStr = c"delay_ms";
 /// The name of the filter this source adds to the camera.
 pub const FILTER_NAME: &str = "Teleport RS Delay";
@@ -43,12 +48,14 @@ struct State {
     /// The chosen microphone and camera (UUIDs; empty for none).
     mic: String,
     camera: String,
-    /// The delay the picture source picked last, in ns. `None` until a
-    /// connection has picked one since OBS started: then nothing changes.
+    /// The last delay picked since OBS started, in ns. Use each saved
+    /// contribution until a connection picks a new one.
     delay: Option<u64>,
     mic_added: i64,
     mic_added_to: String,
     camera_added: i64,
+    camera_correction: i64,
+    camera_interval: u64,
     camera_added_to: String,
     filter_uuid: String,
     /// What the last change did, for the status line.
@@ -71,6 +78,8 @@ impl Lineup {
             state.mic_added = settings.int(MIC_ADDED);
             state.mic_added_to = settings.string(MIC_ADDED_TO);
             state.camera_added = settings.int(CAMERA_ADDED);
+            state.camera_correction = settings.int(CAMERA_CORRECTION);
+            state.camera_interval = settings.int(CAMERA_INTERVAL).max(0) as u64;
             state.camera_added_to = settings.string(CAMERA_ADDED_TO);
             state.filter_uuid = settings.string(FILTER_UUID);
         }
@@ -121,6 +130,8 @@ impl Lineup {
         settings.set_int(MIC_ADDED, state.mic_added);
         settings.set_string(MIC_ADDED_TO, &state.mic_added_to);
         settings.set_int(CAMERA_ADDED, state.camera_added);
+        settings.set_int(CAMERA_CORRECTION, state.camera_correction);
+        settings.set_int(CAMERA_INTERVAL, state.camera_interval as i64);
         settings.set_string(CAMERA_ADDED_TO, &state.camera_added_to);
         settings.set_string(FILTER_UUID, &state.filter_uuid);
     }
@@ -130,7 +141,7 @@ impl Lineup {
         lock(&self.0).note.clone()
     }
 
-    fn queue(&self) {
+    pub fn queue(&self) {
         {
             let state = lock(&self.0);
             // Nothing chosen and nothing to take back.
@@ -205,44 +216,19 @@ impl Lineup {
                 old.source().remove_filter(filter.source());
             }
             state.camera_added = 0;
+            state.camera_correction = 0;
+            state.camera_interval = 0;
             state.camera_added_to.clear();
             state.filter_uuid.clear();
         }
         if let Some(found) = SourceHandle::by_uuid(&camera) {
             let source = found.source();
             let target = camera_target.unwrap_or(state.camera_added);
-            let filter = match owned_filter(source, state) {
-                Some(filter) => {
-                    let current = filter.source().settings().view().int(DELAY_MS);
-                    let wanted = (current - state.camera_added + target).max(0);
-                    if wanted != current {
-                        set_delay(filter.source(), wanted);
-                    }
-                    Some(filter)
-                }
-                None if target > 0 => add_filter(source, target),
-                None => None,
-            };
-            if let Some(filter) = filter {
-                state.filter_uuid = filter.source().uuid();
-                state.camera_added = target;
-                state.camera_added_to = camera.clone();
-                let ms = filter.source().settings().view().int(DELAY_MS);
-                notes.push(format!(
-                    "'{}' shows {ms} ms later: its {} filter.",
-                    source.name(),
-                    filter.source().name()
-                ));
-            } else if state.delay.is_none() {
-                notes.push(format!(
-                    "'{}' is delayed once a connection starts.",
-                    source.name()
-                ));
-            } else if target > 0 {
-                notes.push(format!(
-                    "Could not delay '{}': OBS's Video Delay (Async) filter is missing.",
-                    source.name()
-                ));
+            // DirectShow advertises audio even for webcams used with a
+            // separate microphone. With no separate mic, protect camera audio.
+            let camera_audio = mic.is_empty() && source.output_flags() & sys::OBS_SOURCE_AUDIO != 0;
+            if let Some(note) = state.apply_camera(source, target, camera_audio) {
+                notes.push(note);
             }
         } else if !camera.is_empty() {
             notes.push("The chosen camera is not in this scene collection.".into());
@@ -251,14 +237,94 @@ impl Lineup {
     }
 }
 
-fn set_delay(filter: obs::SourceRef, ms: i64) {
-    let settings = Data::new();
-    settings.view().set_int(DELAY_MS, ms);
-    filter.update(&settings);
+impl State {
+    fn apply_camera(
+        &mut self,
+        camera: SourceRef,
+        target: i64,
+        camera_audio: bool,
+    ) -> Option<String> {
+        let owned = owned_filter(camera, self);
+        let old = owned.as_ref().map(SourceHandle::source);
+        if old.is_none() && target == 0 {
+            return self
+                .delay
+                .is_none()
+                .then(|| format!("'{}' is delayed once a connection starts.", camera.name()));
+        }
+
+        let current = old.map(|filter| filter.settings().view().int(DELAY_MS));
+        let trim = current.map_or(0, |ms| {
+            RenderDelay::requested_ms(ms, self.camera_correction, self.camera_interval)
+                .saturating_sub(self.camera_added)
+        });
+        let requested = target.saturating_add(trim);
+        let wanted = requested.clamp(0, 20_000);
+        let interval = obs::frame_interval_ns();
+        let render = if camera_audio {
+            None
+        } else {
+            RenderDelay::nearest(wanted, interval)
+        };
+        let mut applied = None;
+        if let Some(delay) = render {
+            // Avoid resetting the queue for a different slider value that
+            // would render the same number of frames.
+            let setting = current
+                .filter(|_| old.is_some_and(|f| f.kind().as_bytes() == RENDER_DELAY.to_bytes()))
+                .and_then(|ms| RenderDelay::from_setting(ms, interval))
+                .filter(|d| d.frames == delay.frames)
+                .unwrap_or(delay)
+                .setting_ms;
+            if let Some(filter) = configure_filter(camera, old, RENDER_DELAY, setting) {
+                applied = Some((filter, setting, Some(delay)));
+            } else {
+                obs::log!(
+                    Level::Warning,
+                    "Render Delay unavailable for '{}', trying Video Delay (Async)",
+                    camera.name()
+                );
+            }
+        }
+        let Some((filter, setting, render)) = applied.or_else(|| {
+            configure_filter(camera, old, ASYNC_DELAY, wanted).map(|filter| (filter, wanted, None))
+        }) else {
+            let note = format!(
+                "Could not set the camera delay for '{}'. Check OBS's delay filters.",
+                camera.name()
+            );
+            obs::log!(Level::Warning, "{note}");
+            return Some(note);
+        };
+
+        let filter = filter.source();
+        self.filter_uuid = filter.uuid();
+        self.camera_added = target;
+        self.camera_correction = setting.saturating_sub(requested);
+        self.camera_interval = if render.is_some() { interval } else { 0 };
+        self.camera_added_to = camera.uuid();
+        let timing = match render {
+            Some(delay) => format!(
+                "Render Delay of {:.1} ms ({} {}, setting {setting} ms)",
+                delay.delay_ns as f64 / 1e6,
+                delay.frames,
+                if delay.frames == 1 { "frame" } else { "frames" },
+            ),
+            None => format!("Video Delay (Async) set to {setting} ms"),
+        };
+        let disabled = if filter.enabled() { "" } else { " (disabled)" };
+        let note = format!("'{}' uses {timing}{disabled}.", camera.name());
+        obs::log!(
+            Level::Info,
+            "{note} Target {target} ms, adjustment {trim} ms, filter '{}'.",
+            filter.name()
+        );
+        Some(note)
+    }
 }
 
-fn owned_filter(camera: obs::SourceRef, state: &State) -> Option<SourceHandle> {
-    let filter = if state.filter_uuid.is_empty() {
+fn owned_filter(camera: SourceRef, state: &State) -> Option<SourceHandle> {
+    if state.filter_uuid.is_empty() {
         // Migrate only a saved, positive contribution on this exact camera
         // from releases that did not persist the filter UUID.
         if state.camera_added <= 0 || state.camera_added_to != camera.uuid() {
@@ -268,16 +334,56 @@ fn owned_filter(camera: obs::SourceRef, state: &State) -> Option<SourceHandle> {
         if old.source().settings().view().int(DELAY_MS) < state.camera_added {
             return None;
         }
-        old
-    } else {
-        camera.filter_by_uuid(&state.filter_uuid)?
-    };
-    (filter.source().kind().as_bytes() == DELAY_FILTER.to_bytes()).then_some(filter)
+        // Only the async filter predates UUID tracking. Never adopt a
+        // user's Render Delay just because it has our display name.
+        return (old.source().kind().as_bytes() == ASYNC_DELAY.to_bytes()).then_some(old);
+    }
+    let filter = camera.filter_by_uuid(&state.filter_uuid)?;
+    let kind = filter.source().kind();
+    [ASYNC_DELAY, RENDER_DELAY]
+        .iter()
+        .any(|id| kind.as_bytes() == id.to_bytes())
+        .then_some(filter)
 }
 
-fn add_filter(camera: obs::SourceRef, ms: i64) -> Option<SourceHandle> {
+fn configure_filter(
+    camera: SourceRef,
+    old: Option<SourceRef>,
+    kind: &CStr,
+    ms: i64,
+) -> Option<SourceHandle> {
+    if let Some(filter) = old
+        && filter.kind().as_bytes() == kind.to_bytes()
+    {
+        // Even a no-op OBS update resets both kinds of delay queue.
+        if filter.settings().view().int(DELAY_MS) != ms {
+            let settings = Data::new();
+            settings.view().set_int(DELAY_MS, ms);
+            filter.update(&settings);
+        }
+        return filter.get_ref();
+    }
+
     let settings = Data::new();
     settings.view().set_int(DELAY_MS, ms);
+    let name = old.map_or_else(|| available_name(camera), SourceRef::name);
+    let filter = SourceHandle::create(kind, &name, Some(&settings))?;
+    // Verify attachment before removing a working filter. Keep the
+    // replacement off until the old one is gone, including during load.
+    if old.is_some() {
+        filter.source().set_enabled(false);
+    }
+    camera.add_filter(filter.source());
+    let attached = camera.filter_by_uuid(&filter.source().uuid())?;
+    if let Some(old) = old {
+        let enabled = old.enabled();
+        camera.remove_filter(old);
+        attached.source().set_enabled(enabled);
+    }
+    Some(attached)
+}
+
+fn available_name(camera: SourceRef) -> String {
     let mut name = FILTER_NAME.to_string();
     for suffix in 2.. {
         if camera.filter_by_name(&name).is_none() {
@@ -285,9 +391,7 @@ fn add_filter(camera: obs::SourceRef, ms: i64) -> Option<SourceHandle> {
         }
         name = format!("{FILTER_NAME} {suffix}");
     }
-    let filter = SourceHandle::create(DELAY_FILTER, &name, Some(&settings))?;
-    camera.add_filter(filter.source());
-    camera.filter_by_uuid(&filter.source().uuid())
+    name
 }
 
 /// Source types that capture a microphone: Audio Input Capture on Windows,
@@ -338,7 +442,7 @@ pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
             "Camera",
             CAMERA_KINDS,
             sys::OBS_SOURCE_ASYNC_VIDEO,
-            "Delay your camera to match the incoming video. Teleport RS adds a Video Delay (Async) filter. Choose None to remove it.",
+            "Delay your camera to match the incoming video. Teleport RS uses Render Delay with a separate mic, or Video Delay (Async) for camera audio and long delays. Choose None to remove the filter.",
         ),
     ];
     for (key, label, kinds, flag, help) in lists {

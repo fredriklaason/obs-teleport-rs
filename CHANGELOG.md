@@ -5,6 +5,15 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.1 (2026-12-12)
+
+- With a separate microphone, camera sync now avoids brief freezes caused
+  by jumps in webcam timestamps.
+- Update the streaming PC to apply the fix. Teleport RS switches its camera
+  filter automatically and keeps your timing adjustments.
+
+[Set up camera and microphone sync](https://github.com/fredriklaason/obs-teleport-rs/blob/v1.8.1/docs/SETUP.md#separate-audio-on-the-streaming-pc)
+
 ## 1.8.0 (2026-12-12)
 
 - JPEG at quality 90 keeps more colour detail in HUD text, trees and
