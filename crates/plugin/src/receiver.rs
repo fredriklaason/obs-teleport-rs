@@ -23,7 +23,7 @@ mod status;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
 use crate::{ADVANCED, bridge};
-use engine::audio_timeline::{Lead, Mixed};
+use engine::audio_timeline::{AudioClock, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -314,11 +314,8 @@ struct Sink {
     /// Where OBS plays this source's next audio sample. Never reset: OBS
     /// keeps its own for the source's life, across connections.
     timeline: Mutex<bridge::AudioOutput>,
-    /// How far OBS's mixer has got, for `timeline` and `lead`.
+    /// How far OBS's mixer has got.
     mixer: MixerWatch,
-    /// How far ahead of its timestamp audio with no delay is stamped, so
-    /// OBS has it before it mixes it. Per connection.
-    lead: Mutex<Lead>,
     pacer: Option<Pacer>,
     submitted: Arc<AtomicU64>,
     /// Whether OBS shows a frame of ours: the last one is held while the
@@ -379,16 +376,16 @@ impl MixerWatch {
         }
     }
 
-    /// How far behind now OBS mixes; 0 while the mixer is not known to run.
-    fn lag(&self, now: u64) -> u64 {
-        self.get(now)
-            .map_or(0, |_| self.lag.load(Ordering::Relaxed))
-    }
-
-    fn get(&self, now: u64) -> Option<Mixed> {
+    fn clock(&self, now: u64) -> AudioClock {
         let until = self.until.load(Ordering::Acquire);
         let window = self.window.load(Ordering::Relaxed);
-        (until > 0 && window > 0 && now < until + Self::STALE_NS).then_some(Mixed { until, window })
+        let mixed = (until > 0 && window > 0 && now < until + Self::STALE_NS)
+            .then_some(Mixed { until, window });
+        AudioClock {
+            now,
+            mixed,
+            lag: mixed.map_or(0, |_| self.lag.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -434,7 +431,6 @@ impl Sink {
             timing: Mutex::new(Timing::default()),
             timeline: Mutex::default(),
             mixer: MixerWatch::new(),
-            lead: Mutex::new(Lead::new()),
             pacer: video.then(|| {
                 Pacer::new(SourceOutput {
                     source,
@@ -541,43 +537,22 @@ impl FrameSink for Sink {
 
     fn audio(&self, audio: &AudioFrame<'_>) {
         let now = obs::os_gettime_ns();
-        match self.timed(|timing, basis, interval| timing.audio(now, basis, interval)) {
-            None => {}
-            // Handed over now: OBS holds it until its timestamp. With no
-            // delay it comes after its timestamp, so it is stamped a little
-            // later, or OBS would place it in the past and add audio
-            // buffering to every source.
-            Some(delay) => {
-                let lead = if delay == 0 {
-                    let mut lead = lock(&self.lead);
-                    let before = lead.current();
-                    let picked = lead.pick(now, audio.timestamp_ns, self.mixer.lag(now));
-                    if before != Some(picked) {
-                        obs::log!(
-                            Level::Info,
-                            "'{}' plays its sound {:.1} ms after its timestamp, ahead of OBS's mix",
-                            self.source.name(),
-                            picked as f64 / 1e6
-                        );
-                    }
-                    picked
-                } else {
-                    0
-                };
-                bridge::output_audio(
-                    self.source,
-                    &mut lock(&self.timeline),
-                    self.mixer.get(now),
-                    audio,
-                    audio.timestamp_ns.saturating_add(delay + lead),
-                );
-            }
+        if let Some(delay) =
+            self.timed(|timing, basis, interval| timing.audio(now, basis, interval))
+        {
+            bridge::output_audio(
+                self.source,
+                &mut lock(&self.timeline),
+                self.mixer.clock(now),
+                audio,
+                delay,
+            );
         }
     }
 
     fn clear(&self) {
         lock(&self.timing).reset();
-        lock(&self.lead).reset();
+        lock(&self.timeline).playout.reset_connection();
         self.showing.store(false, Ordering::Relaxed);
         if let Some(pacer) = &self.pacer {
             pacer.clear();
@@ -596,12 +571,11 @@ impl FrameSink for Sink {
             if !sends_video {
                 lock(&self.published).1 = None;
             }
-            let mut timing = lock(&self.timing);
             if failed_over.is_some() {
-                timing.took_over();
+                lock(&self.timing).took_over();
             } else if moved_from.is_none() {
-                timing.reset();
-                lock(&self.lead).reset();
+                lock(&self.timing).reset();
+                lock(&self.timeline).playout.reset_connection();
             }
             // A move to a better path goes on with the same stream from
             // where the path before stopped: the delay picked stays.

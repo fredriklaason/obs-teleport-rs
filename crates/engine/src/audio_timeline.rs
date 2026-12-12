@@ -154,9 +154,9 @@ pub const LEAD_DOWN_NS: u64 = 3_000_000;
 pub const LEAD_UP_SPANS: usize = 2;
 pub const LEAD_DOWN_SPANS: usize = 3;
 
-/// How far ahead of its own timestamp to stamp audio that is handed over
-/// late on purpose (no delay: "Show frames as soon as they arrive", or a
-/// sender with no picture), so that OBS still has it before it mixes it.
+/// How far ahead to stamp audio so OBS has it before mixing. Used for
+/// immediate playback and when the picture delay no longer covers the
+/// sender's audio buffering.
 ///
 /// Such a packet arrives after its timestamp: a sender stamps a packet at
 /// its first sample and sends it after its last. OBS's mixer runs about
@@ -230,6 +230,96 @@ impl Lead {
         }
         self.span_most = self.span_most.max(wants);
         self.lead
+    }
+}
+
+/// Receiver clock and OBS mixer progress at packet delivery, in ns.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioClock {
+    pub now: u64,
+    pub mixed: Option<Mixed>,
+    /// How far behind the clock OBS mixes, excluding scheduling jitter.
+    pub lag: u64,
+}
+
+/// Audio timing for one OBS source. Keep OBS's sample position across
+/// reconnects but learn the sender's buffering afresh on each connection.
+#[derive(Default)]
+pub struct Playout {
+    timeline: AudioTimeline,
+    lead: Lead,
+    delay: Option<u64>,
+    /// Arrival times of the first and last rejected packets in a run.
+    skipped_span: Option<(u64, u64)>,
+    skipped: u64,
+}
+
+impl Playout {
+    pub fn reset_connection(&mut self) {
+        self.lead.reset();
+        self.delay = None;
+        self.skipped_span = None;
+        self.skipped = 0;
+    }
+
+    /// Audio delay from capture, when adapting to late audio.
+    pub fn adaptive_delay(&self) -> Option<u64> {
+        self.lead.current()
+    }
+
+    /// Consecutive packets left out at the mixer.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Returns the timestamp and sample adjustment to hand OBS together.
+    /// A buffered source normally follows the picture exactly. If OBS on
+    /// the sender adds buffering, every subsequent packet can miss that
+    /// deadline. After 200 ms of rejected arrivals, use the same headroom
+    /// as immediate playback, keeping the picture delay as a floor. Measure
+    /// elapsed receiver time so a backlog delivered in a burst doesn't count.
+    pub fn schedule(
+        &mut self,
+        capture: u64,
+        frames: u32,
+        rate: u32,
+        delay: u64,
+        clock: AudioClock,
+    ) -> Option<(u64, i32)> {
+        const RECOVER_NS: u64 = 200_000_000;
+        if self.delay != Some(delay) {
+            self.reset_connection();
+            self.delay = Some(delay);
+        }
+        // Time with no packets says nothing about the sender's buffering.
+        // In particular, don't play a second burst of stale audio as live.
+        let start = self
+            .skipped_span
+            .filter(|&(_, last)| clock.now.saturating_sub(last) < RECOVER_NS)
+            .map_or(clock.now, |(start, _)| start);
+        let starved = delay > 0 && clock.now.saturating_sub(start) >= RECOVER_NS;
+        if starved {
+            // A second increase can also starve a source already using a
+            // lead. Pick again without waiting for the normal drift filter.
+            self.lead.reset();
+        }
+        let mut stamp = capture.saturating_add(delay);
+        if delay == 0 || self.lead.current().is_some() || starved {
+            let needed = self.lead.pick(clock.now, capture, clock.lag);
+            if delay > 0 && needed <= delay {
+                self.lead.reset();
+            } else {
+                stamp = capture.saturating_add(needed);
+            }
+        }
+        let Some(step) = self.timeline.adjust(stamp, frames, rate, clock.mixed) else {
+            self.skipped_span = Some((start, clock.now));
+            self.skipped += 1;
+            return None;
+        };
+        self.skipped_span = None;
+        self.skipped = 0;
+        Some((stamp, step))
     }
 }
 
@@ -477,7 +567,7 @@ mod tests {
         let t0 = 10_000_000_000u64;
         let packet_ns = f64::from(FRAMES) * 1e9 / f64::from(RATE) / (1.0 + ppm * 1e-6);
         let window = |k: u64| t0 - 5_000_000 + k * 1024 * 1_000_000_000 / u64::from(RATE);
-        let mut timeline = AudioTimeline::new();
+        let mut playout = Playout::default();
         let mut mixer = Mixer::default();
         let (mut packet, mut k, mut worst) = (0u64, 1u64, 0.0f64);
         let mut mixed_until = window(0);
@@ -508,10 +598,22 @@ mod tests {
                 until: mixed_until,
                 window: window(1) - window(0),
             });
-            let Some(step) = timeline.adjust(timestamp, FRAMES, RATE, mixed) else {
+            let clock = AudioClock {
+                now: arrives as u64,
+                mixed,
+                lag: 500_000,
+            };
+            const DELAY: u64 = 40_000_000;
+            let Some((stamp, step)) =
+                playout.schedule(timestamp - DELAY, FRAMES, RATE, DELAY, clock)
+            else {
                 packet += 1;
                 continue;
             };
+            assert_eq!(
+                stamp, timestamp,
+                "a transient stall changed the audio delay"
+            );
             let out = FRAMES.saturating_add_signed(step);
             let spacing = f64::from(FRAMES) / f64::from(out) * 1e9 / f64::from(RATE);
             mixer.output(
@@ -559,6 +661,119 @@ mod tests {
     fn audio_that_arrives_in_time_counts_no_window() {
         let worst = mixed_run(100.0, 600.0, &[], true, 2.0);
         assert!(worst < 0.6 * MS, "{:.3} ms", worst / MS);
+    }
+
+    /// One 1024-sample OBS mix at 48 kHz, observed `phase` ns after its
+    /// callback with `lag` ns of buffering on the receiving PC.
+    fn mix_clock(now: u64, lag: u64, phase: u64) -> AudioClock {
+        AudioClock {
+            now,
+            mixed: Some(Mixed {
+                until: now - lag - phase,
+                window: 21_333_333,
+            }),
+            lag,
+        }
+    }
+
+    #[test]
+    fn buffered_sound_recovers_after_each_increase_in_sender_buffering() {
+        // Raw OBS audio arrives a block after its first sample, plus the
+        // sender's buffering and 1 ms transport. Video keeps its 30 ms delay.
+        let block = |i: u64| i * 1024 * 1_000_000_000 / 48_000;
+        for phase in [0, 7_000_000, 20_000_000] {
+            let mut playout = Playout::default();
+            let mut obs = Obs::default();
+            for i in 0..600 {
+                let added = match i {
+                    0..141 => 0,
+                    141..300 => 4,
+                    _ => 8,
+                };
+                let capture = 10_000_000_000 + block(i);
+                let now = 10_000_000_000 + block(i + 1 + added) + 1_000_000;
+                let clock = mix_clock(now, 0, phase);
+                let packet = playout.schedule(capture, FRAMES, RATE, 30_000_000, clock);
+                // Allow 300 ms to establish a new delay at each change.
+                if !(141..155).contains(&i) && !(300..314).contains(&i) {
+                    assert!(packet.is_some(), "silent at packet {i}, phase {phase}");
+                }
+                if let Some((stamp, step)) = packet {
+                    let played = obs.play(stamp, FRAMES.saturating_add_signed(step), RATE);
+                    assert!(played >= now - phase, "OBS would add buffering at {i}");
+                    if added == 0 {
+                        assert_eq!(stamp, capture + 30_000_000);
+                    } else {
+                        assert!(played <= now + 10_000_000, "excess delay at {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_sound_can_start_late_and_rejoin_the_picture() {
+        // The sender is already buffering four windows when we connect.
+        // Later the receiving mixer gains the same buffering, so the
+        // original picture delay is enough again.
+        let mut playout = Playout::default();
+        for i in 0..500 {
+            let capture = 10_000_000_000 + i * 21_333_333;
+            let now = capture + 108_000_000;
+            let lag = if i < 100 { 0 } else { 85_333_332 };
+            let clock = mix_clock(now, lag, 0);
+            let packet = playout.schedule(capture, FRAMES, RATE, 30_000_000, clock);
+            if i >= 15 {
+                let (stamp, _) = packet.expect("continuous audio after startup");
+                assert!(stamp >= now - lag);
+                if i >= 350 {
+                    assert_eq!(stamp, capture + 30_000_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconnecting_does_not_carry_over_the_previous_senders_buffering() {
+        let mut playout = Playout::default();
+        for i in 0..50 {
+            let capture = 10_000_000_000 + i * 21_333_333;
+            let clock = mix_clock(capture + 108_000_000, 0, 0);
+            let packet = playout.schedule(capture, FRAMES, RATE, 30_000_000, clock);
+            if i >= 15 {
+                assert!(packet.unwrap().0 > capture + 100_000_000);
+            }
+        }
+        playout.reset_connection();
+        let capture = 20_000_000_000;
+        let clock = mix_clock(capture + 23_000_000, 0, 0);
+        assert_eq!(
+            playout.schedule(capture, FRAMES, RATE, 30_000_000, clock),
+            Some((capture + 30_000_000, 0))
+        );
+    }
+
+    #[test]
+    fn a_stalled_link_delivering_two_bursts_keeps_the_picture_delay() {
+        let mut playout = Playout::default();
+        let mut heard = 0;
+        for i in 0..200 {
+            let capture = 10_000_000_000 + i * 21_333_333;
+            // A few packets slip through halfway through a half-second stall.
+            let now = match i {
+                50..55 => 11_320_000_000,
+                55..75 => 11_600_000_000,
+                _ => capture + 22_000_000,
+            };
+            let clock = mix_clock(now, 0, 1_000_000);
+            if let Some((stamp, _)) = playout.schedule(capture, FRAMES, RATE, 30_000_000, clock) {
+                assert_eq!(stamp, capture + 30_000_000, "packet {i}");
+                if i >= 80 {
+                    heard += 1;
+                }
+            }
+        }
+        assert_eq!(heard, 120);
     }
 
     /// "Show frames as soon as they arrive": packets of `FRAMES` samples,

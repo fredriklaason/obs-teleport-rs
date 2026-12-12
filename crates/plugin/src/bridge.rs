@@ -2,7 +2,7 @@
 //! one place that knows both sides' layouts.
 
 use engine::AudioFrame;
-use engine::audio_timeline::{self, AudioTimeline, Mixed};
+use engine::audio_timeline::{self, AudioClock, Playout};
 use engine::media::{FrameRef, PixelFormat, Plane, format};
 use engine::proto::{ColorInfo, Transfer};
 use obs::{ColorParams, SourceRef, Trc, VideoFormat, VideoFrame, VideoOut};
@@ -139,22 +139,20 @@ pub fn output_video(
 /// Per-source buffers retained between audio callbacks.
 #[derive(Default)]
 pub struct AudioOutput {
-    timeline: AudioTimeline,
+    pub playout: Playout,
     samples: Vec<f32>,
     stretched: [Vec<f32>; 8],
 }
 
 /// Splits `audio`'s interleaved-per-plane little-endian f32 bytes into
-/// channels and hands them to an async source stamped `ts`, with the
-/// samples `timeline` asks for added or removed so OBS plays them at `ts`,
-/// or not at all when it says to leave the packet out. `mixed` is how far
-/// OBS's mixer has got.
+/// channels and hands them to OBS with the timestamp and sample count
+/// chosen together by the source's playout.
 pub fn output_audio(
     source: SourceRef,
     output: &mut AudioOutput,
-    mixed: Option<Mixed>,
+    clock: AudioClock,
     audio: &AudioFrame<'_>,
-    ts: u64,
+    delay: u64,
 ) {
     let (data, rate) = (audio.data, audio.sample_rate);
     let (channels, frames) = (usize::from(audio.channels), audio.frames as usize);
@@ -166,7 +164,41 @@ pub fn output_audio(
     {
         return;
     }
-    let Some(step) = output.timeline.adjust(ts, audio.frames, rate, mixed) else {
+    let playout = &mut output.playout;
+    let before = playout.adaptive_delay();
+    let skipped = playout.skipped();
+    let packet = playout.schedule(audio.timestamp_ns, audio.frames, rate, delay, clock);
+    let after = playout.adaptive_delay();
+    if before != after {
+        if delay == 0 {
+            obs::log!(
+                obs::Level::Info,
+                "'{}' plays its sound {:.1} ms after its timestamp, ahead of OBS's mix",
+                source.name(),
+                after.unwrap_or_default() as f64 / 1e6
+            );
+        } else if let Some(adaptive) = after {
+            let level = if skipped > 0 {
+                obs::Level::Warning
+            } else {
+                obs::Level::Info
+            };
+            obs::log!(
+                level,
+                "'{}' late audio: skipped {skipped} packets, audio delay {:.1} ms, picture delay {:.1} ms",
+                source.name(),
+                adaptive as f64 / 1e6,
+                delay as f64 / 1e6
+            );
+        } else {
+            obs::log!(
+                obs::Level::Info,
+                "'{}' audio follows picture delay again",
+                source.name()
+            );
+        }
+    }
+    let Some((ts, step)) = packet else {
         return;
     };
     output.samples.clear();

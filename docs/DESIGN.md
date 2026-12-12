@@ -623,10 +623,18 @@ out darker on the receiver.
   its timestamp within 0.5 ms. One per packet follows a clock 977 ppm
   off; a delay change under 70 ms, which OBS would smooth away, and one
   window late are caught up at 7.8 ms a second. Two windows late or more,
-  it leaves packets out until OBS places an on-time one at its timestamp,
-  and it never hands OBS a packet to place in the past. "Show frames as
-  soon as they arrive" hands audio over after its time on purpose, so
-  windows mixed past it are not counted there.
+  it leaves packets out until OBS can place one ahead of the mix.
+- **Late audio** (`engine::audio_timeline::Playout`). OBS on the sender
+  can increase its audio buffering while video continues. Packet timestamps
+  stay continuous, so the receiver can count zero audio gaps even when
+  every packet misses its playback time. After 200 ms of consecutive
+  rejected arrivals, the affected source stamps its audio later using
+  the same adaptive lead as "Show frames immediately". A gap of 200 ms
+  between arrivals starts the measurement over. The lead accounts for
+  buffering already present in the receiving mixer. The source returns
+  to the picture delay once that covers the lead again. The picture,
+  local device sync and other sources keep their timing. Reconnecting
+  resets the lead and preserves OBS's sample position.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A
   picture source can be told one microphone and one camera of its OBS,
   picked from lists of capture-device source types only (a source picked
