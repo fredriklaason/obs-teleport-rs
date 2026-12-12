@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use engine::SenderConfig;
-use engine::proto::{Codec, VideoInfo};
+use engine::proto::Codec;
 use obs::{
     CanvasHandle, DataRef, EncodedOutput, InfoKind, InfoTable, Level, MainReadback, OutputHandle,
     OutputRef, Packet, Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat,
@@ -90,7 +90,7 @@ struct Route {
     /// What the encoded output encodes with on its next start.
     encoding: Mutex<Option<Encoding>>,
     /// The encoded stream's description, from its last start.
-    stream: Mutex<Option<VideoInfo>>,
+    stream: Mutex<Option<encoding::Stream>>,
     audio: Mutex<Vec<RawAudioTap>>,
 }
 
@@ -433,6 +433,15 @@ fn receivers_text() -> String {
     }
     for route in routes {
         route.sender.add_receivers(&mut table);
+        if *lock(&route.encoded_capturing)
+            && let Some(stream) = lock(&route.stream).as_ref()
+            && let Some(rate) = &stream.rate
+        {
+            table.row(
+                "Adaptive target",
+                &[&format!("{:.1} Mbps", f64::from(rate.kbps()) / 1000.)],
+            );
+        }
     }
     table.finish()
 }
@@ -590,22 +599,31 @@ impl EncodedOutput for EncodedCanvasOutput {
         };
         // The encoder's parameter sets may appear only with its first
         // keyframe (VideoToolbox, NVENC): read them until we have them.
-        let video = {
+        let (video, adaptive) = {
             let mut stream = lock(&route.stream);
-            let Some(info) = stream.as_mut() else {
+            let Some(active) = stream.as_mut() else {
                 return;
             };
+            let info = &mut active.info;
             if packet.keyframe
                 && info.extradata.is_empty()
                 && let Some(extradata) = self.output.video_extra_data()
             {
                 info.extradata = extradata;
             }
-            info.clone()
+            (info.clone(), active.rate.is_some())
         };
+        let mut change = None;
         route.sender.with(|s| {
             s.push_packet(&video, packet.data, packet.keyframe, packet.timestamp_ns);
+            if adaptive && let Some(active) = lock(&route.stream).as_mut() {
+                change = active.rate.as_mut().and_then(|rate| rate.update(s));
+            }
         });
+        if let Some(kbps) = change {
+            self.output.update_video_bitrate(kbps);
+            obs::log!(Level::Info, "adjusted bitrate to {kbps} kbps");
+        }
     }
 }
 

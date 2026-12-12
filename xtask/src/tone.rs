@@ -204,6 +204,21 @@ impl Listener {
     }
 }
 
+/// The drift ramp is strictly positive. Count only silence between two
+/// audible levels, excluding the wait for startup and the final drain.
+/// A missing mix window can be silent even when later markers play on time.
+#[cfg(any(target_os = "macos", test))]
+pub fn longest_silence_ns(changes: &[(u64, f32)], settled: u64) -> u64 {
+    changes
+        .array_windows()
+        .filter(|[(_, before), (start, level), (_, after)]| {
+            *before > 0.0 && *level == 0.0 && *after > 0.0 && *start >= settled
+        })
+        .map(|[_, (start, _), (end, _)]| end.saturating_sub(*start))
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +257,25 @@ mod tests {
             hear(&listener, n, timestamp as u64, arrived);
         }
         listener.verdict(&pushed)
+    }
+
+    #[test]
+    fn drift_detects_silent_windows_even_when_the_ramp_resumes_on_time() {
+        let changes = [
+            (0, 0.0),
+            (1, 0.01),
+            (2, 0.0),
+            (100, 0.02),
+            (101, 0.0),
+            (122, 0.03),
+            (123, 0.0),
+            (125, 0.04),
+            (126, 0.0),
+        ];
+        assert_eq!(longest_silence_ns(&changes, 100), 21);
+        assert_eq!(longest_silence_ns(&changes, 123), 2);
+        assert_eq!(longest_silence_ns(&changes, 124), 0);
+        assert_eq!(longest_silence_ns(&changes[..2], 0), 0);
     }
 
     #[test]

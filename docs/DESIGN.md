@@ -473,6 +473,26 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   32.0.4 source. Every encoder also gets `repeat_headers`, so each keyframe
   carries its parameter sets. VideoToolbox has no latency setting and does CBR
   only on Apple Silicon with macOS 13+ (OBS falls back to ABR elsewhere).
+- **CBR filler.** Before forming either live or replay packets, the sender
+  recognizes a narrow Annex B suffix emitted by VideoToolbox after an
+  ordinary non-IDR slice. It removes only a complete H.264 type 12 or HEVC
+  type 38 filler unit ending in a stop bit, with every filler byte checked.
+  The slice stays borrowed. Unknown layouts pass through unchanged. The
+  packet timestamp, picture bytes, headers and reference chain are preserved.
+- **Adaptive bitrate.** This program sender option defaults to off. Each new
+  encoding session starts at the lower of the user's target and 16 Mbps if
+  the encoder advertises live rate changes. Otherwise the setting stays
+  fixed. Only the encoder bitrate changes during capture. One controller
+  follows the busiest active video receiver, using the existing reports and
+  the local video queue. A path silent for 1.5 s cannot lower the target.
+  The first second of reports is ignored during startup. A report expires
+  after a second and can trigger a cut only once.
+  A median transit rise of 35 ms, sufficiently late arrivals or repeated
+  late drops can halve the target. An increase of 60 ms or 65 ms of queued
+  video triggers a faster reduction to at most 12 Mbps and then 8 Mbps.
+  The configured ceiling always applies. After two clear seconds the target
+  rises by one third, repeating until the ceiling. The receiver protocol,
+  report cadence, JPEG governor and decoder queues are unchanged.
 - **One codec per sender (as built).** The sender sends the codec it is set
   to. A receiver that cannot decode it gets `Bye(NoCommonCodec)` instead of a
   second, JPEG encode running alongside. The receiver offers H.264/HEVC only
@@ -694,9 +714,13 @@ out darker on the receiver.
   network. They hand off to a channel with `try_send`.
 - The receiver never waits for busy decoders. It keeps reading and drops video
   when the decode queue is full (a codec stream then drops to the next
-  keyframe), and skips a frame more than 50 ms late when a newer one is
-  waiting (a JPEG is then not decoded at all; a codec stream decodes it but
-  does not show it). A joiner's cached group is the exception: it waits, so it decodes
+  keyframe). With a newer frame waiting, JPEG skips decoding a frame over
+  50 ms old. H.264 and HEVC must decode it to keep their reference chain.
+  Their buffered receiver can still show it if the connection's chosen
+  playback time lies ahead. The skip threshold is the selected delay
+  clamped to 50–100 ms. Immediate playback and startup keep the 50 ms
+  rule. This adds no wait and never changes the chosen delay.
+  A joiner's cached group is the exception: it waits, so it decodes
   whole. Reading on means a slow receiver does not push back on the sender
   over a fast link: socket buffers would otherwise hold seconds of video that
   nothing can skip. When the network is the bottleneck, the sender's queue

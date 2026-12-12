@@ -857,11 +857,19 @@ unsafe fn run_smoke(
             if id == c"obs-teleport-rs-settings" {
                 (api.data_set_int)(settings, c"quality".as_ptr(), 95);
                 (api.property_modified)(get(c"quality"), settings);
-                quality = visible(c"quality-warning");
+                quality = visible(c"quality-warning") && !visible(c"adaptive-bitrate");
                 (api.data_set_string)(settings, c"codec".as_ptr(), c"hevc".as_ptr());
                 (api.property_modified)(get(c"codec"), settings);
-                quality &=
-                    !visible(c"quality-warning") && !visible(c"quality") && visible(c"encoder");
+                quality &= !visible(c"quality-warning")
+                    && !visible(c"quality")
+                    && visible(c"encoder")
+                    && visible(c"adaptive-bitrate");
+                (api.data_set_string)(settings, c"codec".as_ptr(), c"h264".as_ptr());
+                (api.property_modified)(get(c"codec"), settings);
+                quality &= visible(c"adaptive-bitrate") && !visible(c"adaptive-quality");
+                (api.data_set_string)(settings, c"codec".as_ptr(), c"jpeg".as_ptr());
+                (api.property_modified)(get(c"codec"), settings);
+                quality &= !visible(c"adaptive-bitrate") && visible(c"adaptive-quality");
             }
             (api.data_release)(settings);
             if !advanced || !quality {
@@ -3406,7 +3414,7 @@ unsafe fn run_smoke(
     /// whose clock runs `ppm` fast is one whose 48 kHz audio carries
     /// 48 000 × (1 + `ppm`) samples per local second, every packet stamped
     /// right. The sender here is exactly that: a frame and 800 samples
-    /// every 1/60 s less `ppm`, stamped when pushed. (Rewriting a sender's
+    /// every 1/60 s less `ppm`, stamped when due. (Rewriting a sender's
     /// timestamps, as the harness's link does, would not show it: the
     /// receiver maps them back and samples and stamps agree again.) OBS
     /// plays a source's audio sample after sample while its timestamps stay
@@ -3420,8 +3428,8 @@ unsafe fn run_smoke(
     /// missing audio and played the source a window (21.3 ms) late for good
     /// per window missed, until the plugin counted those windows too. Fails
     /// if a 10 s median of push → sound moves more than 3 ms from the first,
-    /// push → sound jumps 5 ms or more from one frame to the next (not
-    /// judged with stalls), under 99 % of the frames are heard (97 % with
+    /// push → sound jumps or the mix goes silent for 5 ms or more (both
+    /// judged without stalls), under 99 % of the frames are heard (97 % with
     /// stalls), or OBS adds audio buffering, which would delay every source.
     ///
     /// # Safety
@@ -3639,6 +3647,7 @@ unsafe fn run_smoke(
             std::thread::sleep(Duration::from_micros(4_321));
             let (start, base) = (Instant::now(), obs_now());
             let mut pushed = Vec::with_capacity(frames);
+            let mut max_push_lag_ns = 0;
             for i in 0..frames {
                 let offset = (step_ns * i as f64) as u64;
                 // A frame due in a stall goes when the stall ends.
@@ -3674,6 +3683,8 @@ unsafe fn run_smoke(
                 sender.push_video(&frame, at, &color);
                 let sound = &audio_planes[i % LEVELS];
                 sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, at);
+                // Keep the nominal timestamps. Measure scheduler stalls separately.
+                max_push_lag_ns = max_push_lag_ns.max(obs_now().saturating_sub(at));
                 pushed.push(at);
             }
             std::thread::sleep(Duration::from_millis(300));
@@ -3730,6 +3741,8 @@ unsafe fn run_smoke(
             // The largest change of push → sound between consecutive heard
             // frames after settling, and when.
             let settled = base + SETTLE_S * 1_000_000_000;
+            let silent_ms = ms(tone::longest_silence_ns(&heard.lock().unwrap().1, settled) as i64);
+            let push_lag_ms = ms(max_push_lag_ns as i64);
             let heard_after: Vec<(usize, f64)> = (0..frames)
                 .filter(|&i| pushed[i] >= settled)
                 .filter_map(|i| after(&sound, i).map(|v| (i, v)))
@@ -3760,12 +3773,12 @@ unsafe fn run_smoke(
                 .filter(|l| l.contains("audio buffering"))
                 .collect();
             if drift > DRIFT_LIMIT_MS
-                || (stalls.is_empty() && largest_jump >= JUMP_LIMIT_MS)
+                || (stalls.is_empty() && largest_jump.max(silent_ms) >= JUMP_LIMIT_MS)
                 || (heard_count as f64) < heard_share * frames as f64
                 || !buffering.is_empty()
             {
                 failures.push(format!(
-                    "{ppm:+} ppm, stalls {stalls:?}: push → sound moved {drift:.1} ms (limit {DRIFT_LIMIT_MS}), jumped {largest_jump:.1} ms (limit {JUMP_LIMIT_MS} without stalls), {heard_count}/{frames} heard; OBS: {buffering:?}"
+                    "{ppm:+} ppm, stalls {stalls:?}: push → sound moved {drift:.1} ms (limit {DRIFT_LIMIT_MS}), jumped {largest_jump:.1} ms, longest silence {silent_ms:.1} ms (limit {JUMP_LIMIT_MS} without stalls), {heard_count}/{frames} heard; OBS: {buffering:?}"
                 ));
             }
             let stalled = if stalls.is_empty() {
@@ -3781,7 +3794,7 @@ unsafe fn run_smoke(
                 )
             };
             lines.push(format!(
-                "{NAME} {ppm:+} ppm{stalled}, {seconds} s: {shown_count}/{frames} frames shown, {heard_count} heard; median ms per {WINDOW_S} s from {SETTLE_S} s: push → picture {}; push → sound {}; largest jump in push → sound {}",
+                "{NAME} {ppm:+} ppm{stalled}, {seconds} s: {shown_count}/{frames} frames shown, {heard_count} heard; median ms per {WINDOW_S} s from {SETTLE_S} s: push → picture {}; push → sound {}; largest jump in push → sound {}, longest silence {silent_ms:.1} ms, latest push {push_lag_ms:.1} ms behind schedule",
                 row(&picture),
                 row(&sound),
                 jump.map_or("–".into(), |(i, d)| format!(

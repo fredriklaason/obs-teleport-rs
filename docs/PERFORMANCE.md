@@ -7,6 +7,270 @@ the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
+## 1.8.2 on macOS, 2026-12-12
+
+The 1.8.2 sender includes the changes tested in 2.0.0-rc.1 (RC 1).
+The receiver includes the playback change tested in 2.0.0-rc.2 (RC 2).
+The experimental Mac GPU path remains separate.
+
+### Package compatibility
+
+Two headless OBS processes on one M5 Pro sent a 720p60 test pattern
+and an audio ramp over loopback. We tested the extracted 1.8.2 package
+with 1.8.1 in both directions using HEVC, then 1.8.2 at both ends using
+H.264 and JPEG. Each eight-second run showed all 480 markers in order
+with no internal silence in the received ramp. The adaptive 1.8.2 HEVC
+and H.264 senders both raised their targets during capture. These short
+runs check compatibility, leaving physical links and independent clocks
+for two-PC testing.
+
+### Buffered playback in RC 2
+
+A buffered HEVC or H.264 receiver sometimes decoded a usable picture
+and then skipped it because it was over 50 ms old and a newer packet
+was queued. OBS might already have scheduled it for 75 ms. RC 2 can
+use the time left until that scheduled presentation, capped at 100 ms.
+The change adds no waiting and leaves JPEG and immediate mode alone.
+
+### Replaying the same encoded pictures
+
+A local TCP sender replayed recorded HEVC access units with PCM audio
+to the actual receiver plugin in headless OBS. After settling at a steady
+pace, the sender held one packet for one frame interval, releasing it
+alongside its successor, every third frame for racing and every other
+frame on cuts. Base send delay was 43 and 45 ms respectively. The
+earlier receiver in RC 1 uses the 1.8.1 catch-up rule. Run order reversed
+on the second pass.
+
+| Scene | Distinct inputs | RC 1 shown | RC 2 shown | RC 1 p95 ms | RC 2 p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1440p racing | 465 | 289 / 303 | 395 / 403 | 66.7 / 83.3 | 66.7 / 66.7 |
+| 1080p scene cuts | 450 | 240 / 240 | 309 / 303 | 83.3 / 83.3 | 83.3 / 83.3 |
+
+Distinct markers count once on the receiving OBS Program output. Delay
+runs from the marker's nominal input time to the first render tick showing
+it. OBS chose 70 or 75 ms for racing and 75 ms on every cuts run.
+All shown markers arrived in order. With evenly paced racing packets,
+both showed all 465 markers at 66.7 ms p95. Immediate mode on cuts showed
+239 and 240 with a 66.7 ms p95. Showing more frames can cost CPU. On
+the cuts runs the whole replay process averaged 1.15 CPU seconds with
+RC 1 and 1.35 with RC 2 including warmup.
+
+The controlled burst pattern isolates this effect. In a separate test
+of the engine pacer, one of two ordinary racing passes lost ticks as
+incoming delay rose past the delay chosen at startup. The receiver
+still cannot recover a missed presentation deadline or correct a
+sustained change in network conditions by itself.
+
+### Full sender and receiver in separate OBS processes
+
+Two headless OBS instances on one Mac ran matching versions at both ends.
+The sender played new 1440p racing footage or alternating 1080p gameplay
+scenes, with a frame counter and a 48 kHz audio ramp. The receiver rendered
+the Teleport source to its own Program canvas. Unlike the 100 ms playout
+reconstruction below, these scores use the actual received OBS pictures.
+The first pass captured raw video, aligned it to the nearest render tick
+using the playback delay picked at startup and encoded the output to
+1080p x264 at 8 Mbps. The repeat recorded only the markers. Quality scores
+are one observation per setting.
+
+On direct loopback, two passes without raw capture showed every distinct
+source picture on both versions. That was 479 and 480 on racing with HEVC
+100, and 480 both times on cuts with JPEG 90. Both versions chose 60 ms of
+playback delay for HEVC and 40 ms for JPEG. With raw capture on, the
+HEVC delay was 105 ms on 1.8.1 and 90 ms on RC 2. Capture load, startup
+timing and different render phases can all affect these figures.
+
+For the next runs the downstream data passed through a separate TCP
+connection in a Linux VM with 0.2% random loss configured. TCP handled
+retransmission. The extra hop adds jitter even without artificial loss.
+The number of distinct input pictures and the random losses vary per run.
+Counts show distinct pictures rendered out of the distinct pictures sent
+by OBS in each 480-tick sequence. A repeat on the sending side does not
+give the receiver a new picture to show.
+
+| Scene and HEVC target | First pass | Repeat | First pass VMAF |
+| --- | ---: | ---: | ---: |
+| Racing, 1.8.1 at 100 Mbps | 349/457 | 374/479 | 66.7 |
+| Racing, RC 2 at 100 Mbps | 382/475 | 406/475 | 70.4 |
+| Racing, 1.8.1 at 8 Mbps | 380/480 | 387/480 | 68.4 |
+| Racing, RC 2 at 8 Mbps | 479/480 | 460/480 | 80.2 |
+| Racing, RC 2 adaptive up to 100 Mbps | 467/476 | 387/480 | 82.4 |
+| Cuts, 1.8.1 at 8 Mbps | 412/463 | 434/476 | 83.2 |
+| Cuts, RC 2 at 8 Mbps | 413/460 | 443/448 | 80.2 |
+
+The strongest repeatable gain here was racing at 8 Mbps. All pictures
+shown at this setting reached a render tick within 100 ms of the input
+marker, with p95 of 88.1 and 87.2 ms on 1.8.1 versus 78.8 and 64.8 ms
+on RC 2. Total measured sender and receiver process CPU time ranged from
+2.05 to 2.40 seconds for these eight-second sequences. The VM cost is
+excluded. These short trials do not establish which version uses less CPU.
+
+The cuts result is a warning against generalizing. Showing more pictures
+over the sequence did not guarantee better quality at a given moment.
+The first cuts run had 403 distinct pictures within 100 ms on 1.8.1 and
+393 on RC 2. The repeat had 434 and 443 respectively. Adaptive also
+varied more than fixed 8 on racing. Across all 26 runs the receiver
+reported no audio gaps, and there were no reordered or unknown markers.
+The machines shared a clock. A physical dual-PC comparison is still needed.
+
+### Upgrading one side and checking the OBS mix
+
+A further 14 runs tapped the left channel of both OBS mixes. Each 48 kHz
+sample in the input ramp named its position. The non-silent spans matched
+byte for byte in all 14 pairs, 5,365,907 samples in total. No silence
+interrupted the ramp in either mix. Only complete blocks mixed by the
+sender count. The first and last partial blocks of a clip can be absent.
+
+On direct loopback all four version pairings showed 480/480 pictures with
+JPEG 90 on cuts and again with HEVC at 8 Mbps on racing. With the extra
+TCP hop and loss enabled, the racing runs gave these results. Each used
+the same input and fixed 8 Mbps HEVC. The repeat used new random losses.
+
+| Sender | Receiver | Pictures shown of 480 | TCP retransmissions | p95 absolute A/V offset, ms |
+| --- | --- | ---: | ---: | ---: |
+| 1.8.1 | 1.8.1 | 365 / 362 | 34 / 7 | 7.5 / 8.1 |
+| RC 2 | 1.8.1 | 358 | 13 | 4.5 |
+| 1.8.1 | RC 2 | 477 | 5 | 6.0 |
+| RC 2 | RC 2 | 471 / 468 | 3 / 1 | 4.0 / 2.4 |
+
+Upgrading the receiver first is worth testing on a congested link.
+Retransmission counts differ here. The replay with identical bursts above
+isolates the effect of the receiver change. Offset compares each picture's
+first render tick with its corresponding sound in the receiving mix.
+It excludes absent pictures and held repeats. The largest single offset
+was 30.9 ms. These eight-second runs share a clock and cannot establish
+long-term sync.
+
+### Slow and fast clocks, and an intermittent audio interruption
+
+The longer 1080p60 JPEG drift test found two intermittent failures on RC 2.
+In the first, during heavy system load, audio jumped by 21.3 ms at 88 s
+with a +500 ppm sender. The second occurred 24 s into the −500 ppm run
+without that load. Both kept stable ten-second medians. A full 1.8.1
+comparison passed, as did a further RC 2 run with a stricter check for
+silence in the OBS mix. Neither failure had a trace of actual push times,
+so their cause remains open.
+
+The last RC 2 run held 25 and 24 ms medians over three minutes per clock
+offset with no internal silence. The separate 60 and 150 ms forced stalls
+left up to 138 ms silent with RC 2 and 167 ms with 1.8.1. Timing recovered
+on both. Counting transport gaps alone misses this.
+
+To isolate a single missed mixing window, a 1.8.1 sender delayed seven
+bursts by 38 ms at five-second intervals. With 25 ms playout both receivers
+showed 2,331/2,400 pictures and both exhibited 21.3 ms audio steps. The
+OBS mix timestamps were continuous. Some windows contained silence. The
+sound returned within 1 ms of its usual delay in at most 2.4 seconds.
+
+Adding 20 ms of delay to the sender's first 1.3 seconds made both receivers
+choose 45 ms. With the same seven stalls, both had no silence or jumps
+and showed 2,332/2,400 pictures. That extra 20 ms would affect the entire
+session. The candidate keeps the existing playout policy.
+
+### Sender bandwidth in RC 1
+
+Fixed JPEG 90 remains the default. The sender drops recognized encoder
+padding automatically. Adaptive bitrate is optional. For a known bottleneck
+try a low fixed HEVC target first.
+
+### Where removing padding helps
+
+Twelve VideoToolbox recordings produced identical SHA-256 hashes for all
+6,547 decoded frames before and after removing terminal filler, including
+startup and drain. On a held 1080p picture with a running counter and one
+scene change, HEVC went from 100.0 to 6.2 Mbps and H.264 from 100.6 to
+15.6 Mbps. On 1440p racing, HEVC only fell from 108.5 to 108.1 Mbps.
+These are payload rates on identical recordings, before network drops.
+
+During separate live tests of the held scene over a 50 Mbps relay, 1.8.1
+delivered zero of 480 ticks within 100 ms at a 100 Mbps target with
+either codec. The candidate delivered 422 with HEVC and 172 with H.264.
+Large keyframes still stalled the picture. Filler removal alone does
+not make a high target safe on a slow link.
+
+### Variable bandwidth
+
+The sender ran in a separate headless OBS process on one M5 Pro, using
+OpenGL and the macOS VideoToolbox encoder. A 1.8.1 engine receiver
+decoded the video. Open-mode TCP went through a local relay with 940,
+110, 36 and 940 Mbps downstream limits starting at ticks 0, 80, 175 and
+345. Each run lasted eight seconds at 60 fps. The racing footage starts
+at 01:00 of the SuperTuxKart recording linked below. The cuts alternate
+two-second 1080p clips of 0 A.D. and Freedoom.
+
+| HEVC sender target | Racing ticks | Racing VMAF | Cuts ticks | Cuts VMAF |
+| --- | ---: | ---: | ---: | ---: |
+| 1.8.1 fixed 100 Mbps | 152 / 152 | 31.3 | 203 / 204 | 40.3 |
+| 1.8.1 fixed 16 Mbps | 457 / 451 | 79.7 | 460 / 461 | 89.6 |
+| 1.8.1 fixed 8 Mbps | 475 / 480 | 79.7 | 468 / 467 | 89.2 |
+| RC 1 adaptive up to 100 Mbps | 454 / 436 | 79.6 | 444 / 435 | 85.4 |
+
+Each pair shows two counts out of 480, with the run order reversed on the
+second pass. A tick counts if decoded within 100 ms of its OBS timestamp,
+including repeated input pictures. Only the first pass recorded video.
+For VMAF, reconstruct playout at 100 ms using the newest available picture
+at each tick, holding the last one through gaps. Crop the bottom 32 lines
+containing the counter from both sides, scale to 1080p and encode the
+result with x264 veryfast at 8 Mbps before comparing with the original
+source. This includes freezes and OBS input repeats. It does not measure
+the receiving OBS compositor or the display.
+
+A longer test of the controller with the same receiver started with 16 s
+at 940 Mbps, then 8 s at 36 and 16 s at 940. The two adaptive runs met
+363 and 362 of the 480 deadlines in the slow interval, followed by all
+960 in each recovery interval, reaching 100 Mbps again. Fixed 16 met 380
+and then 960. Fixed 100 met zero and then 904. Adaptation can preserve
+headroom on a fast network but takes time to react to a sudden drop.
+
+### Healthy link, audio and interruptions
+
+The same RC 1 sender ran another pass with all outputs recorded on the
+940 Mbps relay. The scores use the same final stream encode as above.
+
+| Fixed target | Racing video Mbps | Racing p95 ms | Racing VMAF | Cuts VMAF |
+| --- | ---: | ---: | ---: | ---: |
+| HEVC 8 Mbps | 8.7 | 42.8 | 80.5 | 90.2 |
+| HEVC 16 Mbps | 17.3 | 44.5 | 82.7 | 91.5 |
+| HEVC 100 Mbps | 107.6 | 49.1 | 84.1 | 91.9 |
+| JPEG quality 90 | 158.5 | 26.0 | 84.2 | 91.7 |
+
+All runs hit 480 deadlines except HEVC 100 on cuts, which hit 476.
+With the slowdown restored, RC 1 fixed at 8 Mbps hit 479 deadlines
+on racing and 469 on cuts, with scores of 80.4 and 89.2. The low
+target helps on an overloaded link and sacrifices detail on a clear one.
+
+At 940 Mbps, both versions delivered all 480 racing ticks with fixed HEVC
+100 and JPEG 90. Both hit p95 of 48.9 ms with HEVC and 25.9 ms with JPEG.
+HEVC p95 absolute changes between successive delays were 8.3 and 8.6 ms
+respectively. The process used about 0.27 CPU cores for HEVC including
+recording, and 0.81 and 0.80 cores for JPEG without recording. This
+includes OBS, the sender, relay, receiver and probe. Whole-device GPU
+samples varied with system activity and cannot isolate encoder cost.
+
+With two simultaneous OBS processes, independent 940 Mbps relays and
+four busy CPU workers, both versions met all 480 deadlines for each
+feed, 1440p HEVC and 1080p JPEG. One run per version. On 1080p cuts,
+interrupting TCP mid-frame gave 471 ticks with 1.8.1 and 469 with RC 1.
+A 150 ms stall gave 467 and 466. There is no demonstrated gain in
+reconnect speed.
+
+The 32 runs reported no audio gaps. Among matched audio samples and
+video timestamps, p95 absolute offset was at most 0.02 ms per run.
+Arrival delay could still exceed half a second during congestion.
+This checks sample timestamps. Physical lip sync, separate clocks,
+receiving OBS mix timing under load, other GPUs and real network paths
+need separate tests.
+
+An additional experiment sent the downstream bytes through a separate
+Linux TCP connection in a local VM. A loopback queue applied 0.2% random
+loss. TCP reported 9 to 189 retransmitted segments per affected HEVC run.
+This extra hop caused substantial jitter even with loss disabled. In the
+two racing trials with loss, the adaptive sender met 367 and 389 deadlines,
+compared with 388 and 386 for fixed 8 on 1.8.1. With loss disabled the
+same settings met 388 and 385. The relay limits what can be inferred
+about physical packet loss.
+
 ## 1440p60 at default settings, 2026-12-12
 
 The 1.8.0 candidate uses JPEG quality 90, NV12, Open mode and buffered

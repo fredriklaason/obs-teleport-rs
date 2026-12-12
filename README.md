@@ -117,7 +117,10 @@ and saved the full frame, crops and difference maps as lossless PNGs.
 
 These are averages for the scenes we tested. Fine detail and fast motion
 can raise the rate. A direct Ethernet cable between the PCs works too.
-On Wi-Fi, try **HEVC** or **H.264** in **Tools → Teleport RS**.
+On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 16 Mbps.
+For a link that sometimes slows down, enable **Lower bitrate to avoid
+drops** and set the highest bitrate you want. Choose **H.264** if either
+computer lacks HEVC support.
 [Compare networks and quality settings](docs/SETUP.md#which-network).
 
 ## Performance

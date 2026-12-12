@@ -5,6 +5,18 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.2 (2026-12-12)
+
+- Buffered HEVC and H.264 playback can show more frames when packets
+  arrive in bursts, without increasing the playback delay.
+- HEVC and H.264 senders use less bandwidth on still scenes when the
+  encoder adds padding. Picture quality stays the same.
+- On a variable connection, try **Lower bitrate to avoid drops** in
+  Tools → Teleport RS. It starts off and requires a compatible encoder.
+- You can update either PC first. JPEG quality 90 remains the default.
+
+[Choose a bitrate](https://github.com/fredriklaason/obs-teleport-rs/blob/v1.8.2/docs/SETUP.md#choosing-a-bitrate)
+
 ## 1.8.1 (2026-12-12)
 
 - With a separate microphone, camera sync now avoids brief freezes caused

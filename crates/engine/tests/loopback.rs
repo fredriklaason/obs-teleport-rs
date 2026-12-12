@@ -1164,6 +1164,43 @@ fn a_packet_without_a_picture_is_not_counted_dropped() {
 }
 
 #[test]
+fn hevc_padding_is_absent_from_live_packets_and_late_join_replay() {
+    let discovery = Discovery::new().unwrap();
+    let sender = hevc_sender(&discovery, "hevc-filler");
+    let mut live = hand_receiver(&sender, released_receiver_codecs());
+    let key = [0, 0, 0, 1, 0x28, 1, 0xaf, 0x80];
+    let slice = [0, 0, 1, 0x02, 1, 0xd0, 0x80];
+    let mut padded = slice.to_vec();
+    padded.extend_from_slice(&[0, 0, 1, 0x4c, 1, 255, 255, 128]);
+    let t = engine::clock::now();
+    sender.push_packet(&hevc_info(), &key, true, t);
+    sender.push_packet(&hevc_info(), &padded, false, t + 16 * MS);
+    let read = |stream: &mut TcpStream, replay: bool| {
+        for (timestamp, keyframe, payload) in [
+            (t, true, key.as_slice()),
+            (t + 16 * MS, false, slice.as_slice()),
+        ] {
+            loop {
+                match proto::read_message(stream).unwrap() {
+                    Some(Message::Video(frame)) => {
+                        assert_eq!(frame.timestamp_ns, timestamp);
+                        assert_eq!(frame.keyframe, keyframe);
+                        assert_eq!(frame.catch_up, replay);
+                        assert_eq!(frame.data, payload);
+                        break;
+                    }
+                    Some(_) => (),
+                    None => panic!("missing video packet"),
+                }
+            }
+        }
+    };
+    read(&mut live, false);
+    let mut late = hand_receiver(&sender, released_receiver_codecs());
+    read(&mut late, true);
+}
+
+#[test]
 fn a_late_joiner_decodes_the_cached_group_and_shows_only_live_frames() {
     if !hevc_available() {
         return;
@@ -2220,6 +2257,72 @@ fn subscribed_hand_receiver(sender: &Sender, subscribe: proto::Subscribe) -> Tcp
         std::thread::sleep(Duration::from_millis(10));
     }
     stream
+}
+
+#[test]
+fn adaptive_bitrate_uses_each_video_report_once_and_ignores_audio_only_peers() {
+    let sender = Sender::listen(
+        SenderConfig {
+            id: own("adaptive"),
+            name: "adaptive".into(),
+            port: 0,
+            bind: Some("127.0.0.1".parse().unwrap()),
+            pairing: None,
+            codec: Codec::Hevc,
+            quality: 90,
+            adaptive_quality: false,
+            has_video: true,
+            audio_tracks: 1,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let mut audio = subscribed_hand_receiver(
+        &sender,
+        proto::Subscribe {
+            video: false,
+            tracks: 1,
+        },
+    );
+    let mut video = hand_receiver(&sender, released_receiver_codecs());
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "second receiver never registered"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Let the decoder startup window pass before reporting congestion.
+    std::thread::sleep(Duration::from_millis(1100));
+    let report = |stream: &mut TcpStream, takes_video: bool| {
+        proto::write_message(
+            stream,
+            &Message::ReceiverReport(proto::ReceiverReport {
+                frames: 20,
+                transit_p50_us: 200_000,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        while !sender
+            .receivers()
+            .iter()
+            .any(|r| r.video == takes_video && r.report.is_some())
+        {
+            assert!(Instant::now() < deadline, "missing feedback");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut rate = engine::sender::Bitrate::new(100_000);
+    report(&mut audio, false);
+    assert_eq!(rate.update(&sender), None);
+    report(&mut video, true);
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(rate.update(&sender), Some(12_000));
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(rate.update(&sender), None);
+    assert_eq!(rate.kbps(), 12_000);
 }
 
 #[test]
