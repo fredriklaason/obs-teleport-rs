@@ -5,6 +5,13 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.3 (2026-12-12)
+
+- Game audio now recovers automatically if OBS on the gaming PC adds
+  audio buffering, for example when switching games.
+- Update the streaming PC to get the fix. Sound may lag behind the picture
+  while the extra buffering is needed.
+
 ## 1.8.2 (2026-12-12)
 
 - Buffered HEVC and H.264 playback can show more frames when packets

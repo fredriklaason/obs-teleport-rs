@@ -2934,16 +2934,19 @@ unsafe fn run_smoke(
 
         let mut lines = Vec::new();
         // Unbuffered first: OBS's audio mix keeps state from one source to
-        // the next, and a delayed source before it shifts its sound. The
-        // last two runs add the readback prototype, mapping at once and
-        // 5 ms after staging.
-        let runs: [(bool, Option<u64>); 4] = [
-            (true, None),
-            (false, None),
-            (false, Some(0)),
-            (false, Some(5_000_000)),
+        // the next, and a delayed source before it shifts its sound. After
+        // the readback runs, simulate OBS adding 100 ms of audio buffering
+        // on the sender mid-stream.
+        let runs: [(bool, Option<u64>, usize); 5] = [
+            (true, None, 0),
+            (false, None, 0),
+            (false, Some(0), 0),
+            (false, Some(5_000_000), 0),
+            (false, None, 6),
         ];
-        for (unbuffered, map_after) in runs {
+        let mut recovery_failure = None;
+        for (unbuffered, map_after, buffer_frames) in runs {
+            let log_from = obslog::len();
             let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
             let sender = Sender::start(
                 SenderConfig {
@@ -3001,6 +3004,9 @@ unsafe fn run_smoke(
             // sample-continuous with its timestamps, as a real sender's
             // does: OBS plays audio continuously and ignores timestamp
             // jumps under 70 ms.
+            const WARM_UP: usize = 120;
+            const BUFFER_AT: usize = 120;
+            let interval = Duration::from_nanos(16_666_667);
             let push = |i: usize, at: u64| {
                 let planes = [
                     Plane {
@@ -3019,9 +3025,18 @@ unsafe fn run_smoke(
                 let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
                     .expect("valid frame");
                 sender.push_video(&frame, at, &color);
-                let sound = &audio_planes[i % LEVELS];
-                sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, at);
-                at
+                // Pause only the audio callback, then keep sending at the
+                // original rate with continuous timestamps, now behind video.
+                let delay = if i < WARM_UP + BUFFER_AT {
+                    0
+                } else {
+                    buffer_frames
+                };
+                if delay == 0 || i >= WARM_UP + BUFFER_AT + delay {
+                    let sound = &audio_planes[(i - delay) % LEVELS];
+                    let ts = at - delay as u64 * interval.as_nanos() as u64;
+                    sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, ts);
+                }
             };
             let mut lagged_at_start = 0;
             let rb = Arc::new(Rb::default());
@@ -3031,12 +3046,10 @@ unsafe fn run_smoke(
                 unsafe { add_rendered(on_rendered, rb_param) };
                 mapper(rb.clone(), after)
             });
-            const WARM_UP: usize = 120;
             const _: () = assert!(
                 WARM_UP.is_multiple_of(LEVELS),
                 "levels count from the first measured push"
             );
-            let interval = Duration::from_nanos(16_666_667);
             // An odd phase against OBS's ticks, as a real sender has.
             std::thread::sleep(Duration::from_micros(4_321));
             let (start, base) = (Instant::now(), engine::clock::now());
@@ -3162,6 +3175,24 @@ unsafe fn run_smoke(
                 {
                     sound[i].get_or_insert(at);
                 }
+            }
+            if buffer_frames > 0 {
+                // Count distinct tones in the actual OBS mix. Packet counts
+                // and latency medians alone both miss a silent tail.
+                let count = |slice: &[Option<u64>]| slice.iter().flatten().count();
+                let before = count(&sound[BUFFER_AT - 60..BUFFER_AT]);
+                let after = count(&sound[FRAMES - buffer_frames - 60..FRAMES - buffer_frames]);
+                let buffered = obslog::since(log_from)
+                    .iter()
+                    .any(|(_, line)| line.contains("milliseconds of audio buffering"));
+                let report = format!(
+                    "  sender added 100 ms audio buffering: {before}/60 tones heard before, {after}/60 in the last second, receiver added buffering: {buffered}"
+                );
+                if before < 50 || after < 50 || buffered {
+                    recovery_failure = Some(report.clone());
+                }
+                lines.push(report);
+                continue;
             }
             let to_sound: Vec<f64> = (0..FRAMES)
                 .filter_map(|i| sound[i].map(|at| ms(at as i64 - pushed[i] as i64)))
@@ -3405,6 +3436,9 @@ unsafe fn run_smoke(
         }
         drop(shown);
         drop(heard);
+        if let Some(failure) = recovery_failure {
+            return Err(format!("buffered audio recovery failed: {failure}"));
+        }
         Ok(lines.join("\n"))
     }
 

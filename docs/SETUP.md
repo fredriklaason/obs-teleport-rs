@@ -122,6 +122,10 @@ connection. Its sound and every Teleport RS Audio Track source of the same
 sender play at the same delay, so the tracks stay in step with the
 picture. The tracks follow the new delay on reconnect or when you
 change "Show frames immediately".
+If the gaming PC starts buffering more audio than this delay allows,
+the affected audio can briefly drop out and then play later than the
+picture. The receiving PC logs "late audio" with the skipped packet count
+and both delays. The sound returns to the picture delay when it can.
 The picture can only change on one of OBS's render ticks, so it lands up
 to half a frame before the delay or half a frame and 3 ms after it (8 and
 11 ms at 60 fps).

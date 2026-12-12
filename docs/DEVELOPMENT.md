@@ -30,6 +30,12 @@ plugin with `obs_open_module`/`obs_init_module`, checks every source, filter
 and output type, and connects a receiver source to a sender filter on
 localhost. It does not touch your OBS profile or plugin folder.
 
+On macOS the smoke test also simulates the sender adding 100 ms of
+audio buffering while video continues. It checks for distinct tones in
+OBS's mix before and after the change and fails if the receiving OBS
+adds audio buffering. Run `cargo test -p engine --lib audio_timeline`
+for the deterministic timing tests on any platform.
+
 On macOS, run `cargo xtask smoke --drift --bundle <bundle.plugin>` to
 exercise clock differences and stalls for several minutes. Use the same
 build profile for the test sender on both versions. The report measures
