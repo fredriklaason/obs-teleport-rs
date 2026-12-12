@@ -58,6 +58,12 @@ pub struct Mixed {
     pub window: u64,
 }
 
+impl Mixed {
+    fn can_place(self, timestamp: u64) -> bool {
+        timestamp >= self.until.saturating_add(PLACE_AHEAD_NS)
+    }
+}
+
 /// Where OBS will play a source's next audio sample, as OBS works it out.
 /// One per source, for its whole life: OBS keeps its own across
 /// reconnects, and a new connection's timestamps carry on from it or jump.
@@ -112,7 +118,7 @@ impl AudioTimeline {
             // OBS places the packet at its timestamp, which ends any
             // lateness too, unless its time has passed.
             _ => {
-                if mixed.is_some_and(|m| timestamp < m.until + PLACE_AHEAD_NS) {
+                if mixed.is_some_and(|m| !m.can_place(timestamp)) {
                     return None;
                 }
                 self.late = 0;
@@ -249,6 +255,16 @@ pub struct AudioClock {
     pub lag: u64,
 }
 
+impl AudioClock {
+    /// The last completed window decides whether OBS can place a packet
+    /// now. Between callbacks, also compare with where the mixer would be
+    /// if it woke now. Otherwise the mixer phase can hide repeated misses.
+    fn late(self, stamp: u64) -> bool {
+        self.mixed
+            .is_some_and(|m| !m.can_place(stamp) || stamp < self.now.saturating_sub(self.lag))
+    }
+}
+
 /// Audio timing for one OBS source. Keep OBS's sample position across
 /// reconnects but learn the sender's buffering afresh on each connection.
 #[derive(Default)]
@@ -264,7 +280,7 @@ pub struct Playout {
 struct Misses {
     first: u64,
     last: u64,
-    count: u64,
+    skipped: u64,
     peak: u64,
 }
 
@@ -282,13 +298,13 @@ impl Playout {
 
     /// Packets left out in the current run of missed deadlines.
     pub fn skipped(&self) -> u64 {
-        self.misses.as_ref().map_or(0, |m| m.count)
+        self.misses.as_ref().map_or(0, |m| m.skipped)
     }
 
     /// Returns the timestamp and sample adjustment to hand OBS together.
     /// A buffered source normally follows the picture exactly. If OBS on
     /// the sender adds buffering, every subsequent packet can miss that
-    /// deadline. After 200 ms of rejected arrivals, use the same headroom
+    /// deadline. After 200 ms of late arrivals, use the same headroom
     /// as immediate playback, keeping the picture delay as a floor. Measure
     /// elapsed receiver time so a backlog delivered in a burst doesn't count.
     pub fn schedule(
@@ -313,8 +329,9 @@ impl Playout {
                 stamp = capture.saturating_add(needed);
             }
         }
-        // A brief run of good packets need not mean recovery. Wait for
-        // 200 ms without a miss before forgetting the previous ones.
+        // OBS can accept a late packet by playing it after the previous
+        // samples. That still leaves a hole when the mixer runs out. Track
+        // missed placement deadlines even on packets we can hand to OBS.
         if self
             .misses
             .as_ref()
@@ -322,36 +339,31 @@ impl Playout {
         {
             self.misses = None;
         }
-        if let Some(step) = self.timeline.adjust(stamp, frames, rate, clock.mixed) {
-            return Some((stamp, step));
+        if delay > 0 && clock.late(stamp) {
+            let misses = self.misses.get_or_insert(Misses {
+                first: clock.now,
+                last: clock.now,
+                skipped: 0,
+                peak: 0,
+            });
+            misses.last = clock.now;
+            misses.peak = misses.peak.max(Lead::needed(clock.now, capture, clock.lag));
+            if clock.now.saturating_sub(misses.first) >= RECOVER_NS {
+                let peak = misses.peak;
+                self.misses = None;
+                if peak > stamp.saturating_sub(capture) {
+                    self.lead.reset();
+                    stamp = capture.saturating_add(self.lead.update(clock.now, peak));
+                }
+            }
         }
-        if delay == 0 {
-            return None;
+        let step = self.timeline.adjust(stamp, frames, rate, clock.mixed);
+        if step.is_none()
+            && let Some(misses) = &mut self.misses
+        {
+            misses.skipped += 1;
         }
-        let misses = self.misses.get_or_insert(Misses {
-            first: clock.now,
-            last: clock.now,
-            count: 0,
-            peak: 0,
-        });
-        misses.last = clock.now;
-        misses.peak = misses.peak.max(Lead::needed(clock.now, capture, clock.lag));
-        if clock.now.saturating_sub(misses.first) < RECOVER_NS {
-            misses.count += 1;
-            return None;
-        }
-        // Cover the late packets in the burst, even if this one arrived
-        // sooner. Never reduce a lead in response to a missed deadline.
-        let peak = misses.peak;
-        self.misses = None;
-        if peak <= stamp.saturating_sub(capture) {
-            return None;
-        }
-        self.lead.reset();
-        let stamp = capture.saturating_add(self.lead.update(clock.now, peak));
-        self.timeline
-            .adjust(stamp, frames, rate, clock.mixed)
-            .map(|step| (stamp, step))
+        step.map(|step| (stamp, step))
     }
 }
 
@@ -761,6 +773,106 @@ mod tests {
                 }
             }
             assert_eq!(heard, 120, "phase {phase}");
+        }
+    }
+
+    // The picture can almost cover an increase in audio buffering. OBS
+    // accepts enough packets between dropouts that a run of rejected
+    // packets alone never triggers recovery. Check what the mixer plays.
+    fn check_intermittent_audio(frames: u32, delay: u64, delivery: u64, added: u64, jitter: u64) {
+        // Change the sender after 240 packets. Allow 60 packets to
+        // settle, then require continuous playback for the remaining 180.
+        const CHANGE: u64 = 240;
+        const SETTLED: u64 = CHANGE + 60;
+        const START: u64 = 10_000_000_000;
+        let ns = |samples: u64| samples * 1_000_000_000 / u64::from(RATE);
+        let window = ns(1024);
+        for phase in 0..10 {
+            let mut mixer = Mixer::default();
+            let mut playout = Playout::default();
+            let mut end = START - window + phase * window / 10;
+            let mut lost = 0;
+            let mut silent = 0;
+            for i in 0..480 {
+                let capture = START + ns(i * u64::from(frames));
+                let now = capture
+                    + delivery
+                    + (i * 73 % 101) * jitter / 100
+                    + if i >= CHANGE { added } else { 0 };
+                while end + window <= now {
+                    let before = mixer.queue.len();
+                    mixer.mix(end, end + window);
+                    if i >= SETTLED && mixer.queue.len() == before {
+                        silent += 1;
+                    }
+                    end += window;
+                }
+                let clock = mix_clock(now, 0, now - end);
+                let Some((stamp, step)) = playout.schedule(capture, frames, RATE, delay, clock)
+                else {
+                    if !(CHANGE..SETTLED).contains(&i) {
+                        lost += 1;
+                    }
+                    continue;
+                };
+                if i < CHANGE {
+                    assert_eq!(stamp, capture + delay);
+                } else {
+                    assert!(stamp >= capture + delay);
+                    assert!(stamp <= capture + delivery + added + jitter + 10_000_000);
+                }
+                let out = frames.saturating_add_signed(step);
+                mixer.output(stamp, std::iter::repeat_n(stamp as f64, out as usize));
+            }
+            assert_eq!(mixer.placed_late, 0, "OBS added buffering at phase {phase}");
+            assert_eq!(
+                (lost, silent),
+                (0, 0),
+                "rejected packets and silent mixer windows at phase {phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffered_audio_just_past_the_picture_delay_stays_audible() {
+        // The 60 Hz OBS smoke test, with 11 ms delivery and a 100 ms step.
+        for delay in [95_000_000, 110_000_000] {
+            check_intermittent_audio(800, delay, 11_000_000, 100_000_000, 0);
+        }
+    }
+
+    #[test]
+    fn buffered_obs_blocks_stay_audible_with_jitter_after_a_buffering_step() {
+        // Real OBS blocks, 22–28 ms old at delivery, then four extra windows.
+        for delay in [95_000_000, 110_000_000] {
+            check_intermittent_audio(1024, delay, 22_000_000, 85_333_333, 6_000_000);
+        }
+    }
+
+    #[test]
+    fn buffered_audio_can_start_inside_the_placement_margin() {
+        // Each packet is 1 ms ahead of the mix, but OBS needs 2 ms
+        // to place it at startup. Waiting for an already-past timestamp
+        // would leave this source silent indefinitely.
+        let mut playout = Playout::default();
+        for i in 0..100 {
+            let capture = 10_000_000_000 + i * 21_333_333;
+            let clock = mix_clock(capture + 22_000_000, 0, 0);
+            let packet = playout.schedule(capture, FRAMES, RATE, 23_000_000, clock);
+            if i >= 15 {
+                assert!(packet.is_some(), "silent at packet {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn receiver_buffering_can_already_cover_the_sender_delay() {
+        let mut playout = Playout::default();
+        for i in 0..200 {
+            let capture = 10_000_000_000 + i * 21_333_333;
+            let clock = mix_clock(capture + 111_000_000, 21_333_333, 0);
+            let packet = playout.schedule(capture, FRAMES, RATE, 95_000_000, clock);
+            assert_eq!(packet, Some((capture + 95_000_000, 0)));
         }
     }
 

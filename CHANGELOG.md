@@ -5,6 +5,13 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.4 (2026-12-12)
+
+- Fixed intermittent audio dropouts that could continue after switching
+  games if OBS on the gaming PC added audio buffering.
+- Update the streaming PC to get the fix. The gaming PC can stay on its
+  current version.
+
 ## 1.8.3 (2026-12-12)
 
 - Game audio now recovers automatically if OBS on the gaming PC adds

@@ -36,6 +36,13 @@ OBS's mix before and after the change and fails if the receiving OBS
 adds audio buffering. Run `cargo test -p engine --lib audio_timeline`
 for the deterministic timing tests on any platform.
 
+To reproduce the intermittent dropouts from 1.8.3, run
+`cargo test -p engine --lib audio_timeline::tests::buffered_`. The tests
+run the simulated OBS mixer at ten offsets with 95 and 110 ms of picture
+delay. They check both 60 Hz packets and 1,024-sample OBS blocks with
+up to 6 ms of jitter. Once playback settles, every packet must reach OBS
+and every mix window must play samples.
+
 On macOS, run `cargo xtask smoke --drift --bundle <bundle.plugin>` to
 exercise clock differences and stalls for several minutes. Use the same
 build profile for the test sender on both versions. The report measures

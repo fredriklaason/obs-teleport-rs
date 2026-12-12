@@ -627,11 +627,14 @@ out darker on the receiver.
 - **Late audio** (`engine::audio_timeline::Playout`). OBS on the sender
   can increase its audio buffering while video continues. Packet timestamps
   stay continuous, so the receiver can count zero audio gaps even when
-  every packet misses its playback time. After 200 ms of repeated
-  misses, the affected source covers the largest delay those packets
-  needed, then uses the adaptive lead from "Show frames immediately".
-  A stretch of 200 ms without a miss starts the measurement over.
-  The lead accounts for buffering in the receiving mixer. The source returns
+  every packet misses its playback time. OBS can still accept some late
+  packets by appending them to the previous samples while leaving gaps
+  in the mix. The source checks each timestamp against the last mixed
+  window and the receiver clock minus OBS's own audio buffering, even
+  when it hands the packet to OBS. After 200 ms of repeated misses it
+  covers the largest delay those packets needed, then uses the adaptive
+  lead from "Show frames immediately". A stretch of 200 ms without a
+  miss starts the measurement over. The source returns
   to the picture delay once that covers the lead again. The picture,
   local device sync and other sources keep their timing. Reconnecting
   resets the lead and preserves OBS's sample position.
