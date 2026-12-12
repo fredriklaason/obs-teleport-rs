@@ -631,11 +631,17 @@ out darker on the receiver.
   packets by appending them to the previous samples while leaving gaps
   in the mix. The source checks each timestamp against the last mixed
   window and the receiver clock minus OBS's own audio buffering, even
-  when it hands the packet to OBS. After 200 ms of repeated misses it
-  covers the largest delay those packets needed, then uses the adaptive
-  lead from "Show frames immediately". A stretch of 200 ms without a
-  miss starts the measurement over. The source returns
-  to the picture delay once that covers the lead again. The picture,
+  when it hands the packet to OBS. Both playback modes raise the audio
+  delay after three groups of misses spanning at least 200 ms. Each
+  group starts at least 80 ms after the previous one, measured on the
+  receiver clock. The median of their peak delays covers recurring
+  stalls without letting one old backlog set the delay. After a real
+  miss at the picture delay, packets with less than 5 ms to spare
+  count toward recovery too. The adaptive lead already tracks these.
+  A gap of 1,080 ms clears the history, allowing for jitter
+  around stalls that happen once a second. The adaptive lead then
+  tracks delivery as usual. Buffered sound returns to the picture
+  delay when that covers the lead again. The picture,
   local device sync and other sources keep their timing. Reconnecting
   resets the lead and preserves OBS's sample position.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A

@@ -30,11 +30,28 @@ plugin with `obs_open_module`/`obs_init_module`, checks every source, filter
 and output type, and connects a receiver source to a sender filter on
 localhost. It does not touch your OBS profile or plugin folder.
 
-On macOS the smoke test also simulates the sender adding 100 ms of
-audio buffering while video continues. It checks for distinct tones in
-OBS's mix before and after the change and fails if the receiving OBS
-adds audio buffering. Run `cargo test -p engine --lib audio_timeline`
-for the deterministic timing tests on any platform.
+On macOS the smoke test adds 100 ms of sender audio buffering in both
+playback modes. A third run stalls audio for 100 ms every 333 ms while
+video continues. Each run checks for at least 50 distinct tones out of
+60 in OBS's mix before the change and in the final second. Immediate
+playback must also meet that threshold 0.6–1.6 s after the change.
+Any new audio buffering in the receiving OBS fails the check. Run
+`cargo run --release -p xtask -- smoke --release` for an optimized sender
+and plugin.
+
+Run `cargo test -p engine --lib audio_timeline` for deterministic timing
+tests on any platform. The `audio_timeline::tests::chaos` cases count
+silent mixer windows during repeated stalls, two increases in sender
+buffering, jitter and a backlog draining. They exercise 480, 800 and
+1,024 samples per packet and check that extra delay subsides when
+delivery returns to normal.
+
+The same suite runs 20,000 deterministic scheduler cases with 44.1, 48
+and 96 kHz audio, clock drift up to ±500 ppm, varying mixer offsets,
+sender buffering and recurring stalls. Every packet in the last eight
+seconds of each 16-second case must be scheduled. The default seed is 7.
+To try another sequence or replay a failure, run
+`TELEPORT_AUDIO_SEED=42 cargo test -p engine --lib jitter_near_the_deadline`.
 
 To reproduce the intermittent dropouts from 1.8.3, run
 `cargo test -p engine --lib audio_timeline::tests::buffered_`. The tests

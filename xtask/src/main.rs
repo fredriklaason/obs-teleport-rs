@@ -2557,8 +2557,8 @@ unsafe fn run_smoke(
     /// (engine), push → the render tick that shows the frame and push → its
     /// sound in OBS's mix (receiving OBS), how far the picture trails its
     /// sound, and tick → raw output (sending OBS).
-    /// A separate 180p60 run checks the audio mix after a buffering
-    /// change, keeping the video workload low on software renderers.
+    /// Separate 180p60 runs check the audio mix after buffering changes
+    /// and repeated stalls, keeping the video workload low on software renderers.
     ///
     /// # Safety
     /// libobs is running with the plugin loaded; runs after
@@ -2960,19 +2960,27 @@ unsafe fn run_smoke(
         // the next, and a delayed source before it shifts its sound. Test
         // the sender's 100 ms buffering step before the readback runs,
         // which can select a full second of delay on software renderers.
-        let runs: [(bool, Option<u64>, usize); 5] = [
-            (true, None, 0),
-            (false, None, 6),
-            (false, None, 0),
-            (false, Some(0), 0),
-            (false, Some(5_000_000), 0),
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Fault {
+            None,
+            Buffer,
+            Stalls,
+        }
+        let runs = [
+            (true, None, Fault::None),
+            (true, None, Fault::Buffer),
+            (false, None, Fault::Buffer),
+            (false, None, Fault::Stalls),
+            (false, None, Fault::None),
+            (false, Some(0), Fault::None),
+            (false, Some(5_000_000), Fault::None),
         ];
-        let mut recovery_failure = None;
-        for (unbuffered, map_after, buffer_frames) in runs {
+        let mut recovery_failures = Vec::new();
+        for (unbuffered, map_after, fault) in runs {
             // Keep the 1080p latency runs unchanged. The recovery test
             // needs the picture delay below the 100 ms audio step, even
             // with two decoders and software rendering on a CI runner.
-            let (w, h) = if buffer_frames > 0 {
+            let (w, h) = if fault != Fault::None {
                 resize(VideoInfo {
                     base_width: 320,
                     base_height: 180,
@@ -3045,7 +3053,8 @@ unsafe fn run_smoke(
             const WARM_UP: usize = 120;
             const BUFFER_AT: usize = 120;
             let interval = Duration::from_nanos(16_666_667);
-            let push = |i: usize, at: u64| {
+            let mut next_audio = 0;
+            let mut push = |i: usize, at: u64| {
                 let planes = [
                     Plane {
                         data: &lumas[i % LEVELS],
@@ -3063,17 +3072,19 @@ unsafe fn run_smoke(
                 let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes)
                     .expect("valid frame");
                 sender.push_video(&frame, at, &color);
-                // Pause only the audio callback, then keep sending at the
-                // original rate with continuous timestamps, now behind video.
-                let delay = if i < WARM_UP + BUFFER_AT {
-                    0
-                } else {
-                    buffer_frames
+                // Keep capture timestamps continuous through a 100 ms
+                // buffering step, or stall audio for 100 ms every third of
+                // a second and flush the backlog. Video never waits.
+                let due = match (fault, i.checked_sub(WARM_UP + BUFFER_AT)) {
+                    (Fault::Buffer, Some(_)) => i - 6,
+                    (Fault::Stalls, Some(n)) if n % 20 < 6 => return,
+                    _ => i,
                 };
-                if delay == 0 || i >= WARM_UP + BUFFER_AT + delay {
-                    let sound = &audio_planes[(i - delay) % LEVELS];
-                    let ts = at - delay as u64 * interval.as_nanos() as u64;
+                while next_audio <= due {
+                    let sound = &audio_planes[next_audio % LEVELS];
+                    let ts = at - (i - next_audio) as u64 * interval.as_nanos() as u64;
                     sender.push_audio(0, &[sound, sound], AUDIO_FRAMES as u32, tone::RATE, ts);
+                    next_audio += 1;
                 }
             };
             let mut lagged_at_start = 0;
@@ -3148,7 +3159,7 @@ unsafe fn run_smoke(
             }
             drop(probe);
             drop(sender);
-            if buffer_frames > 0 {
+            if fault != Fault::None {
                 resize(VideoInfo { ..original })?;
             }
 
@@ -3217,20 +3228,34 @@ unsafe fn run_smoke(
                     sound[i].get_or_insert(at);
                 }
             }
-            if buffer_frames > 0 {
+            if fault != Fault::None {
                 // Count distinct tones in the actual OBS mix. Packet counts
                 // and latency medians alone both miss a silent tail.
                 let count = |slice: &[Option<u64>]| slice.iter().flatten().count();
                 let before = count(&sound[BUFFER_AT - 60..BUFFER_AT]);
-                let after = count(&sound[FRAMES - buffer_frames - 60..FRAMES - buffer_frames]);
+                // Catch the slower immediate-mode recovery even if the
+                // final second has sound again.
+                let end = next_audio - WARM_UP;
+                let tail = count(&sound[end - 60..end]);
+                let after = if unbuffered {
+                    tail.min(count(&sound[BUFFER_AT + 36..BUFFER_AT + 96]))
+                } else {
+                    tail
+                };
                 let buffered = obslog::since(log_from)
                     .iter()
                     .any(|(_, line)| line.contains("milliseconds of audio buffering"));
+                let mode = if unbuffered { "immediate" } else { "buffered" };
+                let event = match fault {
+                    Fault::Buffer => "100 ms of added sender buffering",
+                    Fault::Stalls => "100 ms audio stalls every 333 ms",
+                    Fault::None => unreachable!(),
+                };
                 let report = format!(
-                    "  sender added 100 ms audio buffering: {before}/60 tones heard before, {after}/60 in the last second, receiver added buffering: {buffered}"
+                    "  {mode} playback, {event}: {before}/60 tones heard before, {after}/60 after, receiver added buffering: {buffered}"
                 );
                 if before < 50 || after < 50 || buffered {
-                    recovery_failure = Some(format!(
+                    recovery_failures.push(format!(
                         "{report}, {shown_count}/{FRAMES} frames shown, {} audio level changes, {lagged} lagged frames, average render {:.1} ms",
                         heard.lock().unwrap().1.len(),
                         frame_time as f64 / 1e6,
@@ -3481,8 +3506,11 @@ unsafe fn run_smoke(
         }
         drop(shown);
         drop(heard);
-        if let Some(failure) = recovery_failure {
-            return Err(format!("buffered audio recovery failed: {failure}"));
+        if !recovery_failures.is_empty() {
+            return Err(format!(
+                "audio recovery failed: {}",
+                recovery_failures.join("\n")
+            ));
         }
         Ok(lines.join("\n"))
     }

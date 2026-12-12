@@ -5,6 +5,17 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.5 (2026-12-12)
+
+- With buffered playback, game audio now recovers from repeated stalls
+  even when they happen a second apart.
+- With immediate playback, sound returns sooner when OBS on the gaming
+  PC adds audio buffering.
+- A single backlog of late audio packets no longer sets the playback
+  delay for the next several seconds.
+- Update the streaming PC to get these fixes. The gaming PC can stay on
+  its current version.
+
 ## 1.8.4 (2026-12-12)
 
 - Fixed intermittent audio dropouts that could continue after switching

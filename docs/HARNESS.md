@@ -341,6 +341,7 @@ relays whole protocol messages so it can break them. Faults:
 
 | Fault | What happens |
 |---|---|
+| `audio-buffer` | The sender holds audio back by 2, 4, 6 or 10 OBS blocks (43–213 ms) for 3 s while video continues, then releases the backlog in order |
 | `link-cut` | The link sends half of the next video message and closes both sides |
 | `link-stall` | No sender byte passes for 200 ms to 2 s |
 | `link-slow` | The link carries 30 % of its rate for 2 to 5 s |
@@ -355,17 +356,21 @@ relays whole protocol messages so it can break them. Faults:
 For `path-dies` the sender is reachable over two links that share the
 faults above: the receiver remembers the first and finds the second by
 mDNS (announced under a made-up id on loopback). If discovery does not
-find it within 5 s the run goes without this fault. A frame pushed after
-the path dies must be shown within 1 s, while it is still dead; the
-detail says when the sender let the old connection go.
+find it within 5 s the run goes without this fault. Fresh audio and video
+must arrive within 1 s while the path is still dead. The detail says
+when the sender let the old connection go.
 
 For the whole run the sender's clock runs 100 ppm fast or slow (picked by
 the seed): the link rewrites every sender-clock time it relays (video,
 part and audio timestamps, and the sender's times in each Pong), so the
 receiver sees a drifting sender with no hook in the engine.
 
-After each fault (or its end, for one that lasts), a frame pushed after it
-must be shown within 3 s, plus the 2 s keyframe interval for H.264/HEVC.
+Recovery requires a new video frame and three consecutive audio packets
+captured after the fault ends. The limit is 3 s plus the 2 s keyframe
+interval for H.264/HEVC, with the tighter deadline above for `path-dies`.
+The `audio-buffer` fault also checks both streams during the last second
+before the backlog drains. These checks cover transport. The
+[OBS smoke test](DEVELOPMENT.md) checks what reaches the actual mix.
 Throughout, frames are shown in order within a connection and once, none
 between a disconnect and the next connect, the picture is never blanked
 (the receiver holds its last frame for 5 s, the plugin's default, and
