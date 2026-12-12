@@ -20,8 +20,7 @@ use serde::Serialize;
 use crate::live::{self, Live, Picture, Window, mib};
 use crate::scenario::{Check, Percentiles, Scenario};
 
-/// After a fault (or its end, for one that lasts), a frame pushed after it
-/// must be shown within this long ...
+/// After a fault ends, fresh audio and video must arrive within this long ...
 pub const RECOVERY_LIMIT: Duration = Duration::from_secs(3);
 /// ... plus one keyframe interval for H.264/HEVC (the plugin's default),
 /// which may have to wait for the next keyframe.
@@ -72,9 +71,11 @@ pub enum Fault {
     /// The path the receiver is on goes silent both ways for 2 to 6 s, as a
     /// pulled cable does, while another path to the sender works.
     PathDies,
+    /// OBS buffers sound on the sender while video continues normally.
+    AudioBuffer,
 }
 
-const ALL: [Fault; 10] = [
+const ALL: [Fault; 11] = [
     Fault::LinkCut,
     Fault::LinkStall,
     Fault::LinkSlow,
@@ -85,6 +86,7 @@ const ALL: [Fault; 10] = [
     Fault::TimestampRestart,
     Fault::TimestampJitter,
     Fault::PathDies,
+    Fault::AudioBuffer,
 ];
 
 /// SplitMix64: small, seedable and the same on every platform.
@@ -421,6 +423,7 @@ fn stream(
         // How long recovery took, and its limit, for a fault that measures
         // it while it lasts.
         let mut during = None;
+        let mut buffered_ok = true;
         let detail = match fault {
             Fault::LinkCut => {
                 link.cut();
@@ -489,6 +492,19 @@ fn stream(
                 live.jitter_ns = 0;
                 "±2 ms for 3 s".to_string()
             }
+            Fault::AudioBuffer => {
+                let blocks = rng.pick(&[2, 4, 6, 10]);
+                live.audio_delay = Duration::from_nanos(crate::audio::offset_ns(blocks));
+                let ms = live.audio_delay.as_millis();
+                // Check the final second before flushing too. Otherwise
+                // the flush alone could count as successful recovery.
+                live.tick(Instant::now() + Duration::from_secs(2));
+                live.sink.watch(live.now_ns());
+                live.tick(Instant::now() + Duration::from_secs(1));
+                buffered_ok = live.sink.watched().is_some();
+                live.audio_delay = Duration::ZERO;
+                format!("{ms} ms for 3 s, then flush")
+            }
             Fault::PathDies => {
                 let d = Duration::from_secs_f64(rng.range((2.0, 6.0)));
                 let (detail, recovery_ms) = path_dies(&mut live, d);
@@ -498,7 +514,7 @@ fn stream(
         };
         let (recovery_ms, limit) = match during {
             Some(during) => during,
-            // Recovery: a frame pushed from now on is shown.
+            // Recovery requires fresh video and continuous audio.
             None => {
                 let from = Instant::now();
                 live.sink.watch(live.now_ns());
@@ -516,9 +532,12 @@ fn stream(
         let window = live.sink.take_window();
         add(&mut result.totals, &window);
         let mut violations = violations(&window);
+        if !buffered_ok {
+            violations.push("no fresh audio/video pair while the sender buffered audio".into());
+        }
         match recovery_ms {
             None => violations.push(format!(
-                "no fresh frame within {} s",
+                "no fresh audio/video pair within {} s",
                 (limit + OVERTIME).as_secs()
             )),
             Some(ms) if ms > limit.as_secs_f64() * 1e3 => violations.push(format!(

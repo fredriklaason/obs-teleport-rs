@@ -208,12 +208,34 @@ struct SinkState {
     audio_next: Option<u64>,
     audio_previous: Option<(u64, u64)>,
     window: Window,
-    /// Push time from which a shown frame counts as fresh, and when the
-    /// first such frame was shown.
-    watch: Option<(u64, Option<Instant>)>,
+    watch: Option<Recovery>,
     status: Option<Status>,
     /// Audio packet `n`'s true capture time is `audio_t0 + offset_ns(n)`.
     audio_t0: u64,
+}
+
+/// A queued frame or an isolated audio packet cannot prove recovery.
+struct Recovery {
+    from: u64,
+    video: Option<Instant>,
+    audio: Option<Instant>,
+    consecutive: u32,
+}
+
+impl Recovery {
+    fn audio(&mut self, capture: u64, contiguous: bool) {
+        if self.audio.is_some() || capture < self.from {
+            return;
+        }
+        self.consecutive = if contiguous { self.consecutive + 1 } else { 1 };
+        if self.consecutive == 3 {
+            self.audio = Some(Instant::now());
+        }
+    }
+
+    fn complete(&self) -> Option<Instant> {
+        Some(self.video?.max(self.audio?))
+    }
 }
 
 impl SinkState {
@@ -282,15 +304,18 @@ impl LiveSink {
         std::mem::take(&mut s.window)
     }
 
-    /// From now on, note when the first frame pushed at or after
-    /// `pushed_ns` is shown.
-    pub fn watch(&self, pushed_ns: u64) {
-        self.state.lock().unwrap().watch = Some((pushed_ns, None));
+    /// Wait for both fresh video and three consecutive new audio packets.
+    pub fn watch(&self, from: u64) {
+        self.state.lock().unwrap().watch = Some(Recovery {
+            from,
+            video: None,
+            audio: None,
+            consecutive: 0,
+        });
     }
 
-    /// When the watched-for frame was shown, if it was.
     pub fn watched(&self) -> Option<Instant> {
-        self.state.lock().unwrap().watch.and_then(|w| w.1)
+        self.state.lock().unwrap().watch.as_ref()?.complete()
     }
 
     pub fn connections(&self) -> u64 {
@@ -356,10 +381,10 @@ impl FrameSink for LiveSink {
         s.window
             .video_offset
             .add((timestamp_ns as f64 - slot.timestamp_ns as f64) / 1e6);
-        if let Some((from, seen @ None)) = &mut s.watch
-            && slot.pushed_ns >= *from
+        if let Some(watch) = &mut s.watch
+            && slot.pushed_ns >= watch.from
         {
-            *seen = Some(at);
+            watch.video.get_or_insert(at);
         }
     }
 
@@ -386,8 +411,12 @@ impl FrameSink for LiveSink {
             Some(next) => s.window.audio_gaps += n - next,
             None => {}
         }
-        s.audio_next = Some(n + 1);
         let truth = s.audio_t0 + audio::offset_ns(n);
+        let contiguous = s.audio_next == Some(n);
+        if let Some(watch) = &mut s.watch {
+            watch.audio(truth, contiguous);
+        }
+        s.audio_next = Some(n + 1);
         s.window
             .audio_offset
             .add((frame.timestamp_ns as f64 - truth as f64) / 1e6);
@@ -459,6 +488,8 @@ pub struct Live {
     video_base: (Instant, u64),
     next_video: u64,
     next_audio: u64,
+    /// Hold delivery without changing capture timestamps.
+    pub audio_delay: Duration,
     /// Added to every video timestamp: a source whose clock restarted.
     pub video_offset_ns: i64,
     /// Video timestamps move by up to this much either way.
@@ -504,6 +535,7 @@ impl Live {
             video_base: (Instant::now(), 0),
             next_video: 0,
             next_audio: 0,
+            audio_delay: Duration::ZERO,
             video_offset_ns: 0,
             jitter_ns: 0,
             jitter_state: 0x9E37_79B9_7F4A_7C15,
@@ -812,7 +844,9 @@ impl Live {
         loop {
             let (base_at, base_index) = self.video_base;
             let video_due = base_at + self.interval * (self.next_video - base_index) as u32;
-            let audio_due = self.start + Duration::from_nanos(audio::offset_ns(self.next_audio));
+            let audio_due = self.start
+                + self.audio_delay
+                + Duration::from_nanos(audio::offset_ns(self.next_audio));
             let due = video_due.min(audio_due);
             if due > until {
                 wait(until);
@@ -951,6 +985,30 @@ fn wait(until: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_needs_fresh_video_and_consecutive_audio_after_the_fault() {
+        let mut recovery = Recovery {
+            from: 100,
+            video: None,
+            audio: None,
+            consecutive: 0,
+        };
+        recovery.audio(97, true);
+        recovery.audio(98, true);
+        recovery.audio(99, true);
+        recovery.audio(100, true);
+        recovery.audio(101, true);
+        assert!(recovery.audio.is_none());
+        recovery.audio(104, false);
+        recovery.audio(105, true);
+        assert!(recovery.audio.is_none());
+        recovery.audio(106, true);
+        assert!(recovery.complete().is_none());
+        let shown = Instant::now();
+        recovery.video = Some(shown);
+        assert_eq!(recovery.complete(), Some(shown));
+    }
 
     #[test]
     fn durations_read_with_or_without_a_unit() {

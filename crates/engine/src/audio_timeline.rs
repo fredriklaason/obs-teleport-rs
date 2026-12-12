@@ -281,7 +281,47 @@ struct Misses {
     first: u64,
     last: u64,
     skipped: u64,
-    peak: u64,
+    group_start: u64,
+    group: usize,
+    peaks: [u64; 3],
+}
+
+impl Misses {
+    // Packets released together after a stall provide one observation,
+    // regardless of the size of the backlog. Require three groups, so
+    // even a link that drains in two bursts won't move the sound.
+    const GROUP_NS: u64 = 80_000_000;
+    const RECOVER_NS: u64 = 200_000_000;
+    // Keep once-a-second stalls together even when the next packet
+    // falls just across the second boundary.
+    const EXPIRE_NS: u64 = LEAD_SPAN_NS + Self::GROUP_NS;
+
+    fn new(now: u64) -> Self {
+        Self {
+            first: now,
+            last: now,
+            skipped: 0,
+            group_start: now,
+            group: 0,
+            peaks: [0; 3],
+        }
+    }
+
+    fn record(&mut self, now: u64, needed: u64) -> Option<u64> {
+        self.last = now;
+        if self.group < 2 && now.saturating_sub(self.group_start) >= Self::GROUP_NS {
+            self.group_start = now;
+            self.group += 1;
+        }
+        self.peaks[self.group] = self.peaks[self.group].max(needed);
+        if self.group < 2 || now.saturating_sub(self.first) < Self::RECOVER_NS {
+            return None;
+        }
+        // Cover a peak seen twice, without letting one old backlog
+        // set the audio delay for the next several seconds.
+        self.peaks.sort_unstable();
+        Some(self.peaks[1])
+    }
 }
 
 impl Playout {
@@ -304,9 +344,9 @@ impl Playout {
     /// Returns the timestamp and sample adjustment to hand OBS together.
     /// A buffered source normally follows the picture exactly. If OBS on
     /// the sender adds buffering, every subsequent packet can miss that
-    /// deadline. After 200 ms of late arrivals, use the same headroom
-    /// as immediate playback, keeping the picture delay as a floor. Measure
-    /// elapsed receiver time so a backlog delivered in a burst doesn't count.
+    /// deadline. In either playback mode, increase the lead after three
+    /// groups of misses spanning at least 200 ms on the receiver clock.
+    /// Keep the picture delay as a floor.
     pub fn schedule(
         &mut self,
         capture: u64,
@@ -315,7 +355,6 @@ impl Playout {
         delay: u64,
         clock: AudioClock,
     ) -> Option<(u64, i32)> {
-        const RECOVER_NS: u64 = 200_000_000;
         if self.delay != Some(delay) {
             self.reset_connection();
             self.delay = Some(delay);
@@ -335,21 +374,22 @@ impl Playout {
         if self
             .misses
             .as_ref()
-            .is_some_and(|m| clock.now.saturating_sub(m.last) >= RECOVER_NS)
+            .is_some_and(|m| clock.now.saturating_sub(m.last) >= Misses::EXPIRE_NS)
         {
             self.misses = None;
         }
-        if delay > 0 && clock.late(stamp) {
-            let misses = self.misses.get_or_insert(Misses {
-                first: clock.now,
-                last: clock.now,
-                skipped: 0,
-                peak: 0,
-            });
-            misses.last = clock.now;
-            misses.peak = misses.peak.max(Lead::needed(clock.now, capture, clock.lag));
-            if clock.now.saturating_sub(misses.first) >= RECOVER_NS {
-                let peak = misses.peak;
+        // After a real miss, count packets that only just fit as
+        // evidence of recurring pressure. Otherwise jitter can put
+        // alternate stalls either side of the deadline and reset the
+        // history. An active Lead already tracks these near misses.
+        let near = self.misses.is_some()
+            && self.lead.current().is_none()
+            && clock.mixed.is_some()
+            && Lead::needed(clock.now, capture, clock.lag) > delay;
+        if near || clock.late(stamp) {
+            let misses = self.misses.get_or_insert_with(|| Misses::new(clock.now));
+            let needed = Lead::needed(clock.now, capture, clock.lag);
+            if let Some(peak) = misses.record(clock.now, needed) {
                 self.misses = None;
                 if peak > stamp.saturating_sub(capture) {
                     self.lead.reset();
@@ -398,6 +438,7 @@ pub fn stretch(plane: &[f32], step: i32, out: &mut Vec<f32>) {
 
 #[cfg(test)]
 mod tests {
+    mod chaos;
     use super::*;
 
     const RATE: u32 = 48_000;
