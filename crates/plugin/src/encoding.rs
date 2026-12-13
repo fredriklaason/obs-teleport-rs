@@ -192,33 +192,45 @@ pub fn encoding(settings: DataRef<'_>) -> Option<Encoding> {
     })
 }
 
-/// The requested encoder if OBS has it and it fits the codec, else the first
-/// preferred one OBS has.
-fn pick_encoder(encoding: &Encoding) -> Option<String> {
-    let available = obs::video_encoder_types();
+/// Encoders to try in preference order: the user's explicit choice (if
+/// available and compatible), then [`PREFERRED`] hardware-first encoders,
+/// then any other compatible encoder OBS registered.
+fn encoder_candidates(encoding: &Encoding, available: &[obs::EncoderType]) -> Vec<String> {
     let fits = |id: &str| {
         available
             .iter()
             .any(|e| e.id == id && codec_of(&e.codec) == Some(encoding.codec))
     };
+    let mut order = Vec::new();
+    let mut push_unique = |id: &str| {
+        if !order.iter().any(|existing: &String| existing == id) {
+            order.push(id.to_owned());
+        }
+    };
     if encoding.encoder != AUTOMATIC {
         if fits(&encoding.encoder) {
-            return Some(encoding.encoder.clone());
+            push_unique(&encoding.encoder);
+        } else {
+            obs::log!(
+                Level::Warning,
+                "encoder '{}' is unavailable; picking one automatically",
+                encoding.encoder
+            );
         }
-        obs::log!(
-            Level::Warning,
-            "encoder '{}' is unavailable; picking one automatically",
-            encoding.encoder
-        );
     }
-    let preferred = PREFERRED.iter().find(|(c, _)| *c == encoding.codec)?.1;
-    if let Some(id) = preferred.iter().find(|id| fits(id)) {
-        return Some((*id).to_owned());
+    if let Some((_, preferred)) = PREFERRED.iter().find(|(c, _)| *c == encoding.codec) {
+        for id in *preferred {
+            if fits(id) {
+                push_unique(id);
+            }
+        }
     }
-    available
-        .iter()
-        .find(|e| codec_of(&e.codec) == Some(encoding.codec))
-        .map(|e| e.id.clone())
+    for encoder in available {
+        if codec_of(&encoder.codec) == Some(encoding.codec) {
+            push_unique(&encoder.id);
+        }
+    }
+    order
 }
 
 /// Low-latency settings for encoder `id`: constant bitrate (kbps), a
@@ -268,66 +280,88 @@ pub struct Stream {
 }
 
 /// Creates the encoder for `encoding` on `video`, attaches it to the stopped
-/// encoded `output` and initializes it. Returns the stream description, or
-/// `None` (logged) if no encoder could start.
+/// encoded `output` and initializes it. Falls back to the next compatible
+/// encoder if a preferred hardware encoder fails to create or start (e.g.
+/// session limits, driver issues, or unsupported format). Returns the stream
+/// description, or `None` (logged) if no encoder could start.
 pub fn start_encoder(output: OutputRef, encoding: &Encoding, video: VideoRef) -> Option<Stream> {
-    let Some(id) = pick_encoder(encoding) else {
+    let available = obs::video_encoder_types();
+    let candidates = encoder_candidates(encoding, &available);
+    if candidates.is_empty() {
         obs::log!(
             Level::Error,
             "no {:?} encoder is available; choose another codec",
             encoding.codec
         );
         return None;
-    };
-    // QSV's setting is a 16-bit field, including for live updates.
-    let ceiling = if id.starts_with("obs_qsv11") {
-        encoding.bitrate_kbps.min(i64::from(u16::MAX))
-    } else {
-        encoding.bitrate_kbps
-    };
-    let rate = if !encoding.adaptive {
-        None
-    } else if EncoderHandle::supports_bitrate_update(&id) {
-        Some(engine::sender::Bitrate::new(ceiling as u32))
-    } else {
-        obs::log!(
-            Level::Warning,
-            "encoder '{id}' cannot change bitrate while active, using fixed bitrate"
-        );
-        None
-    };
-    let initial = rate.as_ref().map_or(ceiling, |r| i64::from(r.kbps()));
-    let settings = encoder_settings(&id, encoding.codec, initial, encoding.keyframe_seconds);
-    let Some(encoder) = EncoderHandle::video(&id, c"Teleport RS", &settings, video) else {
-        obs::log!(Level::Error, "could not create encoder '{id}'");
-        return None;
-    };
-    output.set_video_encoder(&encoder);
-    drop(encoder);
-    let info = video.info()?;
-    if !output.can_begin_data_capture() || !output.initialize_encoders() {
-        obs::log!(Level::Error, "encoder '{id}' failed to start");
-        return None;
     }
-    obs::log!(
-        Level::Info,
-        "encoding {:?} with '{id}' at {} kbps, a keyframe every {} s",
-        encoding.codec,
-        initial,
-        encoding.keyframe_seconds
-    );
-    Some(Stream {
-        rate,
-        info: VideoInfo {
-            width: info.width,
-            height: info.height,
-            color: bridge::color_info(&info.color),
-            transfer: match video.trc() {
-                Trc::Pq => Transfer::Pq,
-                Trc::Hlg => Transfer::Hlg,
-                Trc::Default => Transfer::Sdr,
+    let info = video.info()?;
+    for (index, id) in candidates.iter().enumerate() {
+        let has_fallback = index + 1 < candidates.len();
+        // QSV's setting is a 16-bit field, including for live updates.
+        let ceiling = if id.starts_with("obs_qsv11") {
+            encoding.bitrate_kbps.min(i64::from(u16::MAX))
+        } else {
+            encoding.bitrate_kbps
+        };
+        let rate = if !encoding.adaptive {
+            None
+        } else if EncoderHandle::supports_bitrate_update(id) {
+            Some(engine::sender::Bitrate::new(ceiling as u32))
+        } else {
+            obs::log!(
+                Level::Warning,
+                "encoder '{id}' cannot change bitrate while active, using fixed bitrate"
+            );
+            None
+        };
+        let initial = rate.as_ref().map_or(ceiling, |r| i64::from(r.kbps()));
+        let settings = encoder_settings(id, encoding.codec, initial, encoding.keyframe_seconds);
+        let Some(encoder) = EncoderHandle::video(id, c"Teleport RS", &settings, video) else {
+            if has_fallback {
+                obs::log!(
+                    Level::Warning,
+                    "could not create encoder '{id}'; trying next available encoder"
+                );
+            } else {
+                obs::log!(Level::Error, "could not create encoder '{id}'");
+            }
+            continue;
+        };
+        output.set_video_encoder(&encoder);
+        drop(encoder);
+        if !output.can_begin_data_capture() || !output.initialize_encoders() {
+            if has_fallback {
+                obs::log!(
+                    Level::Warning,
+                    "encoder '{id}' failed to start; trying next available encoder"
+                );
+            } else {
+                obs::log!(Level::Error, "encoder '{id}' failed to start");
+            }
+            continue;
+        }
+        obs::log!(
+            Level::Info,
+            "encoding {:?} with '{id}' at {} kbps, a keyframe every {} s",
+            encoding.codec,
+            initial,
+            encoding.keyframe_seconds
+        );
+        return Some(Stream {
+            rate,
+            info: VideoInfo {
+                width: info.width,
+                height: info.height,
+                color: bridge::color_info(&info.color),
+                transfer: match video.trc() {
+                    Trc::Pq => Transfer::Pq,
+                    Trc::Hlg => Transfer::Hlg,
+                    Trc::Default => Transfer::Sdr,
+                },
+                extradata: output.video_extra_data().unwrap_or_default(),
             },
-            extradata: output.video_extra_data().unwrap_or_default(),
-        },
-    })
+        });
+    }
+    None
 }
