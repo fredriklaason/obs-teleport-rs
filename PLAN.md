@@ -1,0 +1,78 @@
+# Performance, Quality & Stability Improvement Plan
+
+Branch: `perf-quality-stability` (worktree `.claude/worktrees/perf-quality-stability`)  
+Base commit: `2296b0d` (`main`)
+
+## Working Rules
+- Implement one logical improvement at a time.
+- Add or update unit/integration tests for every change.
+- Run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before every commit.
+- For performance or compression/quality changes, run `cargo harness` against baseline measurements and commit only verified improvements (or revert/skip if measurements show no gain or a regression).
+- Never break wire compatibility with protocol v2 (existing fixtures in `fixtures/proto/*.bin` must stay green).
+
+## Baseline Measurements
+_(To be populated after baseline run.)_
+
+- `cargo test --workspace`: pending
+- `cargo clippy --workspace --all-targets`: pending
+- `cargo harness --only game-1440p60 --jpeg-quality 90 --seconds 5 --load 0`: pending
+- `cargo harness --only game-1440p60 --jpeg-quality 90 --link 940 --seconds 5 --load 0`: pending
+
+---
+
+## Phase 1 — Stability & Reliability
+
+- [ ] **1.1 Probe already-loaded FFmpeg before loading from disk** (`crates/media/src/ffmpeg.rs`)
+  - Check already-loaded libraries in the host process (`RTLD_NOLOAD` on Unix, `GetModuleHandleW` on Windows) for all supported versions before falling back to disk paths. Prevents loading FFmpeg 7 into an OBS 33 (FFmpeg 8) process when both exist on the machine.
+- [ ] **1.2 Mid-stream hardware decode recovery & software fallback** (`crates/media/src/video.rs`, `crates/engine/src/receiver/video.rs`)
+  - Allow `VideoDecoder` to recover after a GPU driver reset, sleep/wake, or mid-stream format/HDR change (`frames_out > 0`) by reopening the hardware decoder once and falling back to software on repeated keyframe decode failures instead of requesting keyframes forever.
+- [ ] **1.3 Hardware encoder fallback on `initialize_encoders()` failure** (`crates/plugin/src/encoding.rs`)
+  - When "Automatic" encoder selection is used and the first preferred hardware encoder fails `create`/`initialize_encoders()`, iterate through remaining compatible encoders in `PREFERRED` (and finally any compatible encoder) before giving up.
+- [ ] **1.4 Resilient `Pacer` panic recovery** (`crates/engine/src/pacer.rs`)
+  - Wrap `run(&shared)` in a restart loop (honoring `queue.stop`, matching Decision D7) so a single panic doesn't permanently freeze video for the source's lifetime.
+- [ ] **1.5 Eliminate detached connect/probe threads in `race()` and `Attempt::start()`** (`crates/engine/src/receiver.rs`)
+  - Replace up to 32 detached `teleport-connect` / `teleport-try` threads per attempt with non-blocking `socket2` sockets polled on the existing thread (`poll` / `WSAPoll`), eliminating detached threads that can outlive `Receiver::drop` / plugin unload and reducing thread churn during periodic Wi-Fi→wired checks.
+- [ ] **1.6 Remove real-time OBS thread lock contention on `Sender::push_video` / `push_audio`** (`crates/engine/src/sender.rs`)
+  - Track active video receiver count and audio track mask with atomics for zero-lock fast-path early return, and switch `conns` from `Mutex<Vec<Arc<Conn>>>` to `RwLock<Vec<Arc<Conn>>>` so real-time audio/video pushes don't block each other or UI snapshots.
+- [ ] **1.7 `MainReadback` dynamic unsupported-format fallback & `CONVERTER` cleanup** (`crates/obs/src/readback.rs`, `crates/plugin/src/program.rs`, `crates/plugin/src/lib.rs`)
+  - Signal fallback to `RawCanvasOutput` if OBS switches to a non-8-bit/HDR canvas while `MainReadback` is running; clean up cached `CONVERTER` on `obs_module_unload`; also subscribe to main `video_reset` where appropriate.
+- [ ] **1.8 Audio timeline & receiver read-path hardening** (`crates/engine/src/audio_timeline.rs`, `crates/plugin/src/receiver.rs`)
+  - Audit and tighten `MixerWatch` / `AudioTimeline` snapshot consistency and verify all virtual-time simulation tests pass (`cargo harness --simulate`).
+
+---
+
+## Phase 2 — Performance
+
+- [ ] **2.1 `MainReadback`: cache scale shader params & auto-tune `map_after`** (`crates/obs/src/readback.rs`)
+  - Cache `Draw`/`image`/`base_dimension`/`base_dimension_i` pointers per scale effect instead of querying them every frame inside OBS's render callback.
+  - Add bounded adaptive adjustment of `map_after` (or measure and keep safe defaults) when `held` exceeds threshold.
+- [ ] **2.2 Network & framing hot path** (`crates/proto/src/frame.rs`, `crates/proto/src/secure.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`)
+  - Increase `READ_BUFFER` from 8 KiB to 64 KiB.
+  - Use `read_exact` into exact-sized `Vec` for payloads `<= FIRST_CHUNK` instead of `read_to_end` dynamic doubling.
+  - Batch queued items in `Conn::write_loop` using `write_vectored` (and coalesce Noise frames in `SecureWriter` / buffered writes where beneficial without adding latency).
+  - Replace 50 ms `accept_loop` sleep polling with `poll`/`WSAPoll` (or shorter wakeable poll) to eliminate 0–50 ms artificial connect jitter.
+- [ ] **2.3 Avoid double `proto::encode_video` for GOP cache & eliminate immediate-mode H.264/HEVC `OwnedFrame` copy** (`crates/engine/src/sender.rs`, `crates/engine/src/receiver/video.rs`)
+  - Share one encoded buffer between live send and GOP cache, flipping only the 1-bit `catch_up` flag when replaying to a late joiner.
+  - Pass `&FrameRef` directly to `FrameSink::video` in immediate mode instead of copying into `OwnedFrame` first.
+- [ ] **2.4 Codec & conversion micro-optimizations** (`crates/media/src/crew.rs`, `crates/media/src/convert.rs`, `crates/media/src/jpeg.rs`, `crates/proto/src/frame.rs`, `crates/plugin/src/bridge.rs`)
+  - `Crew::Batch`: atomic `finished` counter + targeted `notify_one()` only when caller waits for the completed index.
+  - Parallelize per-strip packed 4:2:2 (`YUY2`/`UYVY`/`YVYU`) splitting like `Nv12`.
+  - Fast opacity check in `encode_alpha` before extracting RGBA/BGRA alpha into scratch buffer.
+  - Bulk little-endian `f32` copy in `proto::encode_audio` and `bridge::output_audio`.
+- [ ] **2.5 Direct `libjpeg` strip-decode C wrapper** (`crates/media/src/jpeg/`)
+  - Reuse parsed JPEG header / DQT / DHT tables across strips instead of copying ~600-byte headers and calling `tj3DecompressHeader` 45–64× per frame. Benchmark CPU & latency with `cargo harness`.
+
+---
+
+## Phase 3 — Quality
+
+- [ ] **3.1 Full-packet cubic/Hermite audio drift resampling** (`crates/engine/src/audio_timeline.rs`)
+  - Replace mid-packet linear interpolation in `stretch()` with full-packet 4-point Catmull-Rom / Hermite cubic interpolation to eliminate high-frequency roll-off and localized pitch warble on music/tones.
+- [ ] **3.2 Unpremultiply BGRA alpha on `AnySourceFilter` ("Keep Transparency")** (`crates/media/src/jpeg.rs`, `crates/plugin/src/any_source.rs`)
+  - Unpremultiply RGB by alpha before encoding BGRA from `obs_view` so semi-transparent edges no longer darken on the receiver.
+- [ ] **3.3 Screen-tuned chroma AC & DC static Huffman tables** (`crates/media/src/jpeg/planar.c`)
+  - Measure and install screen/gameplay-tuned static Huffman tables for chroma AC and luma/chroma DC (keeping 100% baseline JPEG compatibility and single-pass encode). Benchmark bitrate & PSNR across the 22-image / harness test suite.
+- [ ] **3.4 Broader CBR filler stripping & smoother adaptive bitrate / JPEG governor** (`crates/engine/src/sender/filler.rs`, `crates/engine/src/sender/bitrate.rs`, `crates/engine/src/governor.rs`)
+  - Support stripping terminal filler on IDR/multi-slice frames where safe; smooth `Bitrate` drain/floor (lower floor to 4 Mbps for poor Wi-Fi, less aggressive cliff) and use `capacity_kbps` in JPEG `Governor` for faster convergence.
+- [ ] **3.5 Encoder preset improvements & `AnySourceFilter` H.264/HEVC / AV1 evaluation** (`crates/plugin/src/encoding.rs`, `crates/proto`, `crates/media/src/video.rs`)
+  - Evaluate & add AV1 encode/decode support (backward-compatible codec id negotiation via Hello) and hardware encoding on `AnySourceFilter` if cleanly testable.
