@@ -5,6 +5,16 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.6 (2026-12-13)
+
+- On macOS, starting and stopping a virtual machine or container no
+  longer interrupts a healthy Wi-Fi stream by switching it to a virtual bridge.
+- Fixed a brief audio dropout that could occur after reconnecting when
+  playback started partway through an OBS audio block.
+- Fixed frames briefly showing the wrong colour range when changing
+  display settings or switching network paths.
+- Update both PCs for all fixes. You can update either one first.
+
 ## 1.8.5 (2026-12-12)
 
 - With buffered playback, game audio now recovers from repeated stalls
