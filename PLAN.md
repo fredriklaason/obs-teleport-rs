@@ -44,7 +44,7 @@ Base commit: `2296b0d` (`main`)
 
 ## Phase 2 — Performance
 
-- [ ] **2.1 `MainReadback`: cache scale shader params & auto-tune `map_after`** (`crates/obs/src/readback.rs`)
+- [x] **2.1 `MainReadback`: cache scale shader params & auto-tune `map_after`** (`crates/obs/src/readback.rs`)
   - Cache `Draw`/`image`/`base_dimension`/`base_dimension_i` pointers per scale effect instead of querying them every frame inside OBS's render callback.
   - Add bounded adaptive adjustment of `map_after` (or measure and keep safe defaults) when `held` exceeds threshold.
 - [ ] **2.2 Network & framing hot path** (`crates/proto/src/frame.rs`, `crates/proto/src/secure.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`)
