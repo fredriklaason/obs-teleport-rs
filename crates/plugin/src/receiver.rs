@@ -335,10 +335,17 @@ struct Sink {
 /// second or two, as its audio thread sometimes wakes a little late. Each
 /// source holds its own, so it goes with the source, before the plugin
 /// unloads.
+/// Atomic snapshot of OBS's mixer progress so readers never observe a torn
+/// `(until, window, lag)` triple across a mix callback.
+#[derive(Clone, Copy, Default)]
+struct MixerSnapshot {
+    until: u64,
+    window: u64,
+    lag: u64,
+}
+
 struct MixerWatch {
-    until: Arc<AtomicU64>,
-    window: Arc<AtomicU64>,
-    lag: Arc<AtomicU64>,
+    snapshot: Arc<Mutex<MixerSnapshot>>,
     _tap: Option<RawAudioTap>,
 }
 
@@ -348,13 +355,9 @@ impl MixerWatch {
     const STALE_NS: u64 = 1_000_000_000;
 
     fn new() -> MixerWatch {
-        let (until, window, lag) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-        );
+        let snapshot = Arc::new(Mutex::new(MixerSnapshot::default()));
         let tap = {
-            let (until, window, lag) = (until.clone(), window.clone(), lag.clone());
+            let snapshot = snapshot.clone();
             let least = Mutex::new(LeastLag::default());
             RawAudioTap::new(0, move |mixed| {
                 let rate = u64::from(mixed.info().sample_rate);
@@ -362,29 +365,31 @@ impl MixerWatch {
                 {
                     let (end, now) = (mixed.timestamp() + length, obs::os_gettime_ns());
                     let least = lock(&least).add(now, now.saturating_sub(end));
-                    window.store(length, Ordering::Relaxed);
-                    lag.store(least, Ordering::Relaxed);
-                    until.store(end, Ordering::Release);
+                    *lock(&snapshot) = MixerSnapshot {
+                        until: end,
+                        window: length,
+                        lag: least,
+                    };
                 }
             })
         };
         MixerWatch {
-            until,
-            window,
-            lag,
+            snapshot,
             _tap: tap,
         }
     }
 
     fn clock(&self, now: u64) -> AudioClock {
-        let until = self.until.load(Ordering::Acquire);
-        let window = self.window.load(Ordering::Relaxed);
-        let mixed = (until > 0 && window > 0 && now < until + Self::STALE_NS)
-            .then_some(Mixed { until, window });
+        let snap = *lock(&self.snapshot);
+        let mixed = (snap.until > 0 && snap.window > 0 && now < snap.until + Self::STALE_NS)
+            .then_some(Mixed {
+                until: snap.until,
+                window: snap.window,
+            });
         AudioClock {
             now,
             mixed,
-            lag: mixed.map_or(0, |_| self.lag.load(Ordering::Relaxed)),
+            lag: mixed.map_or(0, |_| snap.lag),
         }
     }
 }

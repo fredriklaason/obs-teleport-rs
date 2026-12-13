@@ -37,7 +37,7 @@ Base commit: `2296b0d` (`main`)
   - Track active video receiver count and audio track mask with atomics for zero-lock fast-path early return, and switch `conns` from `Mutex<Vec<Arc<Conn>>>` to `RwLock<Vec<Arc<Conn>>>` so real-time audio/video pushes don't block each other or UI snapshots.
 - [x] **1.7 `MainReadback` dynamic unsupported-format fallback & `CONVERTER` cleanup** (`crates/obs/src/readback.rs`, `crates/plugin/src/program.rs`, `crates/plugin/src/lib.rs`)
   - Signal fallback to `RawCanvasOutput` if OBS switches to a non-8-bit/HDR canvas while `MainReadback` is running; clean up cached `CONVERTER` on `obs_module_unload`; also subscribe to main `video_reset` where appropriate.
-- [ ] **1.8 Audio timeline & receiver read-path hardening** (`crates/engine/src/audio_timeline.rs`, `crates/plugin/src/receiver.rs`)
+- [x] **1.8 Audio timeline & receiver read-path hardening** (`crates/engine/src/audio_timeline.rs`, `crates/plugin/src/receiver.rs`)
   - Audit and tighten `MixerWatch` / `AudioTimeline` snapshot consistency and verify all virtual-time simulation tests pass (`cargo harness --simulate`).
 
 ---
