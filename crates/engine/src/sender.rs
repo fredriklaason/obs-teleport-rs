@@ -43,9 +43,7 @@ use crate::clock;
 use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor, Load};
 use crate::tcpinfo::{self, TcpLog};
-use crate::util::{
-    Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock, read_lock, write_lock,
-};
+use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock, read_lock, write_lock};
 
 /// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);

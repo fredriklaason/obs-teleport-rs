@@ -341,10 +341,7 @@ mod tests {
                 if quality == 90 {
                     assert_ne!(steps(&encoder.bytes), steps(&reference));
                 } else {
-                    assert!(
-                        encoder.bytes == *reference,
-                        "{subsamp:?} quality {quality}"
-                    );
+                    assert!(encoder.bytes == *reference, "{subsamp:?} quality {quality}");
                 }
             }
         }

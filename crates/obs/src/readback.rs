@@ -346,12 +346,7 @@ impl Targets {
     /// # Safety
     /// The graphics context is entered and nothing uses these any more.
     unsafe fn destroy(self) {
-        for texture in [
-            self.scaled,
-            self.planes[0],
-            self.planes[1],
-            self.planes[2],
-        ] {
+        for texture in [self.scaled, self.planes[0], self.planes[1], self.planes[2]] {
             if !texture.is_null() {
                 // SAFETY: the caller's contract.
                 unsafe { sys::gs_texture_destroy(texture) };
@@ -1063,9 +1058,8 @@ unsafe fn stage(shared: &Shared) {
         }
         let (format, size, color) = if let Some(converter) = state.converter.as_ref() {
             let out = (info.output_width, info.output_height);
-            let want_i444 =
-                (shared.full_chroma || info.output_format == sys::VIDEO_FORMAT_I444)
-                    && converter.supports_i444();
+            let want_i444 = (shared.full_chroma || info.output_format == sys::VIDEO_FORMAT_I444)
+                && converter.supports_i444();
             let format = if want_i444 {
                 ReadbackFormat::I444
             } else {
@@ -1076,7 +1070,8 @@ unsafe fn stage(shared: &Shared) {
                 || (format == ReadbackFormat::Nv12 && (out.0 % 2 != 0 || out.1 % 2 != 0))
             {
                 state.samples.unsupported += 1;
-                state.unsupported_reason = Some("the output size is odd; NV12 needs even dimensions");
+                state.unsupported_reason =
+                    Some("the output size is odd; NV12 needs even dimensions");
                 drop(state);
                 shared.wake.notify_one();
                 return;
@@ -1420,7 +1415,9 @@ impl Report {
         };
         let seconds = now.saturating_sub(self.since) as f64 / 1e9;
         let what = match shape.format {
-            Some(fmt @ (ReadbackFormat::Nv12 | ReadbackFormat::I444)) if shape.canvas != shape.out => {
+            Some(fmt @ (ReadbackFormat::Nv12 | ReadbackFormat::I444))
+                if shape.canvas != shape.out =>
+            {
                 format!(
                     "{} from the GPU, scaled from {}x{}",
                     fmt.name(),

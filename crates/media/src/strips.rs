@@ -139,7 +139,13 @@ fn header(jpeg: &[u8]) -> Option<Header> {
                 } else {
                     (8 * h_max, 8 * v_max)
                 };
-                sof = Some(((at, end), at + 5, be16(jpeg, at + 7)?, be16(jpeg, at + 5)?, mcu));
+                sof = Some((
+                    (at, end),
+                    at + 5,
+                    be16(jpeg, at + 7)?,
+                    be16(jpeg, at + 5)?,
+                    mcu,
+                ));
             }
             0xDD if len == 4 => restart_at = Some(at + 4),
             0xDD => return None,

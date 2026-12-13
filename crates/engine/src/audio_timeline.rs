@@ -1165,7 +1165,11 @@ mod tests {
             stretch(&plane, step, &mut out);
             assert_eq!(out.len() as i32, 1024 + step);
             assert_eq!(out[0], plane[0], "step {step} start");
-            assert_eq!(out[out.len() - 1], plane[plane.len() - 1], "step {step} end");
+            assert_eq!(
+                out[out.len() - 1],
+                plane[plane.len() - 1],
+                "step {step} end"
+            );
         }
         // High-frequency tones stretched by +1 sample across 1024 frames should
         // track the ideal resampled waveform much more closely than linear

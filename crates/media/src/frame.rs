@@ -269,8 +269,7 @@ impl OwnedFrame {
                     0 => [0, 0, 0, 0],
                     a => {
                         let r = RECIP[usize::from(a)];
-                        let unpre =
-                            |c: u8| (((u32::from(c) * r + (1 << 15)) >> 16).min(255)) as u8;
+                        let unpre = |c: u8| (((u32::from(c) * r + (1 << 15)) >> 16).min(255)) as u8;
                         [unpre(c0), unpre(c1), unpre(c2), a]
                     }
                 };

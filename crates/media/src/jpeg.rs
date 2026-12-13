@@ -620,8 +620,11 @@ impl Encoder {
                         linesize: plane.linesize,
                     });
                 }
-                let opaque = (0..height)
-                    .all(|y| plane.data[y * plane.linesize..][..width].iter().all(|&a| a == 255));
+                let opaque = (0..height).all(|y| {
+                    plane.data[y * plane.linesize..][..width]
+                        .iter()
+                        .all(|&a| a == 255)
+                });
                 if opaque {
                     return Ok(false);
                 }
