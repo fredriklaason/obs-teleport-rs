@@ -72,6 +72,8 @@ pub struct AudioTimeline {
     /// Where the samples handed so far end, by OBS's sample-after-sample
     /// count (`next_audio_ts_min` in libobs).
     next: Option<u64>,
+    /// Start of a newly placed queue until the mixer first reaches it.
+    placed: Option<u64>,
     /// How much later than that OBS plays them: a window for each window
     /// it mixed before they were there.
     late: u64,
@@ -107,7 +109,16 @@ impl AudioTimeline {
                 if let Some(mixed) = mixed.filter(|m| m.window > 0) {
                     let had = next + self.late;
                     if mixed.until > had {
-                        self.late += (mixed.until - had).div_ceil(mixed.window) * mixed.window;
+                        let missed = (mixed.until - had).div_ceil(mixed.window) * mixed.window;
+                        // discard_audio moves the cursor to the end of the
+                        // window. If even the first partial window was short,
+                        // only the time since placement was actually lost.
+                        self.late += self.placed.map_or(missed, |start| {
+                            missed.min(mixed.until.saturating_sub(start))
+                        });
+                    }
+                    if self.placed.is_some_and(|start| mixed.until > start) {
+                        self.placed = None;
                     }
                 }
                 if self.late >= SKIP_FROM_NS {
@@ -122,6 +133,7 @@ impl AudioTimeline {
                     return None;
                 }
                 self.late = 0;
+                self.placed = Some(timestamp);
                 timestamp
             }
         };
@@ -569,6 +581,24 @@ mod tests {
                 RATE,
                 None
             ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn missing_the_first_partial_mix_only_loses_the_remainder_of_that_window() {
+        let mut timeline = AudioTimeline::new();
+        // 10 ms of samples queued with 12 ms remaining in the first
+        // window. OBS rolls all 10 ms forward to the next window.
+        let first = 1_000_000_000;
+        assert_eq!(timeline.adjust(first, 480, RATE, None), Some(0));
+        let mixed = Mixed {
+            until: first + 12_000_000,
+            window: 21_333_333,
+        };
+        // A 12 ms lead increase already accounts for the entire hole.
+        assert_eq!(
+            timeline.adjust(first + 22_000_000, 1024, RATE, Some(mixed)),
             Some(0)
         );
     }

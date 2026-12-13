@@ -9,6 +9,9 @@
 //! cargo harness --soak <duration> [--fast [--cpu <percent>]] [--only <scenario>]
 //!               [--link <Mbit/s>] [--check]
 //! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
+//! cargo harness --simulate <count> [--seed <n>] | --replay <trace> | --minimize <trace>
+//! cargo harness --scenario <profile> [--only <scenario>] [--check]
+//! cargo harness --chaos <duration> --overlap [--seed <n>] [--check]
 //! cargo harness --sync <duration> [--link <Mbit/s>] [--check]
 //! cargo harness --rate [--only <scenario>] [--link <Mbit/s>] [--check]
 //! ```
@@ -46,12 +49,15 @@
 
 mod audio;
 mod chaos;
+mod fanout;
 mod link;
 mod live;
 mod pattern;
+mod profiles;
 mod rate;
 mod report;
 mod scenario;
+mod simulate;
 mod soak;
 mod sync;
 
@@ -83,6 +89,8 @@ struct Args {
     seed: Option<u64>,
     sync: Option<Duration>,
     rate: bool,
+    simulation: Option<simulate::Mode>,
+    profile: Option<String>,
 }
 
 /// Child processes that each keep a core busy, stopped on drop. A child
@@ -152,6 +160,8 @@ fn parse() -> Result<Args, String> {
         seed: None,
         sync: None,
         rate: false,
+        simulation: None,
+        profile: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -208,6 +218,29 @@ fn parse() -> Result<Args, String> {
             "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
             "--sync" => args.sync = Some(live::parse_duration(&value()?)?),
             "--rate" => args.rate = true,
+            "--simulate" | "--replay" | "--minimize" => {
+                if args.simulation.is_some() {
+                    return Err("select one simulation mode".into());
+                }
+                args.simulation = Some(simulate::Mode::parse(&arg, &value()?)?);
+            }
+            "--scenario" | "--overlap" => {
+                if args.profile.is_some() {
+                    return Err("select one chaos profile".into());
+                }
+                let name = if arg == "--overlap" {
+                    "overlap".to_string()
+                } else {
+                    value()?
+                };
+                if name != "overlap" && !profiles::NAMES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "unknown profile {name}, choose {}",
+                        profiles::NAMES.join(", ")
+                    ));
+                }
+                args.profile = Some(name);
+            }
             "--seed" => {
                 args.seed = Some(
                     value()?
@@ -220,6 +253,34 @@ fn parse() -> Result<Args, String> {
                     "unknown argument {other}; see crates/harness/src/main.rs"
                 ));
             }
+        }
+    }
+    if let Some(name) = &args.profile {
+        if name == "overlap" && args.chaos.is_none() {
+            return Err("--overlap requires --chaos <duration>".into());
+        }
+        if args.chaos.is_some()
+            && !matches!(
+                name.as_str(),
+                "overlap" | "overnight-stream" | "idle-to-motion"
+            )
+        {
+            return Err(format!("{name} runs one fixed sequence, omit --chaos"));
+        }
+        let duration =
+            args.chaos
+                .get_or_insert(Duration::from_secs(if name == "overnight-stream" {
+                    8 * 3600
+                } else if name == "idle-to-motion" {
+                    1820
+                } else {
+                    30
+                }));
+        if *duration < Duration::from_secs(21) || *duration > Duration::from_secs(24 * 3600) {
+            return Err("profile duration must be between 21s and 24h".into());
+        }
+        if args.only.is_empty() {
+            args.only.push("game-1440p60".into())
         }
     }
     if let Some(cpu) = args.cpu {
@@ -304,10 +365,20 @@ fn main() -> ExitCode {
         .filter(|m| m.is_some())
         .count()
         + usize::from(args.rate)
+        + usize::from(args.simulation.is_some())
         > 1
     {
-        eprintln!("harness: --soak, --chaos, --sync and --rate are separate runs");
+        eprintln!("harness: select one run mode");
         return ExitCode::from(2);
+    }
+    if let Some(mode) = args.simulation {
+        return match simulate::run(mode, args.seed.unwrap_or(7), &args.out) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("harness: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     // The long-run modes pick their own defaults.
     let default_only: Vec<String> = if !args.only.is_empty() {
@@ -330,6 +401,20 @@ fn main() -> ExitCode {
         .collect();
     if args.soak.is_some() && scenarios.len() > 1 {
         eprintln!("harness: --soak runs one scenario; give one --only");
+        return ExitCode::from(2);
+    }
+    if args.list {
+        println!(
+            "Chaos profiles (--scenario): {}",
+            profiles::NAMES.join(", ")
+        );
+    }
+    if args.chaos.is_some()
+        && scenarios
+            .iter()
+            .any(|s| s.paired || s.slow_sink_ms.is_some())
+    {
+        eprintln!("chaos needs an open stream without a fixed slow receiver");
         return ExitCode::from(2);
     }
     if args.list || scenarios.is_empty() {
@@ -428,7 +513,10 @@ fn main() -> ExitCode {
         });
         let mut runs = Vec::new();
         for s in &scenarios {
-            eprintln!("harness: chaos {} for {duration:?}, seed {seed}…", s.name);
+            match &args.profile {
+                Some(name) => eprintln!("harness: {name} on {}, seed {seed}…", s.name),
+                None => eprintln!("harness: chaos {} for {duration:?}, seed {seed}…", s.name),
+            }
             runs.push(chaos::run(
                 s,
                 duration,
@@ -436,6 +524,7 @@ fn main() -> ExitCode {
                 &discovery,
                 args.link_mbps,
                 &args.out,
+                args.profile.as_deref(),
             ));
         }
         let report = chaos::ChaosReport {

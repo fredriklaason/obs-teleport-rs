@@ -343,8 +343,7 @@ fn at_or_before(ts: u64, floor: u64) -> bool {
 struct Stream {
     codec: Codec,
     extradata: Arc<Vec<u8>>,
-    color: Option<ColorInfo>,
-    transfer: Transfer,
+    colour: Arc<(ColorInfo, Transfer)>,
     audio_tracks: u8,
 }
 
@@ -353,8 +352,7 @@ impl Default for Stream {
         Stream {
             codec: Codec::Jpeg,
             extradata: Arc::new(Vec::new()),
-            color: None,
-            transfer: Transfer::Sdr,
+            colour: Arc::new((DEFAULT_COLOR, Transfer::Sdr)),
             audio_tracks: 0,
         }
     }
@@ -444,16 +442,11 @@ impl Shared {
             lock(&self.stats).dropped();
             return;
         };
-        let (color, transfer) = {
-            let stream = lock(&self.stream);
-            (
-                stream.color.clone().unwrap_or(DEFAULT_COLOR),
-                stream.transfer,
-            )
-        };
+        // A later StreamInfo can arrive while a frame is decoding.
+        let (color, transfer) = meta.colour.as_ref();
         self.held_since.store(0, Ordering::Relaxed);
         let now = clock::now();
-        self.sink.video_owned(frame, capture, &color, transfer);
+        self.sink.video_owned(frame, capture, color, *transfer);
         self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
         lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
         self.caught_up(now);
@@ -510,12 +503,10 @@ impl Shared {
                 if *stream.extradata != video.extradata {
                     stream.extradata = Arc::new(video.extradata);
                 }
-                stream.color = Some(video.color);
-                stream.transfer = video.transfer;
+                stream.colour = Arc::new((video.color, video.transfer));
             }
             None => {
-                stream.color = None;
-                stream.transfer = Transfer::Sdr;
+                stream.colour = Arc::new((DEFAULT_COLOR, Transfer::Sdr));
             }
         }
     }
@@ -595,8 +586,8 @@ impl Shared {
 const HOLD_CHECK: Duration = Duration::from_millis(100);
 
 /// What showing a frame needs to know about it.
-#[derive(Clone, Copy)]
 struct Meta {
+    colour: Arc<(ColorInfo, Transfer)>,
     generation: u64,
     /// Capture time on the sender's clock.
     timestamp_ns: u64,
@@ -606,6 +597,7 @@ struct Meta {
 }
 
 struct Job {
+    colour: Arc<(ColorInfo, Transfer)>,
     generation: u64,
     timestamp_ns: u64,
     /// Local time the message was read.
@@ -636,6 +628,7 @@ enum Work {
 impl Job {
     fn meta(&self) -> Meta {
         Meta {
+            colour: self.colour.clone(),
             generation: self.generation,
             timestamp_ns: self.timestamp_ns,
             arrived: self.arrived,
@@ -1947,6 +1940,7 @@ struct StandbyState {
 struct Kept {
     messages: VecDeque<KeptMessage>,
     bytes: usize,
+    /// Format at the start of the replay. Later changes stay in wire order.
     info: Option<StreamInfo>,
 }
 
@@ -1960,6 +1954,12 @@ struct KeptMessage {
 
 impl Kept {
     fn keep(&mut self, message: Message, now: Instant) {
+        if self.messages.is_empty()
+            && let Message::StreamInfo(info) = message
+        {
+            self.info = Some(info);
+            return;
+        }
         let start = match &message {
             Message::Video(v) => v.keyframe,
             Message::VideoPart(p) => p.index == 0,
@@ -1983,18 +1983,23 @@ impl Kept {
             .unwrap_or(0);
         let mut dropped: Vec<KeptMessage> = self.messages.drain(..from).collect();
         // With no start (audio alone), by age.
-        while self
-            .messages
-            .front()
-            .is_some_and(|m| !m.start && m.at <= cutoff && matches!(m.message, Message::Audio(_)))
-        {
+        while self.messages.front().is_some_and(|m| {
+            m.at <= cutoff && matches!(m.message, Message::Audio(_) | Message::StreamInfo(_))
+        }) {
             dropped.extend(self.messages.pop_front());
         }
         for m in dropped {
             self.bytes -= kept_bytes(&m.message);
+            if let Message::StreamInfo(info) = m.message {
+                self.info = Some(info);
+            }
         }
         if self.bytes > STANDBY_MAX_BYTES {
-            self.messages.clear();
+            for m in self.messages.drain(..) {
+                if let Message::StreamInfo(info) = m.message {
+                    self.info = Some(info);
+                }
+            }
             self.bytes = 0;
         }
     }
@@ -2014,6 +2019,9 @@ fn kept_bytes(message: &Message) -> usize {
         Message::Video(v) => v.data.len() + v.alpha.len(),
         Message::VideoPart(p) => p.data.len(),
         Message::Audio(a) => a.data.len(),
+        Message::StreamInfo(info) => {
+            std::mem::size_of::<StreamInfo>() + info.video.as_ref().map_or(0, |v| v.extradata.len())
+        }
         _ => 0,
     }
 }
@@ -2195,7 +2203,7 @@ fn read_standby(
                 let estimate = lock(&shared.clock).clone();
                 lock(&estimate).add(exchange(pong));
             }
-            Message::StreamInfo(info) => lock(&state.kept).info = Some(info),
+            message @ Message::StreamInfo(_) => lock(&state.kept).keep(message, now),
             Message::Bye(_) => return false,
             message @ (Message::Video(_) | Message::VideoPart(_) | Message::Audio(_)) => {
                 liveness.media(clock::now());
@@ -2251,6 +2259,7 @@ impl<R: Read> Resume<R> {
         let heard = self.shared.heard_ns.load(Ordering::Relaxed);
         let video = self.shared.config.video;
         match &mut message {
+            Message::StreamInfo(info) => self.codec = info.codec,
             Message::Audio(a) => {
                 if at_or_before(a.timestamp_ns, heard) {
                     return None;
@@ -2572,9 +2581,13 @@ fn read_messages(
                 if !video.catch_up {
                     shared.arrived(arrived, video.timestamp_ns, video.data.len());
                 }
-                let (codec, extradata) = {
+                let (codec, extradata, colour) = {
                     let stream = lock(&shared.stream);
-                    (stream.codec, stream.extradata.clone())
+                    (
+                        stream.codec,
+                        stream.extradata.clone(),
+                        stream.colour.clone(),
+                    )
                 };
                 let decoder = match codec {
                     Codec::Jpeg => &decoders.jpeg,
@@ -2596,6 +2609,7 @@ fn read_messages(
                 }
                 let catch_up = video.catch_up;
                 let job = Job {
+                    colour,
                     generation,
                     timestamp_ns: video.timestamp_ns,
                     arrived,
@@ -2816,6 +2830,45 @@ mod race_tests {
 
     fn link(medium: Medium, mbps: Option<u64>) -> Link {
         Link { medium, mbps }
+    }
+
+    #[test]
+    fn standby_keeps_format_changes_in_order_and_advances_them_when_trimming() {
+        let start = Instant::now();
+        let info = |full_range| StreamInfo {
+            codec: Codec::Jpeg,
+            video: Some(proto::VideoInfo {
+                width: 1280,
+                height: 720,
+                color: ColorInfo {
+                    full_range,
+                    ..DEFAULT_COLOR
+                },
+                transfer: Transfer::Sdr,
+                extradata: vec![],
+            }),
+            audio_tracks: 1,
+        };
+        let frame = |timestamp_ns| {
+            Message::VideoPart(proto::VideoPart {
+                timestamp_ns,
+                index: 0,
+                last: true,
+                data: vec![1],
+            })
+        };
+        let mut kept = Kept::default();
+        kept.keep(Message::StreamInfo(info(false)), start);
+        kept.keep(frame(1), start);
+        kept.keep(Message::StreamInfo(info(true)), start);
+        kept.keep(frame(2), start);
+        assert_eq!(kept.info, Some(info(false)));
+        assert_eq!(kept.messages[0].message, frame(1));
+        assert_eq!(kept.messages[1].message, Message::StreamInfo(info(true)));
+        kept.keep(frame(3), start + STANDBY_KEEP + Duration::from_millis(1));
+        assert_eq!(kept.info, Some(info(true)));
+        assert_eq!(kept.messages[0].message, frame(2));
+        assert_eq!(kept.bytes, 2);
     }
 
     #[test]

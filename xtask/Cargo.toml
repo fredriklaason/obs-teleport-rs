@@ -9,3 +9,7 @@ publish.workspace = true
 # The smoke test streams audio through OBS and back with the real engine.
 engine = { path = "../crates/engine" }
 libloading = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Layouts for raw libobs video and audio callbacks in extended smoke tests.
+obs-sys.workspace = true

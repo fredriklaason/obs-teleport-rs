@@ -106,7 +106,11 @@ impl Pattern {
 
     /// Frame `index`: the card at its scroll offset with `index` stamped.
     pub fn frame(&mut self, index: u64) -> FrameRef<'_> {
-        let x = self.offset(index);
+        self.frame_at(index, index)
+    }
+
+    pub fn frame_at(&mut self, index: u64, motion: u64) -> FrameRef<'_> {
+        let x = self.offset(motion);
         self.stamp(x, index as u32);
         let starts: Vec<usize> = match self.format {
             PixelFormat::Nv12 => vec![x as usize, x as usize],

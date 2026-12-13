@@ -7,6 +7,8 @@
 //!   and stream video and audio through it (see `tone.rs`). With
 //!   `--drift`, the steps up to OBS's latency run, then sound against
 //!   picture with the sender's clock off, for about seven minutes.
+//!   Use `--chaos 20s` for repeated source updates, destruction and
+//!   (on macOS) camera and multitrack checks. See docs/RELIABILITY.md.
 //! - `package [--target <triple>]`: build a release package for users in
 //!   `dist/` (see `package.rs`).
 //!
@@ -17,6 +19,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod chaos;
 mod obslog;
 mod package;
 mod relay;
@@ -162,6 +165,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let release = args.iter().any(|a| a == "--release");
     let drift = args.iter().any(|a| a == "--drift");
+    if matches!(
+        args.first().map(String::as_str),
+        Some("smoke") | Some(SMOKE_CHILD)
+    ) && let Err(e) = chaos::Options::parse(&args)
+    {
+        eprintln!("xtask: {e}");
+        return ExitCode::FAILURE;
+    }
     let result = match args.first().map(String::as_str) {
         Some("bundle") => bundle(release).map(|path| println!("{}", path.display())),
         Some("smoke") => match flag_value(&args, "--bundle") {
@@ -408,6 +419,18 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>, drift: bool) -> Result<(), Stri
     if drift {
         child.arg("--drift");
     }
+    let args: Vec<_> = env::args().skip(1).collect();
+    let options = chaos::Options::parse(&args)?;
+    for flag in ["--lifecycle", "--chaos"] {
+        if let Some(value) = flag_value(&args, flag) {
+            child.arg(flag).arg(value);
+        }
+    }
+    for flag in ["--multitrack", "--camera-chaos"] {
+        if args.iter().any(|a| a == flag) {
+            child.arg(flag);
+        }
+    }
     if cfg!(target_os = "macos") {
         let frameworks = libobs
             .ancestors()
@@ -423,9 +446,25 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>, drift: bool) -> Result<(), Stri
         paths.extend(env::split_paths(&path));
         child.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
     }
-    let status = child
-        .status()
-        .map_err(|e| format!("running smoke child: {e}"))?;
+    let status = if options.enabled() {
+        let mut running = child.spawn().map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + options.timeout();
+        loop {
+            if let Some(status) = running.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = running.kill();
+                let _ = running.wait();
+                return Err("chaos child did not finish before its shutdown deadline".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    } else {
+        child
+            .status()
+            .map_err(|e| format!("running smoke child: {e}"))?
+    };
     if status.success() {
         Ok(())
     } else {
@@ -490,6 +529,112 @@ unsafe fn open_global(path: &Path) -> Result<libloading::Library, String> {
     lib.map_err(|e| format!("loading {}: {e}", path.display()))
 }
 
+type Startup = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> bool;
+type OpenModule = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char) -> c_int;
+type InitModule = unsafe extern "C" fn(*mut c_void) -> bool;
+type ModuleString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type DisplayName = unsafe extern "C" fn(*const c_char) -> *const c_char;
+type TypeFlags = unsafe extern "C" fn(*const c_char) -> u32;
+type SceneCreate = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type CreatePrivate = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void;
+type Unary = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type Release = unsafe extern "C" fn(*mut c_void);
+type PropertiesGet = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+type PropertyVisible = unsafe extern "C" fn(*mut c_void) -> bool;
+type PropertyCallback = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+type PropertyTextType = unsafe extern "C" fn(*mut c_void) -> c_int;
+type DataGetInt = unsafe extern "C" fn(*mut c_void, *const c_char) -> i64;
+type DataCreate = unsafe extern "C" fn() -> *mut c_void;
+type DataSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64);
+type DataSetString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+type PropertyDescription = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type DataGetString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char;
+type Shutdown = unsafe extern "C" fn();
+/// `struct obs_audio_info`.
+#[repr(C)]
+struct AudioInfo {
+    samples_per_sec: u32,
+    speakers: c_int,
+}
+type ResetAudio = unsafe extern "C" fn(*const AudioInfo) -> bool;
+type FilterAdd = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type DataSetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
+type SourceUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type SetEnabled = unsafe extern "C" fn(*mut c_void, bool);
+type PostLoad = unsafe extern "C" fn();
+type DataGetBool = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
+type GetMixers = unsafe extern "C" fn(*mut c_void) -> u32;
+type SetMixers = unsafe extern "C" fn(*mut c_void, u32);
+type GetMonitoringEnabled = unsafe extern "C" fn(*mut c_void) -> bool;
+type GetMonitoringType = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ResetVideo = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
+type SetLogHandler = unsafe extern "C" fn(
+    Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void, *mut c_void)>,
+    *mut c_void,
+);
+
+/// `struct obs_video_info`.
+#[repr(C)]
+struct VideoInfo {
+    graphics_module: *const c_char,
+    fps_num: u32,
+    fps_den: u32,
+    base_width: u32,
+    base_height: u32,
+    output_width: u32,
+    output_height: u32,
+    output_format: c_int,
+    adapter: u32,
+    gpu_conversion: bool,
+    colorspace: c_int,
+    range: c_int,
+    scale_type: c_int,
+}
+
+struct Api {
+    create_private: CreatePrivate,
+    source_properties: Unary,
+    properties_get: PropertiesGet,
+    property_visible: PropertyVisible,
+    property_modified: PropertyCallback,
+    button_clicked: PropertyCallback,
+    text_type: PropertyTextType,
+    properties_destroy: Release,
+    source_settings: Unary,
+    data_get_int: DataGetInt,
+    data_get_string: DataGetString,
+    data_release: Release,
+    source_release: Release,
+    data_create: DataCreate,
+    data_set_int: DataSetInt,
+    data_set_string: DataSetString,
+    property_description: PropertyDescription,
+    filter_add: FilterAdd,
+    data_set_bool: DataSetBool,
+    source_update: SourceUpdate,
+    post_load_modules: PostLoad,
+    encoder_name: DisplayName,
+    data_get_bool: DataGetBool,
+    get_mixers: GetMixers,
+    set_mixers: SetMixers,
+    monitoring_enabled: Option<GetMonitoringEnabled>,
+    monitoring_type: GetMonitoringType,
+    scene_create: SceneCreate,
+    scene_source: Unary,
+    scene_release: Release,
+    filter_parent: Unary,
+    filter_remove: FilterAdd,
+    set_enabled: SetEnabled,
+}
+
+/// # Safety
+/// `F` must be the symbol's signature in the OBS 32 headers.
+unsafe fn func<F: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<F, String> {
+    // SAFETY: per the function contract.
+    unsafe { lib.get::<F>(name) }
+        .map(|s| *s)
+        .map_err(|e| format!("libobs symbol {}: {e}", String::from_utf8_lossy(name)))
+}
 /// # Safety
 /// `libobs` must be an OBS 32 libobs: its symbols are called with the
 /// signatures from the vendored headers, in the order libobs requires
@@ -500,69 +645,6 @@ unsafe fn run_smoke(
     config: &Path,
     drift: bool,
 ) -> Result<String, String> {
-    type Startup = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> bool;
-    type OpenModule = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char) -> c_int;
-    type InitModule = unsafe extern "C" fn(*mut c_void) -> bool;
-    type ModuleString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-    type DisplayName = unsafe extern "C" fn(*const c_char) -> *const c_char;
-    type TypeFlags = unsafe extern "C" fn(*const c_char) -> u32;
-    type SceneCreate = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-    type CreatePrivate =
-        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void;
-    type Unary = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-    type Release = unsafe extern "C" fn(*mut c_void);
-    type PropertiesGet = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-    type PropertyVisible = unsafe extern "C" fn(*mut c_void) -> bool;
-    type PropertyCallback = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
-    type PropertyTextType = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type DataGetInt = unsafe extern "C" fn(*mut c_void, *const c_char) -> i64;
-    type DataCreate = unsafe extern "C" fn() -> *mut c_void;
-    type DataSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64);
-    type DataSetString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
-    type PropertyDescription = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-    type DataGetString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char;
-    type Shutdown = unsafe extern "C" fn();
-    type ResetAudio = unsafe extern "C" fn(*const AudioInfo) -> bool;
-    type FilterAdd = unsafe extern "C" fn(*mut c_void, *mut c_void);
-    type DataSetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
-    type SourceUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void);
-    type SetEnabled = unsafe extern "C" fn(*mut c_void, bool);
-    type PostLoad = unsafe extern "C" fn();
-    type DataGetBool = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
-    type GetMixers = unsafe extern "C" fn(*mut c_void) -> u32;
-    type SetMixers = unsafe extern "C" fn(*mut c_void, u32);
-    type GetMonitoringEnabled = unsafe extern "C" fn(*mut c_void) -> bool;
-    type GetMonitoringType = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type ResetVideo = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
-    type SetLogHandler = unsafe extern "C" fn(
-        Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void, *mut c_void)>,
-        *mut c_void,
-    );
-
-    /// `struct obs_video_info`.
-    #[repr(C)]
-    struct VideoInfo {
-        graphics_module: *const c_char,
-        fps_num: u32,
-        fps_den: u32,
-        base_width: u32,
-        base_height: u32,
-        output_width: u32,
-        output_height: u32,
-        output_format: c_int,
-        adapter: u32,
-        gpu_conversion: bool,
-        colorspace: c_int,
-        range: c_int,
-        scale_type: c_int,
-    }
-
-    /// `struct obs_audio_info`.
-    #[repr(C)]
-    struct AudioInfo {
-        samples_per_sec: u32,
-        speakers: c_int,
-    }
     /// `SPEAKERS_STEREO` in `enum speaker_layout`.
     const SPEAKERS_STEREO: c_int = 2;
 
@@ -592,14 +674,6 @@ unsafe fn run_smoke(
     // SAFETY: the frontend library of the same OBS install.
     let _frontend = unsafe { open_global(&frontend_path) }?;
 
-    /// # Safety
-    /// `F` must be the symbol's signature in the OBS 32 headers.
-    unsafe fn func<F: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<F, String> {
-        // SAFETY: per the function contract.
-        unsafe { lib.get::<F>(name) }
-            .map(|s| *s)
-            .map_err(|e| format!("libobs symbol {}: {e}", String::from_utf8_lossy(name)))
-    }
     // SAFETY: in every `func` call, each alias is the symbol's signature in the
     // OBS 32 headers; `lib` stays loaded until this function returns.
     let (startup, open_module, init_module, shutdown): (Startup, OpenModule, InitModule, Shutdown) = unsafe {
@@ -676,42 +750,6 @@ unsafe fn run_smoke(
             set_enabled: func(&lib, b"obs_source_set_enabled")?,
         }
     };
-
-    struct Api {
-        create_private: CreatePrivate,
-        source_properties: Unary,
-        properties_get: PropertiesGet,
-        property_visible: PropertyVisible,
-        property_modified: PropertyCallback,
-        button_clicked: PropertyCallback,
-        text_type: PropertyTextType,
-        properties_destroy: Release,
-        source_settings: Unary,
-        data_get_int: DataGetInt,
-        data_get_string: DataGetString,
-        data_release: Release,
-        source_release: Release,
-        data_create: DataCreate,
-        data_set_int: DataSetInt,
-        data_set_string: DataSetString,
-        property_description: PropertyDescription,
-        filter_add: FilterAdd,
-        data_set_bool: DataSetBool,
-        source_update: SourceUpdate,
-        post_load_modules: PostLoad,
-        encoder_name: DisplayName,
-        data_get_bool: DataGetBool,
-        get_mixers: GetMixers,
-        set_mixers: SetMixers,
-        monitoring_enabled: Option<GetMonitoringEnabled>,
-        monitoring_type: GetMonitoringType,
-        scene_create: SceneCreate,
-        scene_source: Unary,
-        scene_release: Release,
-        filter_parent: Unary,
-        filter_remove: FilterAdd,
-        set_enabled: SetEnabled,
-    }
 
     /// Checks one registered type's display name.
     /// The name and version libobs read from the plugin's `manifest.json`;
@@ -4435,6 +4473,7 @@ unsafe fn run_smoke(
         libobs: &Path,
         open_module: OpenModule,
         init_module: InitModule,
+        camera_chaos: bool,
     ) -> Result<String, String> {
         use engine::media::{FrameRef, PixelFormat, Plane};
         use engine::proto::{Codec, ColorInfo};
@@ -4443,7 +4482,13 @@ unsafe fn run_smoke(
         use std::time::{Duration, Instant};
 
         const NAME: &str = "  microphone and camera delayed to match";
-        let skip = |why: &str| Ok(format!("{NAME}: skipped, {why}"));
+        let skip = |why: &str| {
+            if camera_chaos {
+                Err(format!("{NAME}: {why}"))
+            } else {
+                Ok(format!("{NAME}: skipped, {why}"))
+            }
+        };
         let Some(contents) = libobs.ancestors().find(|p| p.ends_with("Contents")) else {
             return skip("libobs is not inside OBS.app");
         };
@@ -4599,6 +4644,16 @@ unsafe fn run_smoke(
         }
         let picked = added();
         let filter = camera_delay(filter_name);
+        let camera_result = if camera_chaos {
+            // SAFETY: both sources live through the synchronous probe.
+            unsafe {
+                chaos::camera(lib, camera, || {
+                    sender.push_video(&frame, engine::clock::now(), &color)
+                })
+            }
+        } else {
+            Ok(String::new())
+        };
         // The user nudges the microphone, then deletes the picture source.
         // SAFETY: as above.
         unsafe {
@@ -4747,18 +4802,20 @@ unsafe fn run_smoke(
                 }
             ));
         }
+        let camera_report = camera_result?;
         if migration != [true; 6] {
             return Err(format!(
                 "{NAME}: legacy migration, reload, slider edit, camera audio, long delay, cleanup: {migration:?}"
             ));
         }
         Ok(format!(
-            "{NAME}: {} ms added to a 40 ms Sync Offset, Render Delay {:.1} ms (setting {setting} ms), legacy migration, reload, slider edit, camera audio, long delay and cleanup passed",
+            "{NAME}: {} ms added to a 40 ms Sync Offset, Render Delay {:.1} ms (setting {setting} ms), legacy migration, reload, slider edit, camera audio, long delay and cleanup passed{camera_report}",
             ms(picked),
             ms(actual)
         ))
     }
 
+    let options = chaos::Options::parse(&env::args().skip(1).collect::<Vec<_>>())?;
     // SAFETY: the calls follow libobs's required order; strings are valid.
     unsafe {
         if !startup(c"en-US".as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
@@ -4782,6 +4839,25 @@ unsafe fn run_smoke(
             ))
         } else if !init_module(module) {
             Err("obs_init_module failed (obs_module_load returned false)".into())
+        } else if options.enabled() {
+            (|| -> Result<String, String> {
+                let mut lines = vec![];
+                #[cfg(target_os = "macos")]
+                if options.camera || options.multitrack {
+                    lines.push(h264_through_videotoolbox(
+                        &api,
+                        libobs,
+                        reset_video,
+                        open_module,
+                        init_module,
+                    )?);
+                    if options.camera {
+                        lines.push(lineup(&api, &lib, libobs, open_module, init_module, true)?);
+                    }
+                }
+                lines.extend(chaos::exercise(&api, &lib, options)?);
+                Ok(lines.join("\n"))
+            })()
         } else {
             let sources = SOURCE_TYPES
                 .iter()
@@ -4871,7 +4947,7 @@ unsafe fn run_smoke(
                         .chain(std::iter::once_with(|| {
                             #[cfg(target_os = "macos")]
                             {
-                                lineup(&api, &lib, libobs, open_module, init_module)
+                                lineup(&api, &lib, libobs, open_module, init_module, false)
                             }
                             #[cfg(not(target_os = "macos"))]
                             {

@@ -193,6 +193,7 @@ impl Parts {
             return;
         };
         let meta = Meta {
+            colour: lock(&shared.stream).colour.clone(),
             generation: self.generation,
             timestamp_ns: part.timestamp_ns,
             arrived: now,

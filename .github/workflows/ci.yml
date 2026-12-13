@@ -121,6 +121,13 @@ jobs:
             exit 0
           fi
           exit "$code"
+      - name: Replay timing regressions and simulate independent clocks
+        run: |
+          cargo harness --replay fixtures/partial-mix.json
+          cargo harness --simulate 20000 --seed 42 --out harness-report/simulation
+      - name: Overlapping failures on a live stream
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        run: cargo harness --chaos 60s --overlap --only game-1080p60 --seed 13 --load 0 --check --out harness-report/overlap
       # A minute of the long-run mode, so its code path keeps working; the
       # nightly soak workflow runs it for an hour. Its checks need minutes
       # of data, so it reports without --check.

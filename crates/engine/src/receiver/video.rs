@@ -101,11 +101,16 @@ pub(super) fn send_unless_stopped(
 /// A job without a picture for the H.264/HEVC decoder; `None` when the
 /// stream is not H.264/HEVC.
 fn stream_control(shared: &Shared, generation: u64, work: Work) -> Option<Job> {
-    let (codec, extradata) = {
+    let (codec, extradata, colour) = {
         let stream = lock(&shared.stream);
-        (stream.codec, stream.extradata.clone())
+        (
+            stream.codec,
+            stream.extradata.clone(),
+            stream.colour.clone(),
+        )
     };
     matches!(codec, Codec::H264 | Codec::Hevc).then(|| Job {
+        colour,
         generation,
         timestamp_ns: 0,
         arrived: clock::now(),

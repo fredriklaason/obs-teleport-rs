@@ -54,7 +54,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     if !(seconds > 0.0 && seconds.is_finite()) {
         return Err(format!("{s}: must be longer than zero"));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).map_err(|_| format!("{s}: duration too large"))
 }
 
 /// Resident memory of this process, in bytes.
@@ -134,6 +134,8 @@ struct Slot {
     /// The timestamp the frame was pushed with, on the true clock.
     timestamp_ns: u64,
     shown: bool,
+    picture: Option<Picture>,
+    full_range: bool,
 }
 
 /// How long the harness receiver holds its last frame: the plugin's
@@ -143,6 +145,10 @@ pub const RECEIVER_HOLD: Duration = Duration::from_secs(5);
 /// What arrived in one window of time.
 #[derive(Clone, Debug, Default)]
 pub struct Window {
+    pub max_audio_age_ms: f64,
+    pub wrong_picture: u64,
+    pub video_arrivals: Arrivals,
+    pub audio_arrivals: Arrivals,
     pub pushed: u64,
     pub shown: u64,
     /// Pushed after the first frame shown and never shown.
@@ -169,6 +175,27 @@ pub struct Window {
     /// from audio and from video.
     pub audio_offset: Stat,
     pub video_offset: Stat,
+}
+
+/// Include the quiet window's boundaries, even when delivery stops entirely.
+#[derive(Clone, Debug, Default)]
+pub struct Arrivals {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    longest: Duration,
+}
+impl Arrivals {
+    pub fn record(&mut self, at: Instant) {
+        self.first.get_or_insert(at);
+        if let Some(last) = self.last.replace(at) {
+            self.longest = self.longest.max(at.saturating_duration_since(last));
+        }
+    }
+    pub fn worst(&self, start: Instant, end: Instant) -> Duration {
+        self.longest
+            .max(self.first.unwrap_or(end).saturating_duration_since(start))
+            .max(end.saturating_duration_since(self.last.unwrap_or(start)))
+    }
 }
 
 /// Mean and extremes of a stream of values, in constant space.
@@ -217,13 +244,18 @@ struct SinkState {
 /// A queued frame or an isolated audio packet cannot prove recovery.
 struct Recovery {
     from: u64,
+    max_age_ns: u64,
     video: Option<Instant>,
     audio: Option<Instant>,
     consecutive: u32,
 }
 
 impl Recovery {
-    fn audio(&mut self, capture: u64, contiguous: bool) {
+    fn audio(&mut self, capture: u64, contiguous: bool, age: u64) {
+        if age > self.max_age_ns {
+            self.consecutive = 0;
+            return;
+        }
         if self.audio.is_some() || capture < self.from {
             return;
         }
@@ -267,6 +299,7 @@ impl SinkState {
 pub struct LiveSink {
     state: Mutex<SinkState>,
     changed: Condvar,
+    pub slow_ms: std::sync::atomic::AtomicU64,
 }
 
 impl LiveSink {
@@ -278,10 +311,18 @@ impl LiveSink {
                 ..SinkState::default()
             }),
             changed: Condvar::new(),
+            slow_ms: Default::default(),
         })
     }
 
-    fn pushed(&self, index: u64, pushed_ns: u64, timestamp_ns: u64) {
+    fn pushed(
+        &self,
+        index: u64,
+        pushed_ns: u64,
+        timestamp_ns: u64,
+        picture: Picture,
+        full_range: bool,
+    ) {
         let mut s = self.state.lock().unwrap();
         s.count_lost();
         if s.newest_pushed.is_none() {
@@ -292,6 +333,8 @@ impl LiveSink {
             pushed_ns,
             timestamp_ns,
             shown: false,
+            picture: Some(picture),
+            full_range,
         };
         s.newest_pushed = Some(index);
         s.window.pushed += 1;
@@ -306,8 +349,13 @@ impl LiveSink {
 
     /// Wait for both fresh video and three consecutive new audio packets.
     pub fn watch(&self, from: u64) {
+        self.watch_with_age(from, u64::MAX)
+    }
+
+    pub fn watch_with_age(&self, from: u64, max_age_ns: u64) {
         self.state.lock().unwrap().watch = Some(Recovery {
             from,
+            max_age_ns,
             video: None,
             audio: None,
             consecutive: 0,
@@ -316,6 +364,10 @@ impl LiveSink {
 
     pub fn watched(&self) -> Option<Instant> {
         self.state.lock().unwrap().watch.as_ref()?.complete()
+    }
+
+    pub fn cleared_in_window(&self) -> u64 {
+        self.state.lock().unwrap().window.cleared
     }
 
     pub fn connections(&self) -> u64 {
@@ -346,7 +398,11 @@ impl LiveSink {
 }
 
 impl FrameSink for LiveSink {
-    fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, _: &ColorInfo, _: Transfer) {
+    fn video(&self, frame: &FrameRef<'_>, timestamp_ns: u64, color: &ColorInfo, _: Transfer) {
+        let slow = self.slow_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if slow > 0 {
+            std::thread::sleep(Duration::from_millis(slow))
+        }
         let now = engine::clock::now();
         let at = Instant::now();
         let index = pattern::read_stamp(frame).map(u64::from);
@@ -363,12 +419,21 @@ impl FrameSink for LiveSink {
             s.window.unreadable += 1;
             return;
         }
+        if let Some(p) = slot.picture
+            && (frame.width() != p.width
+                || frame.height() != p.height
+                || color.full_range != slot.full_range
+                || frame.format().has_alpha() != (p.format == PixelFormat::Bgra))
+        {
+            s.window.wrong_picture += 1;
+        }
         if slot.shown {
             s.window.repeated += 1;
             return;
         }
         s.slot(index).shown = true;
         s.window.shown += 1;
+        s.window.video_arrivals.record(at);
         if s.conn_highest.is_some_and(|h| index < h) {
             s.window.reordered += 1;
         }
@@ -383,6 +448,7 @@ impl FrameSink for LiveSink {
             .add((timestamp_ns as f64 - slot.timestamp_ns as f64) / 1e6);
         if let Some(watch) = &mut s.watch
             && slot.pushed_ns >= watch.from
+            && now.saturating_sub(slot.pushed_ns) <= watch.max_age_ns
         {
             watch.video.get_or_insert(at);
         }
@@ -411,10 +477,13 @@ impl FrameSink for LiveSink {
             Some(next) => s.window.audio_gaps += n - next,
             None => {}
         }
+        s.window.audio_arrivals.record(Instant::now());
         let truth = s.audio_t0 + audio::offset_ns(n);
+        let age = engine::clock::now().saturating_sub(truth);
+        s.window.max_audio_age_ms = s.window.max_audio_age_ms.max(age as f64 / 1e6);
         let contiguous = s.audio_next == Some(n);
         if let Some(watch) = &mut s.watch {
-            watch.audio(truth, contiguous);
+            watch.audio(truth, contiguous, age);
         }
         s.audio_next = Some(n + 1);
         s.window
@@ -462,7 +531,7 @@ pub struct Picture {
 /// Sender, link, receiver and the push schedule.
 pub struct Live {
     pub scenario: Scenario,
-    discovery: Arc<Discovery>,
+    pub discovery: Arc<Discovery>,
     pub sink: Arc<LiveSink>,
     pub faults: Option<Arc<Faults>>,
     // Field order is drop order: the receiver goes first, then the links,
@@ -490,6 +559,12 @@ pub struct Live {
     next_audio: u64,
     /// Hold delivery without changing capture timestamps.
     pub audio_delay: Duration,
+    pub fanout: bool,
+    pub pause_video: bool,
+    pub mute_audio: bool,
+    pub audio_offset_ns: i64,
+    pub still: bool,
+    pub full_range: bool,
     /// Added to every video timestamp: a source whose clock restarted.
     pub video_offset_ns: i64,
     /// Video timestamps move by up to this much either way.
@@ -536,6 +611,12 @@ impl Live {
             next_video: 0,
             next_audio: 0,
             audio_delay: Duration::ZERO,
+            fanout: false,
+            pause_video: false,
+            mute_audio: false,
+            audio_offset_ns: 0,
+            still: false,
+            full_range: false,
             video_offset_ns: 0,
             jitter_ns: 0,
             jitter_state: 0x9E37_79B9_7F4A_7C15,
@@ -544,22 +625,16 @@ impl Live {
         };
         live.start_sender()?;
         let upstream = ([127, 0, 0, 1], live.sender_port()).into();
-        if chaos {
+        if chaos || link_mbps.is_some() {
             let faults = Faults::new(upstream);
             let mbps = link_mbps.unwrap_or(CHAOS_LINK_MBPS);
             live.link = Some(
                 Link::with_faults(faults.clone(), mbps, "127.0.0.1:0")
                     .map_err(|e| format!("link: {e}"))?,
             );
-            live.other_path = live.announce_other_path(&faults, mbps)?;
-            live.faults = Some(faults);
-        } else if let Some(mbps) = link_mbps {
-            // Through `faults` too, so a soak can drift the sender's clock.
-            let faults = Faults::new(upstream);
-            live.link = Some(
-                Link::with_faults(faults.clone(), mbps, "127.0.0.1:0")
-                    .map_err(|e| format!("link: {e}"))?,
-            );
+            if chaos {
+                live.other_path = live.announce_other_path(&faults, mbps)?;
+            }
             live.faults = Some(faults);
         }
         live.start_receiver()?;
@@ -572,7 +647,7 @@ impl Live {
         Ok(live)
     }
 
-    fn sender_port(&self) -> u16 {
+    pub fn sender_port(&self) -> u16 {
         self.sender.as_ref().map_or(0, Sender::port)
     }
 
@@ -589,7 +664,7 @@ impl Live {
                 quality: s.quality,
                 adaptive_quality: self.adaptive_quality,
                 has_video: true,
-                audio_tracks: 1,
+                audio_tracks: if self.fanout { 0x3f } else { 1 },
             },
             |_| {},
         )
@@ -786,11 +861,15 @@ impl Live {
         self.start_receiver()
     }
 
+    pub fn stop_sender(&mut self) {
+        self.drain_encoder();
+        self.sender.take();
+    }
+
     /// Stops the sender and starts a new one on another port, as when OBS
     /// restarts the output; the link follows it.
     pub fn restart_sender(&mut self) -> Result<(), String> {
-        self.drain_encoder();
-        self.sender.take();
+        self.stop_sender();
         self.start_sender()?;
         if let Some(faults) = &self.faults {
             faults.set_upstream(([127, 0, 0, 1], self.sender_port()).into());
@@ -856,7 +935,9 @@ impl Live {
             if audio_due <= video_due {
                 self.push_audio();
             } else {
-                if Instant::now().saturating_duration_since(video_due) < self.interval {
+                if !self.pause_video
+                    && Instant::now().saturating_duration_since(video_due) < self.interval
+                {
                     self.push_video();
                 }
                 self.next_video += 1;
@@ -868,7 +949,27 @@ impl Live {
         let n = self.next_audio;
         self.next_audio += 1;
         if let Some(sender) = &self.sender {
-            audio::push(sender, n, self.t0 + audio::offset_ns(n));
+            if self.fanout {
+                for track in 1..6 {
+                    let value = crate::fanout::marker(track, n);
+                    let plane = [value; 1024];
+                    let right = [-value; 1024];
+                    sender.push_audio(
+                        track,
+                        &[&plane, &right],
+                        1024,
+                        audio::RATE,
+                        self.t0 + audio::offset_ns(n),
+                    );
+                }
+            }
+            if !self.mute_audio {
+                audio::push(
+                    sender,
+                    n,
+                    (self.t0 + audio::offset_ns(n)).saturating_add_signed(self.audio_offset_ns),
+                );
+            }
         }
     }
 
@@ -887,10 +988,22 @@ impl Live {
             (x % (2 * self.jitter_ns + 1)) as i64 - self.jitter_ns as i64
         };
         let timestamp = now.saturating_add_signed(self.video_offset_ns + jitter);
-        self.sink.pushed(index, now, timestamp);
+        self.sink.pushed(
+            index,
+            now,
+            timestamp,
+            self.picture,
+            self.full_range && self.encoder.is_none(),
+        );
         self.pushed_frames += 1;
         let picture = self.picture;
-        let scene = self.scenario.scene;
+        // Only the card contains actual transparency. Opaque BGRA has
+        // no alpha plane on the wire and would never test alpha changes.
+        let scene = if picture.format == PixelFormat::Bgra {
+            crate::pattern::Scene::Card
+        } else {
+            self.scenario.scene
+        };
         let pattern = match self.patterns.iter().position(|(p, _)| *p == picture) {
             Some(i) => &mut self.patterns[i].1,
             None => {
@@ -901,11 +1014,17 @@ impl Live {
                 &mut self.patterns.last_mut().expect("just pushed").1
             }
         };
-        let frame = pattern.frame(index);
+        let frame = pattern.frame_at(index, if self.still { 0 } else { index });
         match &mut self.encoder {
             None => {
                 if let Some(sender) = &self.sender {
-                    sender.push_video(&frame, timestamp, &crate::scenario::color());
+                    let mut color = crate::scenario::color();
+                    if self.full_range {
+                        color.full_range = true;
+                        color.range_min = [0.; 3];
+                        color.range_max = [1.; 3];
+                    }
+                    sender.push_video(&frame, timestamp, &color);
                 }
             }
             Some((encoder, info)) => {
@@ -987,23 +1106,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_windows_include_stalls_at_either_edge_and_no_delivery() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut arrivals = Arrivals::default();
+        assert_eq!(arrivals.worst(start, start + ms(500)), ms(500));
+        arrivals.record(start + ms(120));
+        assert_eq!(arrivals.worst(start, start + ms(500)), ms(380));
+        arrivals.record(start + ms(340));
+        assert_eq!(arrivals.worst(start, start + ms(500)), ms(220));
+        assert_eq!(arrivals.worst(start - ms(120), start + ms(500)), ms(240));
+    }
+
+    #[test]
     fn recovery_needs_fresh_video_and_consecutive_audio_after_the_fault() {
         let mut recovery = Recovery {
             from: 100,
+            max_age_ns: 50,
             video: None,
             audio: None,
             consecutive: 0,
         };
-        recovery.audio(97, true);
-        recovery.audio(98, true);
-        recovery.audio(99, true);
-        recovery.audio(100, true);
-        recovery.audio(101, true);
+        recovery.audio(100, true, 80);
+        recovery.audio(101, true, 80);
+        recovery.audio(102, true, 80);
         assert!(recovery.audio.is_none());
-        recovery.audio(104, false);
-        recovery.audio(105, true);
+        recovery.audio(97, true, 0);
+        recovery.audio(98, true, 0);
+        recovery.audio(99, true, 0);
+        recovery.audio(100, true, 0);
+        recovery.audio(101, true, 0);
         assert!(recovery.audio.is_none());
-        recovery.audio(106, true);
+        recovery.audio(104, false, 0);
+        recovery.audio(105, true, 0);
+        assert!(recovery.audio.is_none());
+        recovery.audio(106, true, 0);
         assert!(recovery.complete().is_none());
         let shown = Instant::now();
         recovery.video = Some(shown);
