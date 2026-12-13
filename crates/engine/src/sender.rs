@@ -384,6 +384,7 @@ impl Sender {
             log::warn!("{}: packet not sent: {e}", shared.context());
             return;
         }
+        let bytes = Arc::new(bytes);
         let mut stream = lock(&shared.stream);
         let changed = stream.as_ref().and_then(|info| info.video.as_ref()) != Some(video);
         if changed {
@@ -404,23 +405,17 @@ impl Sender {
                     );
                     gop.clear();
                 } else {
-                    // Cache wire-ready packets. A join or a retry only clones
-                    // Arc handles while the live stream is locked.
-                    let mut replay = Vec::with_capacity(bytes.len());
-                    if proto::encode_video(&mut replay, timestamp_ns, keyframe, true, data, &[])
-                        .is_ok()
-                    {
-                        gop.bytes += replay.len();
-                        let mut item = Item::video(timestamp_ns, keyframe, Arc::new(replay));
-                        item.catch_up = true;
-                        gop.packets.push(item);
-                    }
+                    // Share the live encoded buffer; the catch-up copy (with
+                    // the 1-bit catch_up flag set) is only materialized if a
+                    // receiver actually joins late or requests a keyframe.
+                    gop.bytes += bytes.len();
+                    let mut item = Item::video(timestamp_ns, keyframe, bytes.clone());
+                    item.catch_up = true;
+                    gop.packets.push(GopPacket { item, replay: None });
                 }
             }
         }
-        shared.broadcast_to(Item::video(timestamp_ns, keyframe, Arc::new(bytes)), |c| {
-            c.video
-        });
+        shared.broadcast_to(Item::video(timestamp_ns, keyframe, bytes), |c| c.video);
     }
 
     /// Queues one audio packet of `track` (OBS mix index, 0..6): `planes`
@@ -593,8 +588,15 @@ impl Shared {
             }
             *last = Some(Instant::now());
         }
-        for packet in &lock(&self.gop).packets {
-            conn.push(packet.clone(), self.context());
+        for entry in &mut lock(&self.gop).packets {
+            let replay = entry.replay.get_or_insert_with(|| {
+                let mut bytes = (*entry.item.bytes).clone();
+                proto::set_video_catch_up(&mut bytes, true);
+                Arc::new(bytes)
+            });
+            let mut item = entry.item.clone();
+            item.bytes = replay.clone();
+            conn.push(item, self.context());
         }
     }
 
@@ -1160,10 +1162,17 @@ fn bye(reason: ByeReason) -> Message {
     Message::Bye(Bye { reason })
 }
 
+/// One cached packet in a [`Gop`]: shares the live encoded buffer until a late
+/// joiner or keyframe retry needs the `catch_up`-flagged wire bytes.
+struct GopPacket {
+    item: Item,
+    replay: Option<Arc<Vec<u8>>>,
+}
+
 /// Packets since the last keyframe, keyframe first.
 #[derive(Default)]
 struct Gop {
-    packets: Vec<Item>,
+    packets: Vec<GopPacket>,
     bytes: usize,
 }
 

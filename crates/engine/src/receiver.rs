@@ -452,6 +452,30 @@ impl Shared {
         self.caught_up(now);
     }
 
+    /// Hands a borrowed decoded frame directly to the sink, avoiding an
+    /// intermediate copy into an [`OwnedFrame`] when the sink displays
+    /// immediately (or copies directly into its own pooled pacer buffer).
+    fn present_ref(&self, meta: Meta, decode_ns: u64, frame: &FrameRef<'_>) {
+        if meta.catch_up
+            || meta.generation != self.generation.load(Ordering::Acquire)
+            || self.shown_before(meta.generation, meta.timestamp_ns, false)
+        {
+            return;
+        }
+        let Some(capture) = self.to_local(meta.timestamp_ns) else {
+            lock(&self.stats).dropped();
+            return;
+        };
+        // A later StreamInfo can arrive while a frame is decoding.
+        let (color, transfer) = meta.colour.as_ref();
+        self.held_since.store(0, Ordering::Relaxed);
+        let now = clock::now();
+        self.sink.video(frame, capture, color, *transfer);
+        self.shown_ns.store(meta.timestamp_ns, Ordering::Relaxed);
+        lock(&self.stats).presented(now, capture, meta.arrived, decode_ns);
+        self.caught_up(now);
+    }
+
     /// Shows a decoded JPEG frame unless one newer by less than
     /// [`TIMESTAMP_RESTART_NS`] was shown already; counts it dropped if so.
     /// Whole frames and frames in parts decode on several threads and can

@@ -131,8 +131,6 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
     // The stream a decoder last failed to open for: retried on its next
     // keyframe, not on every packet.
     let mut failed_open: Option<(u64, Codec, Arc<Vec<u8>>)> = None;
-    // The sink returns a reusable buffer after each handoff.
-    let mut picture = OwnedFrame::new();
     for job in jobs.iter() {
         if job.work == Work::Close {
             open = None;
@@ -140,7 +138,7 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
             awaiting_keyframe = true;
             continue;
         }
-        let mut shown = false;
+        let mut presented = false;
         // Decoded, but the decoder holds the picture back for now (opening,
         // or a packet with no picture): neither shown nor dropped.
         let mut held = false;
@@ -180,13 +178,22 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 awaiting_keyframe = false;
                 let started = Instant::now();
                 let mut out = false;
+                let mut in_sink = false;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut on_frame = |decoded: &FrameRef<'_>| {
                         if job.catch_up {
                             return;
                         }
-                        picture.copy_from(decoded);
                         out = true;
+                        // Later packets reference this one, so it is always
+                        // decoded; when it is late it is just not shown (nor
+                        // copied).
+                        if !shared.skip_late(&job, jobs) {
+                            let elapsed = started.elapsed().as_nanos() as u64;
+                            in_sink = true;
+                            shared.present_ref(job.meta(), elapsed, decoded);
+                            in_sink = false;
+                        }
                     };
                     if job.keyframe {
                         o.decoder.decode_keyframe(&job.data, &mut on_frame)
@@ -214,7 +221,7 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                         }
                         shared.decode_errors.clear(&shared.config.name);
                         ask.decoded();
-                        shown = out;
+                        presented = out;
                         held = !out;
                     }
                     Ok(Err(e)) => {
@@ -223,13 +230,18 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                             .hit(format_args!("{}: {e}", shared.config.name));
                         o.decoder.flush();
                         awaiting_keyframe = true;
+                        presented = out;
                         if ask.failed(Instant::now()) {
                             shared.keyframe_wanted.store(true, Ordering::Relaxed);
                         }
                     }
-                    Err(_) => {
+                    Err(payload) => {
+                        if in_sink {
+                            std::panic::resume_unwind(payload);
+                        }
                         log::error!("{}: video decoder panicked", shared.config.name);
                         open = None;
+                        presented = out;
                         if ask.failed(Instant::now()) {
                             shared.keyframe_wanted.store(true, Ordering::Relaxed);
                         }
@@ -237,10 +249,8 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 }
             }
         }
-        // Later packets reference this one, so it is always decoded; when
-        // it is late it is just not shown.
-        if current && !held && !shared.skip_late(&job, jobs) {
-            shared.present(job.meta(), decode_ns, shown.then_some(&mut picture));
+        if current && !presented && !held && !shared.skip_late(&job, jobs) {
+            shared.present(job.meta(), decode_ns, None);
         }
     }
 }

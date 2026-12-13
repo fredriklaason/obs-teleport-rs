@@ -51,9 +51,9 @@ Base commit: `2296b0d` (`main`)
   - Kept `READ_BUFFER = 8 KiB` (verified 64 KiB caused `BufReader` double-copies on 20 KiB strips; 8 KiB bypasses `BufReader` cleanly).
   - Implemented zero-copy `write_vectored` batching in `Conn::write_loop` + `SecureWriter::write_vectored` Noise chunk packing (no extra wait when queue has 1 item).
   - Replaced 50 ms `accept_loop` sleep polling with `poll_accept` (`poll`/`WSAPoll`) to eliminate 0–50 ms connect/failover jitter.
-- [ ] **2.3 Avoid double `proto::encode_video` for GOP cache & eliminate immediate-mode H.264/HEVC `OwnedFrame` copy** (`crates/engine/src/sender.rs`, `crates/engine/src/receiver/video.rs`)
-  - Share one encoded buffer between live send and GOP cache, flipping only the 1-bit `catch_up` flag when replaying to a late joiner.
-  - Pass `&FrameRef` directly to `FrameSink::video` in immediate mode instead of copying into `OwnedFrame` first.
+- [x] **2.3 Avoid double `proto::encode_video` for GOP cache & eliminate immediate-mode H.264/HEVC `OwnedFrame` copy** (`crates/proto/src/frame.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`, `crates/engine/src/receiver/video.rs`, `crates/plugin/src/receiver.rs`)
+  - Share one encoded buffer between live send and GOP cache, lazily materializing the `catch_up`-flagged copy via `proto::set_video_catch_up` only when a late joiner or keyframe retry needs it.
+  - Pass `&FrameRef` directly to `FrameSink::video` in `stream_decode_worker` (`present_ref`), so immediate-mode OBS and test/harness sinks skip the intermediate `OwnedFrame` copy and paced mode copies once straight into `Pacer`'s spare pool.
 - [ ] **2.4 Codec & conversion micro-optimizations** (`crates/media/src/crew.rs`, `crates/media/src/convert.rs`, `crates/media/src/jpeg.rs`, `crates/proto/src/frame.rs`, `crates/plugin/src/bridge.rs`)
   - `Crew::Batch`: atomic `finished` counter + targeted `notify_one()` only when caller waits for the completed index.
   - Parallelize per-strip packed 4:2:2 (`YUY2`/`UYVY`/`YVYU`) splitting like `Nv12`.
