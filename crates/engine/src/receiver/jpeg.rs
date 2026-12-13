@@ -66,6 +66,7 @@ const PART_FRAMES: usize = 2;
 /// frame shows it.
 pub(super) struct Parts {
     decoder: Option<PartDecoder>,
+    pool: BufferPool,
     /// Frame buffers not decoding.
     free: (Tx<OwnedFrame>, Rx<OwnedFrame>),
     /// The frame whose parts are arriving.
@@ -97,8 +98,9 @@ struct Incoming {
 }
 
 impl Parts {
-    pub(super) fn new(shared: &Shared, generation: u64) -> Parts {
-        let decoder = PartDecoder::new()
+    pub(super) fn new(shared: &Shared, generation: u64, pool: BufferPool) -> Parts {
+        let recycler = pool.clone();
+        let decoder = PartDecoder::with_recycler(move |buf| recycler.put(buf))
             .inspect_err(|e| {
                 log::error!(
                     "{}: JPEG decoder for parts unavailable: {e}",
@@ -112,6 +114,7 @@ impl Parts {
         }
         Parts {
             decoder,
+            pool,
             free,
             current: None,
             previous: None,
@@ -152,9 +155,11 @@ impl Parts {
         }
         // Its frame was dropped at its first part, already counted.
         let Some(incoming) = self.current.as_mut() else {
+            self.pool.put(part.data);
             return;
         };
         if incoming.timestamp_ns != part.timestamp_ns {
+            self.pool.put(part.data);
             self.abandon(shared, "a part of another frame arrived before the last");
             return;
         }
@@ -189,6 +194,7 @@ impl Parts {
         }
         let (Some(decoder), Ok(frame)) = (self.decoder.as_mut(), self.free.1.try_recv()) else {
             // Both frame buffers are decoding: never wait (docs/DESIGN.md §8).
+            self.pool.put(part.data);
             shared.dropped_behind(part.timestamp_ns);
             return;
         };

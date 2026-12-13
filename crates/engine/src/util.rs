@@ -92,6 +92,24 @@ pub(crate) fn keepalive(stream: &std::net::TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
+/// Ensures a receiver's TCP receive buffer is large enough for >1 Gbps bursts
+/// without stalling on initial window ramp. Only applied on Windows (where
+/// Winsock defaults start at 64 KiB); Linux and macOS autotune automatically,
+/// and sender-side `SO_SNDBUF` is deliberately left untouched to avoid kernel
+/// bufferbloat that would hide queues from audio priority and frame dropping.
+pub(crate) fn tune_recv_buffer(stream: &std::net::TcpStream) {
+    #[cfg(windows)]
+    {
+        const MIN_RECV_BUF: usize = 1024 * 1024;
+        let sock = socket2::SockRef::from(stream);
+        if sock.recv_buffer_size().is_ok_and(|sz| sz < MIN_RECV_BUF) {
+            let _ = sock.set_recv_buffer_size(MIN_RECV_BUF);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = stream;
+}
+
 /// Ends a connection from a thread other than the one reading it: shuts
 /// the socket down both ways, after which the thread in a read on it
 /// returns and every later read or write fails.

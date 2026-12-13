@@ -1350,6 +1350,7 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     crate::util::keepalive(&stream)?;
+    crate::util::tune_recv_buffer(&stream);
     let mut socket = stream;
     let ours = &asks.hello;
     proto::write_message(&mut socket, &Message::Hello(ours.clone()))?;
@@ -2638,6 +2639,49 @@ fn add_exchange(shared: &Shared, exchange: Exchange) {
     );
 }
 
+/// Lock-free bounded pool of reusable `Vec<u8>` media payload buffers so
+/// incoming `VideoPart` strips and audio packets avoid ~3,000+ heap
+/// allocations per second at 1440p60.
+#[derive(Clone)]
+pub(super) struct BufferPool {
+    tx: Tx<Vec<u8>>,
+    rx: Rx<Vec<u8>>,
+}
+
+impl BufferPool {
+    const SLOTS: usize = 96;
+    /// Never retain buffers larger than this (e.g. a huge whole frame) so the
+    /// pool's memory footprint stays bounded (~24 MiB worst case, ~2 MiB typical).
+    const MAX_CAP: usize = 256 * 1024;
+    const MAX_PREALLOC: usize = 1024 * 1024;
+
+    fn new() -> Self {
+        let (tx, rx) = bounded(Self::SLOTS);
+        BufferPool { tx, rx }
+    }
+
+    fn take(&self, len: usize) -> Vec<u8> {
+        let cap = len.min(Self::MAX_PREALLOC);
+        if cap <= Self::MAX_CAP
+            && let Ok(mut buf) = self.rx.try_recv()
+        {
+            buf.clear();
+            if buf.capacity() < cap {
+                buf.reserve(cap - buf.capacity());
+            }
+            return buf;
+        }
+        Vec::with_capacity(cap)
+    }
+
+    pub(super) fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= Self::MAX_CAP {
+            buf.clear();
+            let _ = self.tx.try_send(buf);
+        }
+    }
+}
+
 fn read_media(
     shared: &Arc<Shared>,
     stream: &mut dyn Read,
@@ -2645,13 +2689,18 @@ fn read_media(
     decoders: &Decoders,
     liveness: &Liveness,
 ) -> io::Result<()> {
-    let mut parts = shared.config.video.then(|| Parts::new(shared, generation));
+    let pool = BufferPool::new();
+    let mut parts = shared
+        .config
+        .video
+        .then(|| Parts::new(shared, generation, pool.clone()));
     let result = read_messages(
         shared,
         stream,
         generation,
         decoders,
         parts.as_mut(),
+        &pool,
         liveness,
     );
     if let Some(parts) = parts {
@@ -2666,6 +2715,7 @@ fn read_messages(
     generation: u64,
     decoders: &Decoders,
     mut parts: Option<&mut Parts>,
+    pool: &BufferPool,
     liveness: &Liveness,
 ) -> io::Result<()> {
     let mut last_log = clock::now();
@@ -2676,8 +2726,9 @@ fn read_messages(
     if shared.config.video {
         warm_up_decoder(shared, decoders, generation);
     }
+    let mut alloc = |len: usize| pool.take(len);
     loop {
-        let message = match proto::read_message(stream).map_err(read_error)? {
+        let message = match proto::read_message_with(stream, &mut alloc).map_err(read_error)? {
             Some(message) => message,
             None => return Ok(()),
         };
@@ -2695,7 +2746,13 @@ fn read_messages(
                 }
             }
             // From an older sender that sends everything.
-            Message::Video(_) | Message::VideoPart(_) if !shared.config.video => {}
+            Message::Video(v) if !shared.config.video => {
+                pool.put(v.data);
+                pool.put(v.alpha);
+            }
+            Message::VideoPart(p) if !shared.config.video => {
+                pool.put(p.data);
+            }
             Message::Video(video) => {
                 let arrived = clock::now();
                 if !video.catch_up {
@@ -2770,6 +2827,8 @@ fn read_messages(
             Message::VideoPart(part) => {
                 if let Some(parts) = parts.as_deref_mut() {
                     parts.add(shared, part);
+                } else {
+                    pool.put(part.data);
                 }
             }
             Message::Audio(audio) => {
@@ -2777,6 +2836,7 @@ fn read_messages(
                 if shared.config.audio.playing(available) != Some(audio.track)
                     || shared.shown_before(generation, audio.timestamp_ns, true)
                 {
+                    pool.put(audio.data);
                     continue;
                 }
                 if let Some(timestamp_ns) = shared.to_local(audio.timestamp_ns) {
@@ -2795,6 +2855,7 @@ fn read_messages(
                     });
                     shared.heard_ns.store(audio.timestamp_ns, Ordering::Relaxed);
                 }
+                pool.put(audio.data);
             }
             Message::Pong(pong) => {
                 liveness.ponged(pong.t1);
