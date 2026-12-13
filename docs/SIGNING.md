@@ -42,8 +42,7 @@ build SmartScreen reputation faster.
 ## Linux
 
 Tarballs are not signed. Check a download against the SHA-256 checksums on
-the release page (`sha256sum -c`). Distribution through Flathub, which builds
-from source, is planned after 1.0.
+the release page (`sha256sum -c`).
 
 ## Checksums
 

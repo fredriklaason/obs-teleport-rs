@@ -129,21 +129,22 @@ computer lacks HEVC support.
 
 ## Performance
 
-**Buffered playback picks a delay for each connection.** Check
-**Connection → Timing** on your receiving source to see yours.
+With buffered playback, Teleport RS sets a delay for each connection.
+Check **Connection → Timing** on the receiving PC to see yours.
 
 ### Where the 50 ms goes
 
 At 60 fps, **50 ms is three frames**. That was the playback target in
-[five runs with 1.8.5](docs/PERFORMANCE.md#buffered-playback-in-185)
-at 1440p60, JPEG 90, on one M5 Pro over simulated gigabit Ethernet.
-Median video delay ranged from **48.7 to 55.1 ms** because OBS can
-only change the picture on a render tick. Audio took **about 50 ms**
-between OBS mixes.
+[all five 1440p60 tests](docs/PERFORMANCE.md#buffered-playback-in-185)
+with JPEG 90. Both copies of OBS ran on one M5 Pro over simulated
+gigabit Ethernet.
+
+OBS updates the picture once per frame, so the median video delay
+varied from **48.7 to 55.1 ms** across runs. Audio took **about 50 ms**
+from one OBS mix to the other.
 
 We [timed each stage](docs/PERFORMANCE.md#where-the-50-ms-goes) in five
-more runs. Video and audio travel in parallel, so read each column
-from top to bottom.
+more runs. Video and audio travel in parallel.
 
 | Time in each stage | Video | Audio |
 |---|---:|---:|
@@ -153,17 +154,11 @@ from top to bottom.
 | **Playback target** | **50 ms** | **50 ms** |
 
 On average, the receiver had the decoded picture after **30.8 ms** and
-the audio after **16.7 ms**. The time left lets it absorb uneven arrivals
-and line up the sound with the picture.
+the audio after **16.7 ms**. The remaining time lets it absorb uneven
+arrivals and keep sound and picture in sync.
 
-### JPEG performance
-
-In the race, 1.8.0 used **4.5% less video bandwidth** and **9.6% less
-receiver CPU time per frame** than 1.7.0 at JPEG 90. In the two scenes we
-tested, the overall RGB error decreased while luma SSIM, a measure of
-brightness and structure, fell slightly. The [full results](docs/PERFORMANCE.md#1440p60-at-default-settings-2026-12-12)
-include the preview build, JPEG 95, RGB PSNR, luma SSIM and audio sync.
-See the [synthetic test scene](docs/SETUP.md#picture) for another comparison.
+[See the full benchmarks](docs/PERFORMANCE.md) or
+[compare JPEG quality settings](docs/SETUP.md#jpeg-quality).
 
 ## Troubleshooting
 

@@ -1,11 +1,11 @@
 # obs-teleport-rs design
 
-A Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport) (Go,
-GPL-2.0-or-later, v0.8.0) that keeps its model: OBS sends to OBS over the LAN, with
-no companion apps. It fixes the bugs found in a code review and adds what
-[moonlight-obs](https://github.com/Paragon-Tweaks/moonlight-obs) does better:
-hardware codecs, an honest latency readout, NIC pinning and authenticated
-transport. It avoids moonlight-obs's lifetime bugs and its overclaiming.
+Teleport RS is a Rust rewrite of [obs-teleport](https://github.com/fzwoch/obs-teleport)
+(Go, GPL-2.0-or-later, v0.8.0). It sends video and audio directly between
+two copies of OBS over a LAN. Like [moonlight-obs](https://github.com/Paragon-Tweaks/moonlight-obs),
+it supports hardware codecs, network interface selection and authenticated
+transport. The receiver reports capture-to-decode latency and the playback
+target separately.
 
 Code comments cite this file's sections as `docs/DESIGN.md §N` and its
 decisions as D1–D8 and O1–O3. P0–P8 are the build phases listed in
@@ -33,17 +33,17 @@ decisions as D1–D8 and O1–O3. P0–P8 are the build phases listed in
 3. **Networking**: bind the sender to one NIC, remembered hosts when discovery fails.
 4. **Security**: authenticated, encrypted transport with a pairing code (Paired
    mode; Open is the default, see O3).
-5. **Hardware codecs**: H.264/HEVC (AV1 later) through OBS's own encoders on the sender,
-   FFmpeg decode on the receiver, JPEG kept as the fallback.
-6. **Later**: send any source, sync sources included (upstream issues #126, #136);
-   extra canvases such as vertical (#142); multiple audio tracks (#124); alpha.
+5. **Video codecs** include JPEG by default and H.264 or HEVC through
+   OBS encoders on the sender and FFmpeg on the receiver.
+6. **Sources and tracks** include synchronous sources such as scenes
+   (upstream issues #126, #136), extra canvases such as vertical video
+   (#142), multiple audio tracks (#124) and transparency with JPEG.
 
 ### Non-goals
 
 - Wire compatibility with upstream Teleport (see decision D4).
 - Companion apps, installers that edit firewalls, auto-updaters, GPU tuning, a
-  localisation pipeline. These made up most of moonlight-obs's 41k lines and most
-  of its risk.
+  localisation pipeline.
 - GPU zero-copy decode into OBS in v1. Measure the CPU path first.
 - Internet/WAN streaming, NAT traversal, Opus audio.
 
@@ -517,13 +517,11 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   the platform hwaccels, and bundling a second copy would double the
   packaging and licence work. Hardware decode uses VideoToolbox, D3D11VA or
   VA-API and falls back to software once per stream. A missing or different
-  FFmpeg leaves the receiver JPEG-only. Never retry an impossible configuration forever, which is
-  moonlight-obs's failure. Software AV1 needs dav1d; leave it out until AV1 is
-  wanted without hardware.
+  FFmpeg leaves the receiver JPEG-only. The receiver should stop retrying
+  unsupported configurations. Software AV1 would require dav1d.
 - **Output to OBS.** `av_hwframe_transfer_data` → NV12 or P010 →
   `obs_source_output_video2` with the real `linesize`, colour matrix and `trc`
-  (PQ/HLG). That gives 10-bit and HDR on every platform, where moonlight-obs only
-  has it on Windows.
+  (PQ/HLG). This supports 10-bit video and HDR on all platforms.
 
 ### Audio
 
@@ -792,8 +790,8 @@ out darker on the receiver.
 
 ## 9. OBS integration and lifetime rules (`crates/obs`, `crates/plugin`)
 
-These come from moonlight-obs's confirmed use-after-free and races, and from
-upstream's lock-free reads:
+These rules prevent data races and keep workers from using OBS objects
+after OBS frees them.
 
 1. An OBS callback context is a `Box<Instance>`. Worker threads hold only an
    `Arc<Shared>` and never the box or `&self` of the instance.
@@ -860,7 +858,8 @@ specify first:
   - clock estimator with simulated skew, drift and jitter (offset within 1 ms, no slew faster than the limit)
 - **media**
   - round trip for every supported OBS pixel format, including **padded linesize** and odd sizes, compared by PSNR. These are the regression tests for upstream's linesize and BGR3 bugs
-  - decode committed H.264/HEVC fixture bitstreams with OBS's or a system FFmpeg in software, so a real bitstream is decoded, unlike moonlight-obs's init-only test
+  - decode the H.264 and HEVC fixtures in software with OBS's FFmpeg or a
+    system installation
   - GOP cache keeps exactly one GOP
 - **engine**
   - sender → loopback TCP → receiver with a fake `FrameSink`:
@@ -902,7 +901,7 @@ hardware paths are covered by software decode in CI and by the manual checklist.
   (x64, arm64), ubuntu-24.04 (x86_64), ubuntu-24.04-arm (aarch64).
 - Packages match upstream's: macOS `.plugin` bundle with an ad-hoc codesign and
   `install.command`, Linux tarball with `install.sh`, Windows NSIS installer to
-  `%ProgramData%\obs-studio\plugins`. Flathub after 1.0.
+  `%ProgramData%\obs-studio\plugins`.
 - Portable OBS on Windows skips `%ProgramData%` (OBS 32 `AddExtraModulePaths`,
   OBS 33 `PluginModuleLoader_Windows.cpp`) and loads, relative to its folder,
   `plugins/<plugin>/<plugin>.dll` (OBS 33) and `obs-plugins/64bit` with

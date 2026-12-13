@@ -98,6 +98,29 @@ To repeat the 1440p60 gigabit test, run
 `cargo harness --only game-1440p60 --jpeg-quality 90 --link 940 --seconds 8 --check`.
 Use `--link 2350` for 2.5 GbE or omit `--link` for localhost.
 
+### JPEG quality in 1.8.5
+
+The [JPEG quality table](SETUP.md#jpeg-quality) reports average video
+rates for the detailed pan at 60 fps. These runs used simulated 2.5 GbE.
+Delivery times cover encoding, transfer and decoding. The table shows
+the lowest RGB PSNR across frames 120, 240 and 360.
+
+| Stream | JPEG quality | Delivery p50 / p95 | Minimum RGB PSNR |
+|---|---:|---:|---:|
+| 1080p60 | 90 | 3.0 / 3.1 ms | 36.6 dB |
+| 1080p60 | 95 | 4.1 / 4.3 ms | 40.8 dB |
+| 1080p60 | 100 | 7.1 / 7.3 ms | 53.1 dB |
+| 1440p60 | 90 | 4.5 / 4.7 ms | 37.1 dB |
+| 1440p60 | 95 | 6.4 / 6.7 ms | 41.0 dB |
+| 1440p60 | 100 | 11.3 / 11.8 ms | 53.2 dB |
+| 4K60 | 90 | 7.6 / 8.4 ms | 37.8 dB |
+| 4K60 | 95 | 11.9 / 12.5 ms | 41.4 dB |
+| 4K60 | 100 | Exceeded link capacity | — |
+
+At 4K60 and quality 100, the video alone averaged 2,849 Mbit/s.
+In a separate gigabit test at 1080p60 and quality 100, video averaged
+854 Mbit/s and p95 delivery took 17.1 ms.
+
 ## 1.8.2 on macOS, 2026-12-12
 
 The 1.8.2 sender includes the changes tested in 2.0.0-rc.1 (RC 1).
@@ -390,9 +413,10 @@ at 95 by 2.68 dB on the pan and 1.87 dB on the race.
 | Race, candidate | **169.5** | **45.39** | 49.43 | 0.99616 |
 | Race, 1.7.0 at 95 | 261.0 | 47.27 | 53.05 | 0.99819 |
 
-Video rate counts all JPEG bytes across 480 frames. The figures here
-average 16 samples, one every 30 frames. The synthetic crops in the setup guide and the regular harness
-use the minimum across frames 120, 240 and 360 instead.
+Video rate counts all JPEG bytes across 480 frames. The picture quality
+figures above average 16 samples, one every 30 frames. The regular harness
+and the [synthetic comparison](HARNESS.md#synthetic-samples) use the
+minimum across frames 120, 240 and 360 instead.
 SSIM uses 8×8 windows every four pixels in the original luma plane.
 The pan is the harness game scene. The race uses 00:45–00:53 of
 [SuperTuxKart by kimden STK](https://commons.wikimedia.org/wiki/File%3ASuperTuxKart_2.x_GP_with_24%25_handicap_and_road_tracks_%28open_source_Mario_Kart-like_Linux_game%29.webm)
