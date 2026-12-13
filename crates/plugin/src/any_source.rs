@@ -180,7 +180,7 @@ impl ViewFilter for AnySourceFilter {
             props
                 .add_bool(TRANSPARENCY, "Keep Transparency")
                 .long_description(
-                    "Keep transparent backgrounds on overlays. This uses more CPU and bandwidth.",
+                    "Sends the alpha channel alongside JPEG so transparent overlays composite cleanly on the receiver. Uses more CPU and bandwidth, and disables strip streaming.",
                 );
         });
         sender::advanced_properties(props, |_| {});
