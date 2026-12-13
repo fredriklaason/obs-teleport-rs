@@ -7,6 +7,97 @@ the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
+## Buffered playback in 1.8.5
+
+On 2026-12-13 we ran five fresh pairs of headless OBS 33.0.3 processes
+on one Apple M5 Pro. Each process loaded the published macOS 1.8.5 plugin.
+The sender shared Program at 2560×1440, 60 fps, NV12, JPEG 90, with
+adaptive quality and Faster Frame Capture off. A loopback relay capped
+the connection at 940 Mbit/s. Both processes used the same host clock.
+
+Each connection picked a **50 ms playback target**. Video can change
+only on a render tick, every 16.7 ms at 60 fps. The two render loops
+start at different points in that interval, so the same target can
+produce different delays. These are medians within each run.
+
+| Run | Video, sender tick to receiver tick | Audio, sender mix to receiver mix |
+|---|---:|---:|
+| 1 | 49.2 ms | 50.0 ms |
+| 2 | 48.7 ms | 50.0 ms |
+| 3 | 54.9 ms | 50.0 ms |
+| 4 | 55.1 ms | 50.0 ms |
+| 5 | 49.6 ms | 50.0 ms |
+
+We matched numbered frames in the synthetic pan and corresponding
+48 kHz stereo level changes in the two OBS mixes. Each eight-second
+window after warmup (frames 150–629) contained all 480 video and 480
+audio markers at both ends. The video timing includes sender readback,
+encoding, transfer, decoding and the wait for the receiver's render tick.
+It excludes game capture before Program and any display or stream delay
+after the receiving OBS. Separate PCs add independent clocks and a real
+network. These short tests did not simulate stalls.
+
+### Where the 50 ms goes
+
+We repeated the same test five times with a release build of the
+`v1.8.5` tag that logged timestamps at each stage. All five connections
+again chose 50 ms. The averages below use the same 2,400 matched frames
+and 2,400 audio markers throughout, so consecutive stages add up.
+The [README](../README.md#where-the-50-ms-goes) subtracts the time to
+delivery from the target to show how much room each path had left.
+
+| Video stage | Mean duration | Time since sender render tick |
+|---|---:|---:|
+| OBS renders Program and hands the raw frame to Teleport RS | 21.30 ms | 21.30 ms |
+| From sender input to arrival of the first JPEG strip | 1.08 ms | 22.38 ms |
+| Remaining strips arrive while encoding and decoding continue | 8.26 ms | 30.64 ms |
+| Receiver finishes decoding and hands the frame to the playback queue | 0.12 ms | **30.76 ms** |
+| Frame waits in the playback queue until hand-off to OBS | 10.95 ms | 41.72 ms |
+| From hand-off to the receiving OBS render tick | 6.27 ms | **47.99 ms** |
+
+JPEG encoding, transfer and decoding overlap. Together they took
+**9.46 ms** from sender input to decoded frame. Adding separate codec
+times to that interval would count work twice. The 9.6 ms in the
+[network table](SETUP.md#which-network) is a median from a separate
+harness test.
+
+The decoded frame had **19.24 ms** left until the 50 ms target. The
+actual gap to the receiver's render tick averaged **17.23 ms** because
+the chosen tick can fall on either side of the target. Tick timestamps
+are scheduled times. One frame reached OBS 1.57 ms after its nominal
+tick and still appeared on that tick. We kept it in the averages.
+
+| Audio stage | Mean duration | Time since sender mix timestamp |
+|---|---:|---:|
+| Sending OBS hands over the 1,024-sample block containing the marker | 14.00 ms | 14.00 ms |
+| Teleport RS delivers the packet to the receiving source | 2.70 ms | **16.70 ms** |
+| From packet arrival to the marker's timestamp in the receiving mix | 33.29 ms | **49.99 ms** |
+
+Audio runs alongside video. We matched each level change to its
+position within a 48 kHz block. The last row uses the scheduled mix
+timestamp, so it includes time reserved for playback. Both tables round
+each value independently.
+
+## Frame delivery in 1.8.5
+
+The [network tables](SETUP.md#which-network) and [localhost results](DEVELOPMENT.md#performance)
+use the 1.8.5 harness on the same M5 Pro with one core kept busy.
+Each run lasted eight seconds. Timing starts when the harness submits
+a frame for encoding and ends when the receiver hands off the decoded
+frame, before OBS playback. In the 1440p60 JPEG 90 pan, median delivery
+took 9.6 ms at 940 Mbit/s and 4.5 ms at 2350 Mbit/s. These are separate
+tests from the two OBS processes above.
+
+All 20 JPEG runs delivered 480 of 480 frames each. Both VideoToolbox
+HEVC runs skipped four frames at startup and delivered the remaining
+476 in order. All 22 runs delivered 375 exact audio packets each.
+The [offline JPEG test](HARNESS.md#test-harness) counts video bytes over
+the full pan and samples RGB PSNR at frames 120, 240 and 360.
+
+To repeat the 1440p60 gigabit test, run
+`cargo harness --only game-1440p60 --jpeg-quality 90 --link 940 --seconds 8 --check`.
+Use `--link 2350` for 2.5 GbE or omit `--link` for localhost.
+
 ## 1.8.2 on macOS, 2026-12-12
 
 The 1.8.2 sender includes the changes tested in 2.0.0-rc.1 (RC 1).
@@ -333,9 +424,9 @@ audio packets.
 | Pan, 1.7.0 | 8.31 | 8.93 | 9.85 / 10.22 |
 | Pan, preview | 8.10 | 8.46 | 9.30 / 9.72 |
 | Pan, candidate | 8.16 | 8.40 | 9.54 / 9.85 |
-| Race, 1.7.0 | 6.19 | 4.72 | 3.95 / 4.38 |
+| Race, 1.7.0 | 6.19 | 4.724 | 3.95 / 4.38 |
 | Race, preview | 6.17 | 4.37 | 3.76 / 4.35 |
-| Race, candidate | 6.09 | 4.27 | 3.77 / 4.14 |
+| Race, candidate | 6.09 | 4.269 | 3.77 / 4.14 |
 
 The busiest codec routines in samples of the preview were Huffman
 coding and decoding. The candidate lets libjpeg-turbo use its fast

@@ -581,31 +581,34 @@ out darker on the receiver.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
-- **Fixed delay.** A picture source runs unbuffered, and a pacer
+- **Picture delay.** A picture source runs unbuffered, and a pacer
   (`engine::pacer`) aims for the render tick nearest capture + the
   connection's delay. The delay budget reserves 4 ms for handoff. When
   a frame is already decoded the pacer hands it to OBS up to 8 ms
   ahead of the tick, capped at half a frame interval. This leaves
-  time for a late wake without adding to the delay. Audio is stamped
-  with the same delay and handed to OBS as it arrives, which holds it
-  until then.
-  The delay is picked once per connection, 1 s in, from how
-  late frames arrive, in 5 ms steps, and shown in the Timing row. A
+  time for a late wake without adding to the delay. Audio normally
+  follows this target, with late packets handled as described below.
+  The Timing row shows the target picked once per connection. Sampling
+  starts 500 ms in. After 1 s and at least 10 samples, take the second
+  largest capture-to-arrival time, add half a frame interval, the
+  handoff budget (4 ms or half an interval, whichever is smaller) and
+  2 ms of margin. Round up to a multiple of 5 ms and cap at 1 s. A
   connection that took over from a quiet one (§5) picks it from 10 frames
   from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
   the one the receiver already had, and the first frame or two of any
   connection come late, which is what the 100 ms leaves out.
-  After 3 s without usable video samples, sound starts with zero delay.
+  After 3 s with too few samples, use the largest observed lateness
+  instead. With no samples the picture target is zero.
   The pacer takes ownership of decoded buffers and returns reusable storage.
   It keeps up to 240 frames or 192 MiB per source, allowing a single larger
   frame. At capacity it rejects arrivals to preserve the next release.
-  Audio-track sources play at the delay of the picture source of the same
-  sender and follow it when it picks again. A sender that lists
-  `NoVideo` (§4) has no picture to wait for, so its sound plays at once.
+  Audio-track sources follow the picture target of the same sender
+  when it changes. A sender that lists `NoVideo` (§4) has no picture
+  to wait for.
   OBS's own buffering anchored on the first frame and grew by a
   frame interval at each late one, so it differed per connection.
-  "Show frames immediately" plays at once instead, with no
-  delay.
+  "Show frames immediately" bypasses video pacing. Audio can still
+  need a lead to reach the OBS mixer in time.
 - **Audio sample count** (`engine::audio_timeline`). OBS plays a source's
   audio sample after sample while its timestamps stay within 70 ms, so a
   sender whose clock runs fast or slow (its samples, counted on this
