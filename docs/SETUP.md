@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#quick-start) · [Install](#install) ·
 [Send and receive](#use) · [Audio and sync](#separate-audio-on-the-streaming-pc) ·
-[Network](#which-network) · [Troubleshooting](#troubleshooting) · [Picture](#picture)
+[Network](#which-network) · [Troubleshooting](#troubleshooting) · [Picture](../README.md#picture)
 
 Keep your scenes, hotkeys and game capture on the gaming PC. Start the
 stream or recording from the second PC. To leave more resources for
@@ -256,6 +256,12 @@ The HEVC test used VideoToolbox with a 100 Mbps cap. Its video rate was
   gigabit, other traffic or a more detailed picture can fill the link.
 - For **Wi-Fi, powerline or 100 Mbit/s**, use HEVC or H.264.
 
+If both PCs support 2.5 GbE, you can connect them directly without
+a 2.5 GbE switch. Keep each PC's normal internet connection, plug the
+cable in and pick the stream as usual. The receiver tries all available
+connections at once. It prefers wired connections over Wi-Fi, then
+faster links. Check the **Network** row to see which link it uses.
+
 ### Choosing a bitrate
 
 For a link that is often congested, start with HEVC at **8 Mbps**.
@@ -281,25 +287,25 @@ sender. Automatic adjustments during streaming do not restart it.
 
 ### JPEG quality
 
-We tested the same pan over simulated 2.5 GbE in 1.8.5. The table shows
-median / p95 time through decoding, mean video rate and the lowest RGB
-PSNR of three sampled frames.
+Start with **90**. If small text or fine details look soft, try **95**
+and check for dropped frames during a busy scene. At 1440p60, **100**
+used 1,408 Mbit/s in our test, almost twice as much as 95. Use 2.5 GbE
+if you want to try it at that resolution.
+
+The table shows average video bandwidth for the same detailed pan at
+60 fps. Allow extra room for audio, network overhead and other traffic.
 
 | Stream | Quality 90 | Quality 95 | Quality 100 |
-|---|---|---|---|
-| 1080p60 | 3.0 / 3.1 ms, 317 Mbit/s, 36.6 dB | 4.1 / 4.3 ms, 466 Mbit/s, 40.8 dB | 7.1 / 7.3 ms, 854 Mbit/s, 53.1 dB |
-| 1440p60 | 4.5 / 4.7 ms, 494 Mbit/s, 37.1 dB | 6.4 / 6.7 ms, 752 Mbit/s, 41.0 dB | 11.3 / 11.8 ms, 1408 Mbit/s, 53.2 dB |
-| 4K60 | 7.6 / 8.4 ms, 916 Mbit/s, 37.8 dB | 11.9 / 12.5 ms, 1467 Mbit/s, 41.4 dB | does not fit (2849 Mbit/s) |
+|---|---:|---:|---:|
+| 1080p60 | 317 Mbit/s | 466 Mbit/s | 854 Mbit/s |
+| 1440p60 | 494 Mbit/s | 752 Mbit/s | 1,408 Mbit/s |
+| 4K60 | 916 Mbit/s | 1,467 Mbit/s | 2,849 Mbit/s |
 
-At 1440p60, quality 100 used almost twice the bandwidth of 95. On
-gigabit, only 1080p60 fit at quality 100 in this scene. Even there,
-854 Mbit/s and a p95 of 17.1 ms leave little room for other traffic.
+At quality 100, only 1080p60 fit on gigabit Ethernet in this test.
+At 4K60, even 2.5 GbE was too slow for quality 100.
 
-If both PCs support 2.5 GbE, you can connect them directly without
-a 2.5 GbE switch. Keep each PC's normal internet connection, plug the
-cable in and pick the stream as usual. The receiver tries every way to reach the sender at once
-and prefers wired connections over Wi-Fi, then faster links. The
-**Network** row shows the link in use, for example "wired 2.5 Gbit/s".
+[Compare gameplay screenshots](../README.md#picture) or
+[see the timing and picture quality measurements](PERFORMANCE.md#jpeg-quality-in-185).
 
 ## Troubleshooting
 
@@ -353,23 +359,3 @@ paste both links into a
 [problem report](https://github.com/fredriklaason/obs-teleport-rs/issues/new?template=bug_report.yml),
 which also asks for the codec, resolution and network. If OBS was restarted
 since, use Show Log Files and pick the log from that session.
-
-## Picture
-
-The harness sent this game scene at 1080p60 with the 1.7.0 JPEG encoder
-at quality 90. The animation on this page is a recompressed 720 × 378
-preview at 30 fps.
-
-<p align="center">
-  <img src="../assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">
-</p>
-
-These full-size crops show the 1.8.0 encoder at quality 90. The
-full 1440p frame measured 37.1 dB RGB PSNR. The last column amplifies
-the difference 8×, with identical pixels shown in black.
-
-| Sent | Received | Difference ×8 |
-|---|---|---|
-| ![Sent 1440p crop](../assets/readme/game-1440p60-source.png) | ![Received 1440p crop](../assets/readme/game-1440p60-received.png) | ![Difference ×8](../assets/readme/game-1440p60-difference.png) |
-
-See the [real gameplay comparison](../README.md#picture) or [recreate the synthetic samples](HARNESS.md#synthetic-samples).

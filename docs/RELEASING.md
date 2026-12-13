@@ -9,14 +9,16 @@
 2. Run the checks: `cargo fmt --all --check`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace` and
    `cargo xtask smoke`.
-3. Commit, then tag and push: `git tag v<version> && git push origin
-   v<version>`.
-4. The `release` workflow builds a package for each of the five platforms (Windows
+3. Commit the release on `main` and run `git push origin main`. Wait for
+   the `ci` workflow to pass on that commit.
+4. Tag the same commit with `git tag v<version> <commit-sha>` and run
+   `git push origin v<version>`.
+5. The `release` workflow builds a package for each of the five platforms (Windows
    also gets an installer `.exe` next to its `.zip`), installs each one,
    smokes the installed plugin in OBS's libobs on macOS, Windows x64 and
    Linux x86_64, uninstalls, and drafts a GitHub release with the packages,
    `SHA256SUMS` and the CHANGELOG section as notes.
-5. Try the draft's packages in OBS on at least one system, then publish the
+6. Try the draft's packages in OBS on at least one system, then publish the
    draft.
 
 To test packaging without a tag, run the workflow by hand (Actions →

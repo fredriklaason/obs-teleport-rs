@@ -86,10 +86,24 @@ crop 47.5 trees 480:270:1342:180
 
 ## Synthetic samples
 
-The [setup guide](SETUP.md#picture) also shows synthetic test crops.
-The animation there was recorded with 1.7.0. To regenerate all of the
-synthetic samples with the current build, run these commands from the
-repository root.
+The harness sent this synthetic scene at 1080p60 with the 1.7.0 JPEG
+encoder at quality 90. The animation is a recompressed 720 × 378 preview
+at 30 fps.
+
+<p align="center">
+  <img src="../assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">
+</p>
+
+These full-size crops show the 1.8.0 encoder at quality 90. The
+full 1440p frame measured 37.1 dB RGB PSNR. The last column amplifies
+the difference 8×, with identical pixels shown in black.
+
+| Sent | Received | Difference ×8 |
+|---|---|---|
+| ![Sent 1440p crop](../assets/readme/game-1440p60-source.png) | ![Received 1440p crop](../assets/readme/game-1440p60-received.png) | ![Difference ×8](../assets/readme/game-1440p60-difference.png) |
+
+To regenerate the synthetic samples with the current build, run these
+commands from the repository root.
 
 ```bash
 cargo harness --only game-1080p60 --only game-1440p60 --seconds 8 --clip 120 --out /tmp/teleport-media
