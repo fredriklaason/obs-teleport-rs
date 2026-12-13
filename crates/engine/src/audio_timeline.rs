@@ -419,33 +419,56 @@ impl Playout {
     }
 }
 
-/// `plane` with `step` samples added (negative: removed), written to `out`:
-/// a stretch of `SPAN_PER_STEP × |step|` samples in the middle is
-/// resampled linearly to its new length, keeping its first and last sample,
-/// so it joins its neighbours without a step and the rest is unchanged.
+/// 4-point Catmull-Rom cubic Hermite interpolation between `y1` and `y2` at
+/// fractional offset `t` in `[0.0, 1.0]`.
+#[inline]
+fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// `plane` with `step` samples added (negative: removed), written to `out`.
+/// Resamples across the entire packet using 4-point Catmull-Rom cubic Hermite
+/// interpolation so small drift steps spread evenly across the whole packet
+/// (~0.1% rate change for ±1 sample on 1024 frames) with minimal high-frequency
+/// roll-off, while keeping the first and last samples exact so adjacent packets
+/// join seamlessly without clicks.
 pub fn stretch(plane: &[f32], step: i32, out: &mut Vec<f32>) {
     out.clear();
     let n = plane.len();
     let k = step.unsigned_abs() as usize;
-    let span = (SPAN_PER_STEP * k).min(n);
-    if step == 0 || span < k + 2 {
+    if step == 0 || n < k + 2 {
         out.extend_from_slice(plane);
         return;
     }
-    let start = (n - span) / 2;
-    let input = &plane[start..start + span];
-    let len = span
+    let len = n
         .checked_add_signed(step as isize)
-        .expect("span covers the step");
-    out.extend_from_slice(&plane[..start]);
-    let scale = (span - 1) as f64 / (len - 1) as f64;
-    out.extend((0..len).map(|j| {
+        .expect("n covers the step");
+    out.reserve(len);
+    let scale = (n - 1) as f64 / (len - 1) as f64;
+    out.push(plane[0]);
+    for j in 1..len - 1 {
         let x = j as f64 * scale;
-        let i = (x as usize).min(span - 2);
-        let f = (x - i as f64) as f32;
-        input[i] + (input[i + 1] - input[i]) * f
-    }));
-    out.extend_from_slice(&plane[start + span..]);
+        let i = (x as usize).min(n - 2);
+        let t = (x - i as f64) as f32;
+        let y0 = if i > 0 {
+            plane[i - 1]
+        } else {
+            2.0 * plane[0] - plane[1]
+        };
+        let y1 = plane[i];
+        let y2 = plane[i + 1];
+        let y3 = if i + 2 < n {
+            plane[i + 2]
+        } else {
+            2.0 * plane[n - 1] - plane[n - 2]
+        };
+        out.push(hermite(y0, y1, y2, y3, t));
+    }
+    out.push(plane[n - 1]);
 }
 
 #[cfg(test)]
@@ -1135,20 +1158,34 @@ mod tests {
     }
 
     #[test]
-    fn stretch_changes_only_the_middle_and_keeps_its_ends() {
+    fn stretch_resamples_full_packet_cubically_and_keeps_endpoints_exact() {
         let plane: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.37).sin()).collect();
         let mut out = Vec::new();
         for step in [1, 3, 8, -1, -3, -8] {
             stretch(&plane, step, &mut out);
             assert_eq!(out.len() as i32, 1024 + step);
-            let span = SPAN_PER_STEP * step.unsigned_abs() as usize;
-            let start = (1024 - span) / 2;
-            assert_eq!(out[..=start], plane[..=start], "step {step}");
-            let tail = 1024 - start - span;
-            assert_eq!(
-                out[out.len() - tail - 1..],
-                plane[1024 - tail - 1..],
-                "step {step}"
+            assert_eq!(out[0], plane[0], "step {step} start");
+            assert_eq!(out[out.len() - 1], plane[plane.len() - 1], "step {step} end");
+        }
+        // High-frequency tones stretched by +1 sample across 1024 frames should
+        // track the ideal resampled waveform much more closely than linear
+        // interpolation (>50 dB SNR at 4 kHz, >25 dB SNR at 10 kHz).
+        for (freq_hz, min_snr_db) in [(4_000.0, 50.0), (10_000.0, 25.0)] {
+            let omega = 2.0 * std::f64::consts::PI * freq_hz / 48_000.0;
+            let tone: Vec<f32> = (0..1024).map(|i| (i as f64 * omega).sin() as f32).collect();
+            stretch(&tone, 1, &mut out);
+            let scale = 1023.0 / 1024.0;
+            let (mut sig, mut err) = (0.0f64, 0.0f64);
+            for (j, &sample) in out.iter().enumerate() {
+                let ideal = (j as f64 * scale * omega).sin();
+                sig += ideal * ideal;
+                let d = f64::from(sample) - ideal;
+                err += d * d;
+            }
+            let snr_db = 10.0 * (sig / err).log10();
+            assert!(
+                snr_db > min_snr_db,
+                "cubic stretch {freq_hz} Hz SNR too low: {snr_db:.1} dB"
             );
         }
     }
