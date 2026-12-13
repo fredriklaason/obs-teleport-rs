@@ -126,12 +126,25 @@ mod imp {
 
     pub fn link(name: &str, _index: Option<u32>) -> Link {
         let (ty, baud) = if_data(name).unwrap_or((0, 0));
-        let medium = match functional_type(name) {
+        classify(ty, baud, functional_type(name))
+    }
+
+    fn classify(ty: u8, baud: u64, functional: Option<u32>) -> Link {
+        // macOS reports a VM bridge as functionally wired. Trust the
+        // bridge type first or starting a VM can pull a working stream
+        // off Wi-Fi until the bridge disappears and failover kicks in.
+        if ty == IFT_BRIDGE {
+            return Link {
+                medium: Medium::Virtual,
+                mbps: None,
+            };
+        }
+        let medium = match functional {
             Some(IFRTYPE_FUNCTIONAL_WIRED) => Medium::Wired,
             Some(IFRTYPE_FUNCTIONAL_WIFI_INFRA | IFRTYPE_FUNCTIONAL_WIFI_AWDL) => Medium::Wireless,
             Some(IFRTYPE_FUNCTIONAL_LOOPBACK) => Medium::Virtual,
             _ => match ty {
-                IFT_LOOP | IFT_GIF | IFT_STF | IFT_OTHER | IFT_BRIDGE => Medium::Virtual,
+                IFT_LOOP | IFT_GIF | IFT_STF | IFT_OTHER => Medium::Virtual,
                 _ => Medium::Unknown,
             },
         };
@@ -139,6 +152,35 @@ mod imp {
             medium,
             mbps: (baud > 0 && medium != Medium::Virtual).then_some(baud / 1_000_000),
         }
+    }
+
+    #[test]
+    fn a_virtual_bridge_reporting_wired_does_not_outrank_wifi() {
+        // Observed on bridge100 while an Apple container was running.
+        let bridge = classify(IFT_BRIDGE, 0, Some(IFRTYPE_FUNCTIONAL_WIRED));
+        assert_eq!(
+            bridge,
+            Link {
+                medium: Medium::Virtual,
+                mbps: None
+            }
+        );
+        // Both physical links report Ethernet at the link layer.
+        let ethernet = 0x06;
+        assert_eq!(
+            classify(ethernet, 748_000_000, Some(IFRTYPE_FUNCTIONAL_WIFI_INFRA)),
+            Link {
+                medium: Medium::Wireless,
+                mbps: Some(748)
+            },
+        );
+        assert_eq!(
+            classify(ethernet, 1_000_000_000, Some(IFRTYPE_FUNCTIONAL_WIRED)),
+            Link {
+                medium: Medium::Wired,
+                mbps: Some(1000)
+            },
+        );
     }
 
     /// (`ifi_type`, `ifi_baudrate`) of the interface's link-layer entry.
