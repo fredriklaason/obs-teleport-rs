@@ -1196,13 +1196,13 @@ struct AdaptiveWait {
 }
 
 impl AdaptiveWait {
-    const SLOW_HELD_NS: u64 = 1_500_000;
-    const FAST_HELD_NS: u64 = 500_000;
+    const SLOW_HELD_NS: u64 = 4_000_000;
+    const FAST_HELD_NS: u64 = 2_500_000;
     const STEP_UP_NS: u64 = 500_000;
     const STEP_DOWN_NS: u64 = 250_000;
-    const MAX_EXTRA_NS: u64 = 6_000_000;
-    const SLOW_TRIGGER: u32 = 3;
-    const FAST_TRIGGER: u32 = 60;
+    const MAX_EXTRA_NS: u64 = 4_000_000;
+    const SLOW_TRIGGER: u32 = 5;
+    const FAST_TRIGGER: u32 = 30;
 
     fn new(base_ns: u64) -> Self {
         Self {
@@ -1523,26 +1523,30 @@ mod tests {
         let ms = 1_000_000;
         let mut wait = AdaptiveWait::new(2 * ms);
         assert_eq!(wait.wait_ns(), 2 * ms);
-        // Isolated slow maps do not move it.
-        wait.record(3 * ms);
-        wait.record(3 * ms);
-        wait.record(200_000);
-        assert_eq!(wait.wait_ns(), 2 * ms);
-        // Three consecutive slow maps step up by 0.5 ms.
-        for _ in 0..3 {
+        // Normal map/copy times (~1.5 ms) and isolated stalls do not move it.
+        for _ in 0..20 {
             wait.record(2 * ms);
         }
+        for _ in 0..4 {
+            wait.record(5 * ms);
+        }
+        wait.record(1_500_000);
+        assert_eq!(wait.wait_ns(), 2 * ms);
+        // Five consecutive heavy stalls step up by 0.5 ms.
+        for _ in 0..5 {
+            wait.record(5 * ms);
+        }
         assert_eq!(wait.wait_ns(), 2_500_000);
-        // Steady fast maps return down to the configured floor, never below it.
-        for _ in 0..120 {
-            wait.record(300_000);
+        // Steady normal maps return down to the configured floor, never below it.
+        for _ in 0..60 {
+            wait.record(1_500_000);
         }
         assert_eq!(wait.wait_ns(), 2 * ms);
         // Ceiling caps runaway growth.
         for _ in 0..100 {
-            wait.record(5 * ms);
+            wait.record(6 * ms);
         }
-        assert_eq!(wait.wait_ns(), 8 * ms);
+        assert_eq!(wait.wait_ns(), 6 * ms);
     }
 
     #[test]
