@@ -32,6 +32,7 @@ pub struct Link {
     /// Nothing passes either way while set, and nothing is closed: a path
     /// whose cable was pulled.
     silent: Arc<AtomicBool>,
+    upstream_silent: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
@@ -148,7 +149,9 @@ impl Link {
         let stop = Arc::new(AtomicBool::new(false));
         let silent = Arc::new(AtomicBool::new(false));
         let bytes_per_s = mbps * 1e6 / 8.0;
+        let upstream_silent = Arc::new(AtomicBool::new(false));
         let accept = {
+            let upstream_silent = upstream_silent.clone();
             let (stop, silent) = (stop.clone(), silent.clone());
             std::thread::spawn(move || {
                 let mut relays: Vec<Relay> = Vec::new();
@@ -167,6 +170,7 @@ impl Link {
                                 bytes_per_s,
                                 faults.clone(),
                                 silent.clone(),
+                                upstream_silent.clone(),
                             ) {
                                 relays.push(relay);
                             }
@@ -183,6 +187,7 @@ impl Link {
         Ok(Link {
             port,
             silent,
+            upstream_silent,
             stop,
             accept: Some(accept),
         })
@@ -196,6 +201,11 @@ impl Link {
     /// nothing.
     pub fn set_silent(&self, silent: bool) {
         self.silent.store(silent, Ordering::Release);
+        self.set_upstream_silent(silent);
+    }
+
+    pub fn set_upstream_silent(&self, silent: bool) {
+        self.upstream_silent.store(silent, Ordering::Release);
     }
 }
 
@@ -224,6 +234,7 @@ impl Relay {
         bytes_per_s: f64,
         faults: Option<Arc<Faults>>,
         silent: Arc<AtomicBool>,
+        upstream_silent: Arc<AtomicBool>,
     ) -> io::Result<Relay> {
         client.set_nonblocking(false)?;
         let server = TcpStream::connect(upstream)?;
@@ -241,7 +252,7 @@ impl Relay {
         };
         let up = {
             let (from, to) = (client.try_clone()?, server.try_clone()?);
-            std::thread::spawn(move || forward(from, to, None, &silent))
+            std::thread::spawn(move || forward(from, to, None, &upstream_silent))
         };
         Ok(Relay {
             client,

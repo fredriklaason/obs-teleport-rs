@@ -1,0 +1,64 @@
+name: reliability
+on:
+  schedule:
+    - cron: "11 1 * * *"
+    - cron: "23 3 * * 0"
+  workflow_dispatch:
+  pull_request:
+    paths: ["crates/**", "xtask/**", ".github/workflows/reliability.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  obs:
+    runs-on: macos-latest
+    if: github.event.schedule != '23 3 * * 0'
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install nasm && brew install --cask obs
+      - name: Exercise the mixer, camera and source teardown
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --release -p xtask -- smoke --release --chaos 20s 2>&1 | tee obs-chaos.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-chaos
+          path: obs-chaos.log
+  streams:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm iproute2
+      - run: cargo build --release --package harness
+      - if: github.event.schedule != '23 3 * * 0'
+        name: Clock, mixer, congestion and recovery
+        run: |
+          target/release/harness --simulate 1000000 --seed "$GITHUB_RUN_ID" --out harness-report/simulation
+          for seed in 7 42 "$GITHUB_RUN_ID"; do
+            target/release/harness --overlap --chaos 15m --only game-1080p60 --load 0 --check --seed "$seed" --out "harness-report/stream-$seed"
+          done
+      - if: github.event.schedule != '23 3 * * 0'
+        name: Device outages, format changes and slow peers
+        run: |
+          for profile in sleep-wake device-recovery audio-buffer-staircase display-change track-desync multi-receiver; do
+            target/release/harness --scenario "$profile" --only game-1080p60 --load 0 --check --seed 42 --out "harness-report/$profile"
+          done
+      - if: github.event.schedule != '23 3 * * 0'
+        name: TCP loss and jitter inside a fresh network namespace
+        run: sudo scripts/chaos-netem.sh
+      - if: github.event.schedule == '23 3 * * 0'
+        name: Idle to motion and a long stream with intermittent failures
+        run: |
+          target/release/harness --scenario idle-to-motion --only game-1080p60 --load 0 --check --out harness-report/idle
+          target/release/harness --scenario overnight-stream --chaos 5h --only game-1080p60 --load 0 --check --seed "$GITHUB_RUN_ID" --out harness-report/long
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reliability
+          path: harness-report/

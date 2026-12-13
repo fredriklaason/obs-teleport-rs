@@ -73,6 +73,7 @@ pub enum Fault {
     PathDies,
     /// OBS buffers sound on the sender while video continues normally.
     AudioBuffer,
+    Combined,
 }
 
 const ALL: [Fault; 11] = [
@@ -139,6 +140,7 @@ pub struct FaultSummary {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Totals {
+    pub wrong_picture: u64,
     pub pushed: u64,
     pub shown: u64,
     pub lost: u64,
@@ -159,10 +161,17 @@ pub struct Totals {
 #[derive(Debug, Serialize)]
 pub struct ScenarioChaos {
     pub scenario: Scenario,
+    pub profile: Option<String>,
     pub seconds: f64,
     pub drift_ppm: f64,
     pub recovery_limit_ms: f64,
     pub totals: Totals,
+    pub quiet_audio_gap_ms: f64,
+    pub quiet_video_gap_ms: f64,
+    pub quiet_audio_missing: u64,
+    pub quiet_max_age_ms: f64,
+    pub quiet_windows: u64,
+    pub restore_ms: Option<f64>,
     pub faults: Vec<FaultSummary>,
     pub failures: Vec<Event>,
     pub heap_after_warm_up_mib: Option<f64>,
@@ -195,6 +204,7 @@ impl ChaosReport {
 
 fn add(t: &mut Totals, w: &Window) {
     t.pushed += w.pushed;
+    t.wrong_picture += w.wrong_picture;
     t.shown += w.shown;
     t.lost += w.lost;
     t.reordered += w.reordered;
@@ -214,7 +224,7 @@ fn add(t: &mut Totals, w: &Window) {
 }
 
 /// Invariants a window broke.
-fn violations(w: &Window) -> Vec<String> {
+fn violations(w: &Window, expected_clears: u64) -> Vec<String> {
     let mut v = Vec::new();
     if w.reordered > 0 {
         v.push(format!("{} frame(s) shown out of order", w.reordered));
@@ -228,10 +238,16 @@ fn violations(w: &Window) -> Vec<String> {
             w.shown_disconnected
         ));
     }
-    if w.cleared > 0 {
+    if w.cleared != expected_clears {
         v.push(format!(
-            "picture blanked {} time(s): the receiver's hold ran out",
+            "picture blanked {} time(s), expected {expected_clears}",
             w.cleared
+        ));
+    }
+    if w.wrong_picture > 0 {
+        v.push(format!(
+            "{} frames with stale dimensions, range or alpha",
+            w.wrong_picture
         ));
     }
     if w.unreadable > 0 {
@@ -259,10 +275,17 @@ fn violations(w: &Window) -> Vec<String> {
 fn run_result(scenario: &Scenario, duration: Duration, limit: Duration) -> ScenarioChaos {
     ScenarioChaos {
         scenario: scenario.clone(),
+        profile: None,
         seconds: duration.as_secs_f64(),
         drift_ppm: 0.0,
         recovery_limit_ms: limit.as_secs_f64() * 1e3,
         totals: Totals::default(),
+        quiet_audio_gap_ms: 0.,
+        quiet_video_gap_ms: 0.,
+        quiet_audio_missing: 0,
+        quiet_max_age_ms: 0.,
+        quiet_windows: 0,
+        restore_ms: None,
         faults: Vec::new(),
         failures: Vec::new(),
         heap_after_warm_up_mib: None,
@@ -281,6 +304,7 @@ pub fn run(
     discovery: &Arc<Discovery>,
     link_mbps: Option<f64>,
     out: &Path,
+    profile: Option<&str>,
 ) -> ScenarioChaos {
     let limit = RECOVERY_LIMIT
         + if scenario.encoder.is_some() {
@@ -289,6 +313,7 @@ pub fn run(
             Duration::ZERO
         };
     let mut result = run_result(scenario, duration, limit);
+    result.profile = profile.map(String::from);
     let mut events = Vec::new();
     if let Err(e) = stream(
         scenario,
@@ -300,10 +325,11 @@ pub fn run(
         out,
         &mut result,
         &mut events,
+        profile,
     ) {
         result.error = Some(e);
     }
-    for fault in ALL {
+    for fault in ALL.into_iter().chain([Fault::Combined]) {
         let of: Vec<&Event> = events.iter().filter(|e| e.fault == fault).collect();
         if of.is_empty() {
             continue;
@@ -377,12 +403,31 @@ fn stream(
     out: &Path,
     result: &mut ScenarioChaos,
     events: &mut Vec<Event>,
+    profile: Option<&str>,
 ) -> Result<(), String> {
     let log_path = out.join(format!("chaos-{}.jsonl", scenario.name));
     let mut log =
         std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mut rng = Rng::new(seed);
-    let mut live = Live::start(scenario, discovery, link_mbps, true, false)?;
+    // A named, single-link experiment should not be affected by an
+    // unrelated mDNS route appearing on the host midway through the run.
+    let paths = matches!(
+        profile,
+        None | Some(
+            "overlap"
+                | "overnight-stream"
+                | "router-restart"
+                | "path-flapping"
+                | "failover-under-load"
+        )
+    );
+    let mut live = Live::start(
+        scenario,
+        discovery,
+        Some(link_mbps.unwrap_or(live::CHAOS_LINK_MBPS)),
+        paths,
+        false,
+    )?;
     let link = live.faults.clone().expect("chaos runs over a link");
     result.drift_ppm = if rng.next_u64() & 1 == 0 {
         DRIFT_PPM
@@ -413,18 +458,38 @@ fn stream(
     let sizes = sizes(scenario);
     let mut n = 0;
     while Instant::now() < end {
-        live.tick(Instant::now() + Duration::from_secs_f64(rng.range(GAP_S)));
+        if profile.is_none() {
+            live.tick(Instant::now() + Duration::from_secs_f64(rng.range(GAP_S)));
+        }
         if Instant::now() >= end {
             break;
         }
         n += 1;
-        let fault = rng.pick(&available);
+        let fault = if profile.is_some() {
+            Fault::Combined
+        } else {
+            rng.pick(&available)
+        };
         let at_s = live.elapsed().as_secs_f64();
         // How long recovery took, and its limit, for a fault that measures
         // it while it lasts.
         let mut during = None;
         let mut buffered_ok = true;
         let detail = match fault {
+            Fault::Combined if profile == Some("idle-to-motion") => {
+                live.still = true;
+                // The image stays still but the frame stamp keeps moving.
+                // Keep checking delivery throughout a long idle period.
+                while Instant::now() + QUIET_END < end {
+                    steady(&mut live, result);
+                }
+                live.tick(end);
+                live.still = false;
+                live.tick(Instant::now() + Duration::from_secs(2));
+                "idle-to-motion".into()
+            }
+            Fault::Combined => crate::profiles::burst(&mut live, profile.unwrap(), &mut rng)?,
+
             Fault::LinkCut => {
                 link.cut();
                 "mid-message".to_string()
@@ -515,23 +580,11 @@ fn stream(
         let (recovery_ms, limit) = match during {
             Some(during) => during,
             // Recovery requires fresh video and continuous audio.
-            None => {
-                let from = Instant::now();
-                live.sink.watch(live.now_ns());
-                let give_up = from + limit + OVERTIME;
-                while live.sink.watched().is_none() && Instant::now() < give_up {
-                    live.tick(Instant::now() + Duration::from_millis(10));
-                }
-                let recovery_ms = live
-                    .sink
-                    .watched()
-                    .map(|at| at.saturating_duration_since(from).as_secs_f64() * 1e3);
-                (recovery_ms, limit)
-            }
+            None => (fresh_media(&mut live, limit), limit),
         };
         let window = live.sink.take_window();
         add(&mut result.totals, &window);
-        let mut violations = violations(&window);
+        let mut violations = violations(&window, u64::from(detail == "sleep-wake"));
         if !buffered_ok {
             violations.push("no fresh audio/video pair while the sender buffered audio".into());
         }
@@ -563,26 +616,95 @@ fn stream(
                 event.violations.join("; ")
             );
         }
-        let _ = writeln!(log, "{}", serde_json::to_string(&event).unwrap_or_default());
-        let _ = log.flush();
+        serde_json::to_writer(&mut log, &event).map_err(|e| e.to_string())?;
+        writeln!(log)
+            .and_then(|_| log.flush())
+            .map_err(|e| e.to_string())?;
         events.push(event);
+        if let Some(name) = profile {
+            if !matches!(name, "overlap" | "overnight-stream") {
+                break;
+            }
+            let windows = if name == "overnight-stream" { 7 } else { 1 };
+            for _ in 0..windows {
+                if Instant::now() + QUIET_END >= end {
+                    break;
+                }
+                steady(&mut live, result);
+            }
+            if Instant::now() + QUIET_END >= end {
+                break;
+            }
+        }
     }
 
     // Back to the scenario's own picture and clock, then a quiet spell, so
     // memory is measured where it was measured after warming up.
-    live.set_picture(Picture {
-        format: scenario.format,
-        width: scenario.width,
-        height: scenario.height,
-    })?;
+    let restoring = live.picture != own || live.video_offset_ns != 0;
+    live.set_picture(own)?;
     live.video_offset_ns = 0;
     live.forget_other_patterns();
-    live.tick(Instant::now() + QUIET_END);
-    add(&mut result.totals, &live.sink.take_window());
+    if restoring {
+        // Returning from e.g. a high-bandwidth alpha scene to NV12 is
+        // itself a format change. Time its recovery just like the others.
+        result.restore_ms = Some(
+            fresh_media(&mut live, limit)
+                .ok_or("no fresh audio and video after restoring the original format and clock")?,
+        );
+    }
+    steady(&mut live, result);
+    result.seconds = live.elapsed().as_secs_f64();
     result.totals.connections = live.sink.connections();
     result.heap_end_mib = live::heap_bytes().map(mib);
     result.rss_end_mib = live::rss_bytes().map(mib);
     Ok(())
+}
+
+fn fresh_media(live: &mut Live, limit: Duration) -> Option<f64> {
+    let from = Instant::now();
+    // Packets captured after the fault can still sit hundreds of
+    // milliseconds behind a draining TCP backlog.
+    live.sink.watch_with_age(live.now_ns(), 150_000_000);
+    let give_up = from + limit + OVERTIME;
+    while live.sink.watched().is_none() && Instant::now() < give_up {
+        live.tick(Instant::now() + Duration::from_millis(10));
+    }
+    live.sink
+        .watched()
+        .map(|at| at.saturating_duration_since(from).as_secs_f64() * 1e3)
+}
+
+fn steady(live: &mut Live, r: &mut ScenarioChaos) {
+    add(&mut r.totals, &live.sink.take_window());
+    let connections = live.sink.connections();
+    let route = live.sink.connected_to().map(|a| a.port());
+    let start = Instant::now();
+    live.tick(start + QUIET_END);
+    let window = live.sink.take_window();
+    let end = Instant::now();
+    r.quiet_windows += 1;
+    let audio = window.audio_arrivals.worst(start, end).as_secs_f64() * 1000.;
+    let video = window.video_arrivals.worst(start, end).as_secs_f64() * 1000.;
+    let age = window
+        .latency_ms
+        .iter()
+        .copied()
+        .fold(window.max_audio_age_ms, f64::max);
+    r.quiet_audio_gap_ms = r.quiet_audio_gap_ms.max(audio);
+    r.quiet_video_gap_ms = r.quiet_video_gap_ms.max(video);
+    r.quiet_audio_missing += window.audio_gaps;
+    r.quiet_max_age_ms = r.quiet_max_age_ms.max(age);
+    if audio.max(video).max(age) > 250. || window.audio_gaps != 0 {
+        eprintln!(
+            "harness: quiet window {} ending at {:.2}s, gaps audio {audio:.1} ms, video {video:.1} ms, age {age:.1} ms, {} missing, connection {connections} -> {}, relay {route:?} -> {:?}",
+            r.quiet_windows,
+            live.elapsed().as_secs_f64(),
+            window.audio_gaps,
+            live.sink.connections(),
+            live.sink.connected_to().map(|a| a.port())
+        );
+    }
+    add(&mut r.totals, &window);
 }
 
 /// Silences the path the receiver is on for `d`, measuring how soon a
@@ -649,9 +771,10 @@ fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {
         .count() as u64;
     check(
         "the stream recovers from every fault in time",
-        fired > 0 && late == 0,
+        fired > 0 && r.failures.is_empty(),
         format!(
-            "{fired} faults, {late} not recovered within {:.0} ms",
+            "{fired} faults, {} failed, {late} not recovered within {:.0} ms",
+            r.failures.len(),
             r.recovery_limit_ms
         ),
     );
@@ -664,10 +787,16 @@ fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {
         ),
     );
     check(
-        "the picture is never blanked: every fault ends within the hold",
-        t.cleared == 0,
+        "frames match the captured dimensions, range and alpha",
+        t.wrong_picture == 0,
+        format!("{} mismatches", t.wrong_picture),
+    );
+    let expected = u64::from(r.profile.as_deref() == Some("sleep-wake"));
+    check(
+        "the picture clears once per outage longer than the hold",
+        t.cleared == expected,
         format!(
-            "{} blank(s) with a {} s hold",
+            "{} blank(s), expected {expected} with a {} s hold",
             t.cleared,
             crate::live::RECEIVER_HOLD.as_secs()
         ),
@@ -681,6 +810,29 @@ fn checks(r: &ScenarioChaos, seed: u64) -> Vec<Check> {
         format!(
             "{} packets, {} damaged, {} unreadable, {} reordered or repeated ({} missing across faults)",
             t.audio_packets, t.audio_damaged, t.audio_unreadable, t.audio_reordered, t.audio_gaps
+        ),
+    );
+    if let Some(ms) = r.restore_ms {
+        check(
+            "original format and clock recover in time",
+            ms <= r.recovery_limit_ms,
+            format!("{ms:.0} ms, limit {:.0} ms", r.recovery_limit_ms),
+        );
+    }
+    check(
+        "sustained recovery for ten seconds",
+        r.quiet_windows > 0
+            && r.quiet_audio_gap_ms <= 250.
+            && r.quiet_video_gap_ms <= 250.
+            && r.quiet_audio_missing == 0
+            && r.quiet_max_age_ms <= 250.,
+        format!(
+            "{} windows, worst audio gap {:.1} ms, video gap {:.1} ms, media age {:.1} ms, {} missing audio packets",
+            r.quiet_windows,
+            r.quiet_audio_gap_ms,
+            r.quiet_video_gap_ms,
+            r.quiet_max_age_ms,
+            r.quiet_audio_missing
         ),
     );
     // Resident memory is judged only where the heap in use is not known:
@@ -732,6 +884,9 @@ pub fn summary_markdown(r: &ChaosReport) -> String {
             c.drift_ppm,
             c.recovery_limit_ms
         );
+        if let Some(name) = &c.profile {
+            s += &format!("Profile `{name}`\n\n");
+        }
         s += &crate::report::checks_markdown(&c.checks);
         s += "\n| Fault | Fired | Recovery p50 ms | Recovery max ms | Failed |\n|---|---|---|---|---|\n";
         for f in &c.faults {
@@ -783,6 +938,22 @@ mod tests {
         assert_ne!(draw(7), draw(8));
         let all_fire = draw(7);
         assert!(ALL.iter().all(|f| all_fire.contains(f)));
+    }
+
+    #[test]
+    fn a_fresh_pair_does_not_cover_a_silent_tail() {
+        let start = Instant::now();
+        let mut arrivals = live::Arrivals::default();
+        arrivals.record(start + Duration::from_millis(10));
+        arrivals.record(start + Duration::from_millis(60));
+        let mut r = run_result(&game(), QUIET_END, RECOVERY_LIMIT);
+        r.quiet_windows = 1;
+        r.quiet_audio_gap_ms = arrivals.worst(start, start + QUIET_END).as_secs_f64() * 1000.;
+        assert!(
+            checks(&r, 7)
+                .iter()
+                .any(|c| c.name.starts_with("sustained") && !c.ok)
+        );
     }
 
     fn game() -> Scenario {

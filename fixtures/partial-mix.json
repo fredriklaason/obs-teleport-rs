@@ -1,0 +1,36 @@
+{
+  "seed": 42,
+  "case": 9928,
+  "rate": 44100,
+  "ppm": -41,
+  "phase_ns": 11675993,
+  "render_hz": 60,
+  "events": [
+    [
+      1520,
+      {
+        "immediate": true
+      }
+    ],
+    [
+      1893,
+      {
+        "packet": 480
+      }
+    ],
+    [
+      2563,
+      "reconnect"
+    ],
+    [
+      2713,
+      "takeover"
+    ],
+    [
+      2723,
+      {
+        "packet": 1024
+      }
+    ]
+  ]
+}

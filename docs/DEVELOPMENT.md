@@ -74,6 +74,9 @@ Building `media` needs a C compiler, CMake and, on x86_64, NASM. The
 build compiles libjpeg-turbo from source with SIMD and uses its headers
 for the planar JPEG encoder.
 
+For source churn, camera timestamp faults and four simultaneous raw mixer
+outputs, see [Reliability tests](RELIABILITY.md#inside-obs).
+
 ## Layout
 
 | Path | Contents |

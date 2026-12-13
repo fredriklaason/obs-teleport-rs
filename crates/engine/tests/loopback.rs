@@ -24,11 +24,13 @@ enum Event {
         height: u32,
         luma: u8,
         format: PixelFormat,
+        full_range: bool,
         /// The first and last alpha samples, for formats with alpha.
         alpha: Option<(u8, u8)>,
     },
     Audio {
         timestamp_ns: u64,
+        sample_rate: u32,
         channels: u16,
         frames: u32,
         data: Vec<u8>,
@@ -83,7 +85,7 @@ impl FrameSink for Recorder {
         &self,
         frame: &FrameRef<'_>,
         timestamp_ns: u64,
-        _color: &ColorInfo,
+        color: &ColorInfo,
         _transfer: proto::Transfer,
     ) {
         let luma = frame.planes()[0].data[0];
@@ -98,12 +100,14 @@ impl FrameSink for Recorder {
             height: frame.height(),
             luma,
             format: frame.format(),
+            full_range: color.full_range,
             alpha,
         });
     }
     fn audio(&self, audio: &AudioFrame<'_>) {
         self.push(Event::Audio {
             timestamp_ns: audio.timestamp_ns,
+            sample_rate: audio.sample_rate,
             channels: audio.channels,
             frames: audio.frames,
             data: audio.data.to_vec(),
@@ -254,6 +258,60 @@ fn push_frame(sender: &Sender, n: u8, timestamp_ns: u64) {
 }
 
 #[test]
+fn queued_frames_keep_their_own_colour_range() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "colour change");
+    let sink = Arc::new(Recorder::default());
+    let _receiver = receiver(&discovery, sender.port(), sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let uv = vec![128; 640 * 180];
+    let dark = vec![40; 640 * 360];
+    let bright = vec![200; 640 * 360];
+    for _ in 0..12 {
+        // Queue the next format while the previous frame is encoding.
+        for (y, full_range) in [(&dark, false), (&bright, true)] {
+            let frame = FrameRef::new(
+                PixelFormat::Nv12,
+                640,
+                360,
+                &[
+                    Plane {
+                        data: y,
+                        linesize: 640,
+                    },
+                    Plane {
+                        data: &uv,
+                        linesize: 640,
+                    },
+                ],
+            )
+            .unwrap();
+            sender.push_video(
+                &frame,
+                engine::clock::now(),
+                &ColorInfo {
+                    full_range,
+                    ..color()
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let events = sink.wait_for("both brightnesses", |events| {
+        let shown = Recorder::videos(events);
+        shown.iter().any(|&(_, y)| y < 100) && shown.iter().any(|&(_, y)| y > 100)
+    });
+    for e in events {
+        if let Event::Video {
+            luma, full_range, ..
+        } = e
+        {
+            assert_eq!(luma > 100, full_range, "wrong colour range on luma {luma}");
+        }
+    }
+}
+
+#[test]
 fn frames_arrive_in_capture_order_with_their_timestamps() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "order");
@@ -349,6 +407,7 @@ fn audio_arrives_unchanged() {
         .find_map(|e| match e {
             Event::Audio {
                 timestamp_ns,
+                sample_rate: 48_000,
                 channels,
                 frames,
                 data,
@@ -367,6 +426,61 @@ fn audio_arrives_unchanged() {
         audio.0
     );
     assert_eq!((audio.1, audio.2, &audio.3), (2, 480, &expected));
+}
+
+#[test]
+fn live_audio_device_changes_preserve_silence_rate_channels_and_packet_size() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "device-switch");
+    let sink = Arc::new(Recorder::default());
+    let _receiver = receiver(&discovery, sender.port(), sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let mut stamp = engine::clock::now();
+    for (i, (rate, frames, channels, level)) in [
+        (48000, 1024, 2, 0.25f32),
+        (44100, 441, 1, 0.0),
+        (44100, 882, 1, -0.5),
+        (96000, 2048, 2, 0.75),
+        (48000, 256, 2, 0.0),
+        (48000, 800, 2, -0.25),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let left = vec![level; frames];
+        let right = vec![-level; frames];
+        let planes = &[left.as_slice(), right.as_slice()][..channels];
+        sender.push_audio(0, planes, frames as u32, rate, stamp);
+        stamp += frames as u64 * 1_000_000_000 / u64::from(rate);
+        let events = sink.wait_for("next audio format", |e| {
+            e.iter()
+                .filter(|e| matches!(e, Event::Audio { .. }))
+                .count()
+                > i
+        });
+        let Some(Event::Audio {
+            sample_rate,
+            channels: count,
+            frames: size,
+            data,
+            ..
+        }) = events
+            .iter()
+            .filter(|e| matches!(e, Event::Audio { .. }))
+            .nth(i)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (*sample_rate, *count, *size),
+            (rate, channels as u16, frames as u32)
+        );
+        assert!(
+            data.iter().copied().eq(planes
+                .iter()
+                .flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes())))
+        );
+    }
 }
 
 #[test]

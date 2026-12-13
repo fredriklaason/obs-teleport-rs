@@ -141,6 +141,7 @@ struct Shared {
 }
 
 struct Job {
+    video: VideoInfo,
     timestamp_ns: u64,
     frame: OwnedFrame,
 }
@@ -318,14 +319,6 @@ impl Sender {
         {
             return;
         }
-        shared.set_video_info(VideoInfo {
-            width,
-            height,
-            color: color.clone(),
-            transfer: Transfer::Sdr,
-            extradata: Vec::new(),
-        });
-
         let mut owned = match shared.free.1.try_recv() {
             Ok(frame) => frame,
             Err(_)
@@ -343,6 +336,13 @@ impl Sender {
         };
         fill(&mut owned);
         let job = Job {
+            video: VideoInfo {
+                width,
+                height,
+                color: color.clone(),
+                transfer: Transfer::Sdr,
+                extradata: Vec::new(),
+            },
             timestamp_ns,
             frame: owned,
         };
@@ -625,6 +625,9 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     let mut lowered: Option<(u64, u8)> = None;
     let mut previous_timestamp: Option<u64> = None;
     for job in jobs.iter() {
+        // The capture thread can be several frames ahead. Publish a
+        // change only after all parts of the preceding frame were queued.
+        shared.set_video_info(job.video);
         if let Some(previous) = previous_timestamp.replace(job.timestamp_ns) {
             shared.frame_gap(job.timestamp_ns.wrapping_sub(previous));
         }

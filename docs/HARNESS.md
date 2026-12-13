@@ -17,6 +17,9 @@ cargo harness --clip 120                        # also keep 120 received frames 
 cargo harness --soak 8h --link 940              # one scenario for hours (see "Long runs")
 cargo harness --soak 2h --fast --cpu 50         # hours of frames in less time, half the CPU
 cargo harness --chaos 20m --seed 7              # faults every few seconds (see "Long runs")
+cargo harness --scenario display-change --check # one fixed sequence at 1440p60
+cargo harness --overlap --chaos 5m --seed 13 --check
+cargo harness --simulate 1000000 --seed 42     # virtual time, no sockets or OBS
 cargo harness --sync 60s --link 250             # audio-only receiver in sync with video (below)
 cargo harness --rate                            # adaptive JPEG quality against a link that halves (below)
 ```
@@ -366,8 +369,12 @@ part and audio timestamps, and the sender's times in each Pong), so the
 receiver sees a drifting sender with no hook in the engine.
 
 Recovery requires a new video frame and three consecutive audio packets
-captured after the fault ends. The limit is 3 s plus the 2 s keyframe
-interval for H.264/HEVC, with the tighter deadline above for `path-dies`.
+captured after the fault ends and delivered within 150 ms of capture.
+The limit is 3 s plus the 2 s keyframe interval for H.264/HEVC. The
+`path-dies` fault measures the first fresh pair on the standby path
+within one second of the outage. When a run restores the original
+format or clock, that transition gets its own timed recovery check
+before the last ten seconds of continuous playback.
 The `audio-buffer` fault also checks both streams during the last second
 before the backlog drains. These checks cover transport. The
 [OBS smoke test](DEVELOPMENT.md) checks what reaches the actual mix.
@@ -381,6 +388,13 @@ lost around a fault are reported, not failed. The report lists, per fault,
 how often it fired and its recovery p50 and max, and every failure with
 its seed and time; `chaos-<scenario>.jsonl` has every fault as it
 happened.
+
+The last ten seconds must also have continuous delivery. Audio and video
+gaps, including the edges of the window, and the age of delivered media
+may reach 250 ms. A missing audio sequence number during that window
+fails the run. Each stamped video frame must retain the captured size,
+colour range and expected alpha. See [Reliability tests](RELIABILITY.md)
+for overlapping faults, trace replay, Linux packet loss and OBS checks.
 
 The memory judged is the heap in use: what is allocated and not freed,
 which the allocator tells on macOS. Resident memory is reported beside it
@@ -396,7 +410,10 @@ and the baseline has them.
 
 ### `--sync <duration>`
 
-`cargo harness --sync 60s` streams the game scene at 1440p60 with audio
+`cargo harness --scenario display-change --check # one fixed sequence at 1440p60
+cargo harness --overlap --chaos 5m --seed 13 --check
+cargo harness --simulate 1000000 --seed 42     # virtual time, no sockets or OBS
+cargo harness --sync 60s` streams the game scene at 1440p60 with audio
 to two receivers through the `--link` relay (default 940 Mbit/s): one takes
 video and plays track 1, the other is audio-only and plays track 1 too.
 It fails (with `--check`) if any packet after the first 8 s is stamped
@@ -439,14 +456,12 @@ harness before and after with `--baseline` and report the deltas.
 
 - H.264/HEVC come from FFmpeg's encoders standing in for OBS's: Apple's on
   macOS, NVIDIA's where FFmpeg has NVENC. AMD and Intel are not covered.
-- Localhost, or a rate-limited relay with `--link`: no packet loss or
-  jitter. `--chaos` stalls, slows and cuts the link, but TCP still
-  delivers every byte it carries.
-- Audio is checked through the engine only. `cargo xtask smoke` covers the
-  plugin's audio glue in real libobs: a tone goes from an engine sender into
-  a Teleport RS source, through OBS to a Teleport RS (Audio) filter on it, and
-  back to an engine receiver, which checks every sample. OBS's mixer and the
-  Tools dialog's mix taps need OBS's video and UI, so neither run covers them.
+- The relay stalls, slows and cuts TCP connections. The separate Linux
+  [network test](RELIABILITY.md#linux-packet-loss) adds loss and jitter.
+- The harness observes the engine. The [smoke tests](DEVELOPMENT.md) run
+  the plugin inside libobs. On macOS, the extended tests also check raw
+  mixer and rendered camera output. UI interactions and physical devices
+  still need a real setup.
 - The 4K scenarios need more than CI's 3- to 5-vCPU runners, where they
   drop frames, so CI leaves them out on both systems.
 - Timing on shared CI runners is noisy. CI runs `--check` and uploads the

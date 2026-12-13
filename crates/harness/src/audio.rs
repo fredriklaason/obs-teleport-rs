@@ -92,7 +92,8 @@ pub fn read(audio: &AudioFrame<'_>) -> Received {
     }
     let n = first as u64;
     let expected = packet(n);
-    let intact = audio.sample_rate == RATE
+    let intact = audio.data.len() == CHANNELS * FRAMES as usize * 4
+        && audio.sample_rate == RATE
         && usize::from(audio.channels) == CHANNELS
         && audio.frames == FRAMES
         && samples
@@ -141,6 +142,15 @@ mod tests {
         planes[1][500] += 1e-6;
         assert_eq!(read(&frame(&bytes(&planes))), Received::Damaged(1234));
         assert_eq!(read(&frame(&[])), Received::Unreadable);
+    }
+
+    #[test]
+    fn short_or_overlong_planes_are_not_sample_exact() {
+        let mut data = bytes(&packet(7));
+        data.push(0);
+        assert_eq!(read(&frame(&data)), Received::Damaged(7));
+        data.truncate(FRAMES as usize * 4);
+        assert_eq!(read(&frame(&data)), Received::Damaged(7));
     }
 
     #[test]
