@@ -346,6 +346,8 @@ CPU time with `getrusage`, so it runs on Linux and macOS.
 
 ### `--chaos <duration> [--seed N]`
 
+`--xqc` is an alias for `--chaos`. Try `cargo harness --xqc 20m --seed 7`.
+
 `cargo harness --chaos 20m` streams each scenario for the duration
 (default `game-1080p60`, and `h264-game-1080p60` where VideoToolbox
 exists; `--only` picks others) and fires a fault every 2 to 6 s, drawn
