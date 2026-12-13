@@ -13,7 +13,7 @@
 //! live on different threads without sharing mutable state.
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::sync::Arc;
 
 use snow::StatelessTransportState;
@@ -119,6 +119,7 @@ impl Session {
             keys: self.0.clone(),
             nonce: 0,
             buf: vec![0u8; HEADER + MAX_MESSAGE],
+            gather: Vec::new(),
         }
     }
 
@@ -204,6 +205,8 @@ pub struct SecureWriter<W> {
     /// One framed message: the length, then the ciphertext encrypted in
     /// place after it, so it goes out in one `write_all`.
     buf: Vec<u8>,
+    /// Scratch for gathering multiple vectored slices into one Noise chunk.
+    gather: Vec<u8>,
 }
 
 impl<W: Write> Write for SecureWriter<W> {
@@ -217,6 +220,35 @@ impl<W: Write> Write for SecureWriter<W> {
         self.buf[..HEADER].copy_from_slice(&header(len)?);
         self.inner.write_all(&self.buf[..HEADER + len])?;
         Ok(chunk.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut non_empty = bufs.iter().filter(|b| !b.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Ok(0);
+        };
+        if first.len() >= MAX_CHUNK || non_empty.next().is_none() {
+            return self.write(first);
+        }
+        self.gather.clear();
+        for buf in bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            let take = buf.len().min(MAX_CHUNK - self.gather.len());
+            self.gather.extend_from_slice(&buf[..take]);
+            if self.gather.len() == MAX_CHUNK {
+                break;
+            }
+        }
+        let len = self
+            .keys
+            .write_message(self.nonce, &self.gather, &mut self.buf[HEADER..])
+            .map_err(|e| io::Error::other(format!("encrypt: {e}")))?;
+        self.nonce += 1;
+        self.buf[..HEADER].copy_from_slice(&header(len)?);
+        self.inner.write_all(&self.buf[..HEADER + len])?;
+        Ok(self.gather.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -424,5 +456,24 @@ mod tests {
             let error = reader.read(&mut [0u8; 8]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn write_vectored_packs_small_slices_into_one_noise_message() {
+        let (initiator, responder) = pair();
+        let mut writer = initiator.writer(Recorder::default());
+        let a = pattern(12_000);
+        let b = pattern(15_000);
+        let c = pattern(18_000);
+        let bufs = [IoSlice::new(&a), IoSlice::new(&b), IoSlice::new(&c)];
+        let written = writer.write_vectored(&bufs).unwrap();
+        assert_eq!(written, a.len() + b.len() + c.len());
+        assert_eq!(writer.inner.calls, 1, "expected one Noise message");
+
+        let mut reader = responder.reader(&writer.inner.bytes[..]);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let expected = [a, b, c].concat();
+        assert_eq!(out, expected);
     }
 }
