@@ -5,6 +5,26 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.7 (2026-12-13)
+
+- Added **Full colour (4:4:4)** under **Faster Frame Capture** (off by
+  default) for sharper coloured HUD text and thin UI lines on 2.5 GbE
+  (~640 Mbit/s at 1440p60 JPEG 90). Changing Faster Frame Capture settings
+  now applies immediately.
+- Faster JPEG decoding and lower CPU usage across 1080p, 1440p and 4K,
+  with steadier delivery under load.
+- **Keep Transparency** on Teleport RS (Any Source) no longer darkens
+  semi-transparent edges.
+- Cleaner audio under clock drift, broader padding removal on H.264 and
+  HEVC streams, Linux VA-API and legacy NVENC encoder support, and
+  adaptive bitrate can now step down to 4 Mbps on congested links.
+- Improved hardware and connection resilience: automatic fallback when a
+  hardware encoder fails to start, mid-stream hardware decode recovery,
+  automatic fallback if Faster Frame Capture's format becomes unsupported,
+  and cleaner reconnect teardown with no detached threads.
+- Update both PCs for all improvements. Compatible with 1.8.x; you can
+  update either PC first.
+
 ## 1.8.6 (2026-12-13)
 
 - On macOS, starting and stopping a virtual machine or container no
