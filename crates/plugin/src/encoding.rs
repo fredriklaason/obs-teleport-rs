@@ -92,17 +92,21 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
             }
             true
         });
-    crate::sender::jpeg_properties(props);
-    props.add_list(ENCODER, "Encoder");
+    crate::sender::program_jpeg_properties(props);
+    props
+        .add_list(ENCODER, "Encoder")
+        .long_description(
+            "Leave on Automatic to pick a hardware encoder (NVENC, VideoToolbox, AMF, QSV or VA-API) with automatic fallback if it fails. Choosing x264 encodes on the CPU.",
+        );
     props
         .add_int(BITRATE, "Bitrate (Mbps)", 4, 1_000, 1)
         .long_description(
-            "Encoder target, or the ceiling with adaptive bitrate. Try 16 Mbps for HEVC on a busy network.",
+            "Target bitrate, or the ceiling with adaptive bitrate. 100 Mbps suits Ethernet; on Wi-Fi, start at 8–16 Mbps (HEVC) and raise it if playback stays smooth.",
         );
     props
         .add_bool(ADAPTIVE_BITRATE, "Lower bitrate to avoid drops")
         .long_description(
-            "Start at up to 16 Mbps and increase toward your setting while the network is clear. A slow video receiver can lower the rate for all receivers. Requires an encoder that supports live bitrate changes.",
+            "Starts at up to 16 Mbps and climbs toward your setting while clear, stepping down as low as 4 Mbps on congestion. One slow video receiver lowers the rate for all receivers. Requires an encoder that supports live bitrate changes; toggling this restarts the stream.",
         );
 }
 

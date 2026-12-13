@@ -737,7 +737,7 @@ impl SettingsSource for SettingsDialog {
                 let property = props.add_bool(key, &format!("Track {}", i + 1));
                 if i == 0 {
                     property.long_description(
-                        "Track 1 is the default OBS stream mix. For separate faders, send more tracks and add a Teleport RS Audio Track source for each on the other PC.",
+                        "Track 1 is the default OBS stream mix (~3 Mbit/s per stereo track). For separate faders, enable more tracks and add a Teleport RS Audio Track source for each on the other PC.",
                     );
                 }
             }
@@ -746,7 +746,11 @@ impl SettingsSource for SettingsDialog {
         if !canvases.is_empty() {
             props.add_group(CANVASES, "Send as separate streams", |props| {
                 for canvas in canvases {
-                    props.add_bool(&canvas_key(&canvas.uuid), &canvas.name);
+                    props
+                        .add_bool(&canvas_key(&canvas.uuid), &canvas.name)
+                        .long_description(
+                            "Shares this canvas as its own stream using the codec and security settings above. Each connected canvas encodes and uses bandwidth separately.",
+                        );
                 }
             });
         }
@@ -755,7 +759,7 @@ impl SettingsSource for SettingsDialog {
             props
                 .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
                 .long_description(
-                    "Capture JPEG frames about one frame earlier. Requires 8-bit color. OBS uses normal capture if this is unavailable.",
+                    "Reads JPEG frames straight from the GPU about one frame (~14 ms) earlier than normal OBS capture. Needs an 8-bit format; falls back automatically if unavailable. Changes apply when you click OK.",
                 )
                 .on_modified(|_, props, settings| {
                     encoding::show_codec_settings(props, settings);
@@ -764,12 +768,15 @@ impl SettingsSource for SettingsDialog {
             props
                 .add_int(FAST_CAPTURE_AFTER, "Read Back After (ms)", 0, 16, 1)
                 .long_description(
-                    "Increase the wait before reading from the GPU if OBS reports rendering lag or the log shows ‘graphics held’ above 1 ms.",
+                    "Wait before mapping the GPU frame (each +1 ms adds 1 ms of latency). Lower values reduce delay but can stall OBS’s render thread on a busy GPU; sustained heavy stalls back off automatically. Raise this if OBS reports rendering lag.",
                 );
             props
-                .add_bool(FAST_CAPTURE_FULL_CHROMA, "Full colour (4:4:4)")
+                .add_bool(
+                    FAST_CAPTURE_FULL_CHROMA,
+                    "Full colour (4:4:4) — best on 2.5 GbE",
+                )
                 .long_description(
-                    "Keep full chroma resolution instead of 4:2:0 for crisp coloured text and UI edges. Uses about 30% more bandwidth (~640 Mbit/s at 1440p60 Q90); recommended on 2.5 GbE.",
+                    "Keeps full chroma resolution instead of 4:2:0 for much sharper coloured HUD text and thin UI lines. Uses ~30% more bandwidth (~640 Mbit/s at 1440p60 Q90 — still less than 4:2:0 Q95); recommended on 2.5 GbE.",
                 );
         });
         crate::help_link(props);

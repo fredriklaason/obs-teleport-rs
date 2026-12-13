@@ -97,21 +97,33 @@ pub fn stream_properties<S: 'static>(
 }
 
 pub fn jpeg_properties<S: 'static>(props: &mut Properties<S>) {
+    jpeg_properties_with_hint(props, false);
+}
+
+pub fn program_jpeg_properties<S: 'static>(props: &mut Properties<S>) {
+    jpeg_properties_with_hint(props, true);
+}
+
+fn jpeg_properties_with_hint<S: 'static>(props: &mut Properties<S>, has_full_chroma: bool) {
     props
         .add_int_slider(QUALITY, "JPEG Quality", 1, 100, 1)
         .long_description(
-            "Start at 90 on wired gigabit Ethernet. Lower it if frames drop or you're on Wi-Fi. Higher values look sharper but use more bandwidth.",
+            "Start at 90 on gigabit Ethernet (~490 Mbit/s at 1440p60). Lower it if frames drop or on Wi-Fi. Above 90, bandwidth grows rapidly (~750 Mbit/s at 95, ~1.4 Gbit/s at 100 at 1440p60).",
         )
         .on_modified(|_, props, settings| show_quality_warning(props, settings));
     props.add_info(
         QUALITY_WARNING,
-        "Above 90, small improvements in detail use much more bandwidth.",
+        if has_full_chroma {
+            "Above 90, bandwidth jumps sharply (~50% more at 95). For sharper coloured HUD text on 2.5 GbE, try Quality 90 with Full colour (4:4:4) under Show Advanced → Faster Frame Capture."
+        } else {
+            "Above 90, small gains in detail use much more bandwidth (~50% more at 95; almost triple at 100)."
+        },
         InfoKind::Warning,
     );
     props
         .add_bool(ADAPTIVE_QUALITY, "Lower quality to avoid drops")
         .long_description(
-            "Temporarily lower JPEG quality to avoid dropped frames. Quality returns to your setting once the network clears.",
+            "Temporarily steps JPEG quality down (as low as 70, or your setting if lower) when the network backs up, then climbs back once clear. One slow video receiver lowers quality for all receivers.",
         );
 }
 
