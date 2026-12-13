@@ -22,7 +22,7 @@ mod filler;
 pub use bitrate::Bitrate;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -872,7 +872,7 @@ fn accept_loop(shared: &Arc<Shared>, listeners: &[TcpListener]) {
             }
         }
         if !accepted {
-            std::thread::sleep(ACCEPT_POLL);
+            crate::util::poll_accept(listeners, ACCEPT_POLL);
         }
     }
 }
@@ -1575,6 +1575,9 @@ impl Conn {
         let mut peak_queue_ms = 0;
         // JPEG quality sampled each stats interval: lowest, sum, samples.
         let mut quality = (u8::MAX, 0u64, 0u64);
+        // Reusable batch for draining already-queued items without adding wait.
+        const MAX_BATCH_BYTES: usize = 65_519; // Fits one Noise transport chunk.
+        let mut batch: Vec<Item> = Vec::with_capacity(MAX_BATCH_ITEMS);
         loop {
             // Pongs first: t3 is stamped now, so queued media cannot skew it.
             while let Some((t1, t2)) = lock(&self.pongs).pop_front() {
@@ -1641,20 +1644,38 @@ impl Conn {
                     return;
                 }
             }
-            let item = {
+            batch.clear();
+            {
                 let mut queue = lock(&self.queue);
                 loop {
                     if self.closed.load(Ordering::Acquire) {
                         return;
                     }
                     if !lock(&self.pongs).is_empty() {
-                        break None;
+                        break;
                     }
-                    if let Some(item) = queue.items.pop_front() {
-                        if item.continues() {
+                    if let Some(first) = queue.items.pop_front() {
+                        if first.continues() {
                             queue.continuations -= 1;
                         }
-                        break Some(item);
+                        let mut total = first.bytes.len();
+                        batch.push(first);
+                        // Drain additional items already waiting (up to one Noise chunk)
+                        // so bursts/strips go out in fewer syscalls and Noise frames.
+                        while batch.len() < MAX_BATCH_ITEMS
+                            && let Some(next) = queue.items.front()
+                        {
+                            if total + next.bytes.len() > MAX_BATCH_BYTES {
+                                break;
+                            }
+                            let item = queue.items.pop_front().expect("checked front");
+                            if item.continues() {
+                                queue.continuations -= 1;
+                            }
+                            total += item.bytes.len();
+                            batch.push(item);
+                        }
+                        break;
                     }
                     queue = self
                         .ready
@@ -1662,20 +1683,34 @@ impl Conn {
                         .map(|(q, _)| q)
                         .unwrap_or_else(|p| p.into_inner().0);
                     if clock::now().saturating_sub(last_stats) >= STATS_INTERVAL_NS {
-                        break None;
+                        break;
                     }
                 }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let write_result = if batch.len() == 1 {
+                stream.write_all(&batch[0].bytes)
+            } else {
+                write_all_vectored(&mut *stream, &batch)
             };
-            let Some(item) = item else { continue };
-            if let Err(e) = stream.write_all(&item.bytes) {
+            if let Err(e) = write_result {
                 log::info!("{context}: write to {} failed: {e}", self.addr);
                 self.close();
                 return;
             }
-            self.sent_bytes
-                .fetch_add(item.bytes.len() as u64, Ordering::Relaxed);
-            if item.kind == Kind::Video && !item.continues() {
-                self.sent_frames.fetch_add(1, Ordering::Relaxed);
+            let mut bytes_sent = 0u64;
+            let mut frames_sent = 0u64;
+            for item in batch.drain(..) {
+                bytes_sent += item.bytes.len() as u64;
+                if item.kind == Kind::Video && !item.continues() {
+                    frames_sent += 1;
+                }
+            }
+            self.sent_bytes.fetch_add(bytes_sent, Ordering::Relaxed);
+            if frames_sent > 0 {
+                self.sent_frames.fetch_add(frames_sent, Ordering::Relaxed);
             }
         }
     }
@@ -1687,6 +1722,32 @@ impl Conn {
         }
         self.ready.notify_all();
     }
+}
+
+const MAX_BATCH_ITEMS: usize = 16;
+
+/// Writes every item in `batch` using `write_vectored` (zero-copy on plain TCP
+/// sockets, single-chunk packing on `SecureWriter`), handling partial writes.
+fn write_all_vectored(stream: &mut dyn Write, batch: &[Item]) -> io::Result<()> {
+    let mut slices = [IoSlice::new(&[]); MAX_BATCH_ITEMS];
+    for (slot, item) in slices.iter_mut().zip(batch) {
+        *slot = IoSlice::new(&item.bytes);
+    }
+    let mut bufs: &mut [IoSlice<'_>] = &mut slices[..batch.len()];
+    while !bufs.is_empty() {
+        match stream.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write batch to transport",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {

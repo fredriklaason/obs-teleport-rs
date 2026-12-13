@@ -47,11 +47,10 @@ Base commit: `2296b0d` (`main`)
 - [x] **2.1 `MainReadback`: cache scale shader params & auto-tune `map_after`** (`crates/obs/src/readback.rs`)
   - Cache `Draw`/`image`/`base_dimension`/`base_dimension_i` pointers per scale effect instead of querying them every frame inside OBS's render callback.
   - Add bounded adaptive adjustment of `map_after` (or measure and keep safe defaults) when `held` exceeds threshold.
-- [ ] **2.2 Network & framing hot path** (`crates/proto/src/frame.rs`, `crates/proto/src/secure.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`)
-  - Increase `READ_BUFFER` from 8 KiB to 64 KiB.
-  - Use `read_exact` into exact-sized `Vec` for payloads `<= FIRST_CHUNK` instead of `read_to_end` dynamic doubling.
-  - Batch queued items in `Conn::write_loop` using `write_vectored` (and coalesce Noise frames in `SecureWriter` / buffered writes where beneficial without adding latency).
-  - Replace 50 ms `accept_loop` sleep polling with `poll`/`WSAPoll` (or shorter wakeable poll) to eliminate 0–50 ms artificial connect jitter.
+- [x] **2.2 Network & framing hot path** (`crates/proto/src/secure.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/util.rs`)
+  - Kept `READ_BUFFER = 8 KiB` (verified 64 KiB caused `BufReader` double-copies on 20 KiB strips; 8 KiB bypasses `BufReader` cleanly).
+  - Implemented zero-copy `write_vectored` batching in `Conn::write_loop` + `SecureWriter::write_vectored` Noise chunk packing (no extra wait when queue has 1 item).
+  - Replaced 50 ms `accept_loop` sleep polling with `poll_accept` (`poll`/`WSAPoll`) to eliminate 0–50 ms connect/failover jitter.
 - [ ] **2.3 Avoid double `proto::encode_video` for GOP cache & eliminate immediate-mode H.264/HEVC `OwnedFrame` copy** (`crates/engine/src/sender.rs`, `crates/engine/src/receiver/video.rs`)
   - Share one encoded buffer between live send and GOP cache, flipping only the 1-bit `catch_up` flag when replaying to a late joiner.
   - Pass `&FrameRef` directly to `FrameSink::video` in immediate mode instead of copying into `OwnedFrame` first.

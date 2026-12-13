@@ -213,6 +213,46 @@ pub(crate) fn poll_connect(sockets: &[&socket2::Socket], timeout: Duration, read
     }
 }
 
+/// Polls non-blocking TCP listeners for incoming connections up to `timeout`.
+/// Returns early as soon as any listener is readable, avoiding fixed sleep
+/// latency on connect/failover while staying idle when nothing connects.
+pub(crate) fn poll_accept(listeners: &[std::net::TcpListener], timeout: Duration) {
+    if listeners.is_empty() {
+        std::thread::sleep(timeout);
+        return;
+    }
+    let timeout_ms = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut fds: Vec<libc::pollfd> = listeners
+            .iter()
+            .map(|l| libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is valid for `fds.len()` entries for the duration of the call.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+        let mut fds: Vec<WSAPOLLFD> = listeners
+            .iter()
+            .map(|l| WSAPOLLFD {
+                fd: l.as_raw_socket() as usize,
+                events: POLLRDNORM as i16,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is valid for `fds.len()` entries for the duration of the call.
+        let _ = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+    }
+}
+
 /// Runs a worker loop until it returns, starting it again after a panic
 /// (docs/DESIGN.md D7): the panic costs the item it was on, not the source
 /// or sender. Whatever state the worker keeps (a codec, a reused frame)
