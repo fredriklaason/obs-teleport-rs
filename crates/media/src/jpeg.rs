@@ -598,7 +598,7 @@ impl Encoder {
                 // without allocating or writing into `self.alpha`.
                 let first_transparent = (0..height).find(|&y| {
                     let row = &plane.data[y * plane.linesize..][..width * 4];
-                    row.as_chunks::<4>().0.iter().any(|px| px[3] != 255)
+                    !convert::row_is_opaque(row)
                 });
                 let Some(first_y) = first_transparent else {
                     return Ok(false);
