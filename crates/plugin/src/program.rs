@@ -257,12 +257,43 @@ impl Route {
     /// output (or, failing that, the canvas as BGRX).
     fn start_readback(self: &Arc<Self>, after: Duration) -> Result<MainReadback, String> {
         let route = Arc::downgrade(self);
-        let sink = sender::ReadbackPush::new(move |push| {
-            if let Some(route) = route.upgrade() {
-                route.sender.with(|s| push(s));
-            }
-        });
+        let fallback_route = Arc::downgrade(self);
+        let sink = sender::ReadbackPush::new(
+            move |push| {
+                if let Some(route) = route.upgrade() {
+                    route.sender.with(|s| push(s));
+                }
+            },
+            move |reason| {
+                // Must run off the readback mapper thread so stopping
+                // `MainReadback` does not join itself.
+                let route = fallback_route.clone();
+                let reason = reason.to_owned();
+                obs::queue_ui_task(move || {
+                    if let Some(route) = route.upgrade() {
+                        route.fallback_from_readback(&reason);
+                    }
+                });
+            },
+        );
         MainReadback::start(&self.key, after, sink)
+    }
+
+    /// Stops an active `MainReadback` that became unsupported mid-stream (e.g.
+    /// OBS switched to 10-bit/HDR) and falls back to the raw output.
+    fn fallback_from_readback(self: &Arc<Self>, reason: &str) {
+        let mut video = lock(&self.video);
+        if video.readback.is_none() {
+            return;
+        }
+        obs::log!(
+            Level::Warning,
+            "{}: faster frame capture became unavailable ({reason}); falling back to OBS's raw output",
+            self.key
+        );
+        video.readback = None;
+        let raw = video.on && video.codec == Codec::Jpeg;
+        capture(&self.key, self.raw, &self.raw_capturing, raw);
     }
 
     /// Stops and releases the outputs, then the canvas, on this thread.

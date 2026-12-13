@@ -45,7 +45,9 @@ pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
 pub use properties::{
     InfoKind, InfoTable, Properties, PropertiesView, Property, PropertyView, TextKind,
 };
-pub use readback::{MainReadback, ReadbackFormat, ReadbackPlane, ReadbackSink};
+pub use readback::{
+    MainReadback, ReadbackFormat, ReadbackPlane, ReadbackSink, release_readback_cache,
+};
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{
     InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,
