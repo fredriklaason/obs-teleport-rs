@@ -261,7 +261,10 @@ for it with a Hello capability, as `VideoPart` is.
   back, below); one that is only faster is used on the next connection.
   `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
   `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
-  reports Wi-Fi as Ethernet otherwise); any of it may be unknown.
+  reports Wi-Fi as Ethernet otherwise). Any of it may be unknown.
+  On macOS, the link-layer bridge type takes precedence over a wired
+  functional type. Otherwise a temporary VM bridge can displace Wi-Fi
+  until the VM stops and the receiver has to fail over.
 - **Failover.** A watcher thread beside each streaming connection tries
   the sender's other addresses (discovered and remembered, the current one
   left out) when the connection goes quiet: its reader has waited 500 ms
