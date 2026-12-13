@@ -507,9 +507,23 @@ impl FrameSink for Sink {
         color: &ColorInfo,
         transfer: Transfer,
     ) {
-        let mut owned = OwnedFrame::new();
-        owned.copy_from(frame);
-        self.video_owned(&mut owned, timestamp_ns, color, transfer);
+        let Some(pacer) = &self.pacer else {
+            return;
+        };
+        let now = obs::os_gettime_ns();
+        let Some(delay) =
+            self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
+        else {
+            return;
+        };
+        if delay == 0 {
+            if bridge::output_video(self.source, frame, timestamp_ns, color, transfer) {
+                self.submitted.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            pacer.video(frame, timestamp_ns.saturating_add(delay), color, transfer);
+        }
+        self.showing.store(true, Ordering::Relaxed);
     }
 
     fn video_owned(

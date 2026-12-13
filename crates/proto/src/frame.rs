@@ -215,6 +215,26 @@ pub fn encode_video(
     })
 }
 
+/// Sets or clears the `catch_up` bit in an already-framed [`Video`] message
+/// without re-encoding or knowing wire offsets outside this module. Returns
+/// `false` if `framed` is not a framed `Video` message.
+pub fn set_video_catch_up(framed: &mut [u8], catch_up: bool) -> bool {
+    const FLAGS_OFFSET: usize = HEADER_LEN + 8;
+    const CATCH_UP_BIT: u8 = 1 << 1;
+    if framed.len() < HEADER_LEN + VIDEO_PREFIX {
+        return false;
+    }
+    if u16::from_le_bytes([framed[0], framed[1]]) != TYPE_VIDEO {
+        return false;
+    }
+    if catch_up {
+        framed[FLAGS_OFFSET] |= CATCH_UP_BIT;
+    } else {
+        framed[FLAGS_OFFSET] &= !CATCH_UP_BIT;
+    }
+    true
+}
+
 /// Appends a [`VideoPart`] message built from borrowed bytes: exactly what
 /// [`encode`] writes for a `VideoPart` holding them. On error `out` is left
 /// as it was.
@@ -934,5 +954,39 @@ impl<'a> Cursor<'a> {
         } else {
             Err("trailing bytes after payload")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_video_catch_up_matches_fresh_encode() {
+        let mut live = Vec::new();
+        encode_video(&mut live, 42_000, true, false, b"nalu-bytes", b"alpha").unwrap();
+        let mut expected = Vec::new();
+        encode_video(&mut expected, 42_000, true, true, b"nalu-bytes", b"alpha").unwrap();
+
+        assert!(set_video_catch_up(&mut live, true));
+        assert_eq!(live, expected);
+
+        assert!(set_video_catch_up(&mut live, false));
+        let mut roundtrip = live.as_slice();
+        let msg = read_message(&mut roundtrip).unwrap().unwrap();
+        match msg {
+            Message::Video(v) => {
+                assert_eq!(v.timestamp_ns, 42_000);
+                assert!(v.keyframe);
+                assert!(!v.catch_up);
+                assert_eq!(v.data, b"nalu-bytes");
+                assert_eq!(v.alpha, b"alpha");
+            }
+            other => panic!("expected Video, got {other:?}"),
+        }
+
+        let mut ping = Vec::new();
+        encode(&Message::Ping(Ping { t1: 1 }), &mut ping).unwrap();
+        assert!(!set_video_catch_up(&mut ping, true));
     }
 }
