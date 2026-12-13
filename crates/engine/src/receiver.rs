@@ -1079,19 +1079,13 @@ fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> R
         let refs: Vec<&socket2::Socket> = pending.iter().map(|(_, s)| s).collect();
         ready.resize(refs.len(), false);
         crate::util::poll_connect(&refs, wait, &mut ready);
-        let mut i = 0;
-        let mut r = 0;
-        while i < pending.len() {
-            let is_ready = ready[r];
-            r += 1;
-            if is_ready {
+        for i in (0..pending.len()).rev() {
+            if ready[i] {
                 let (addr, socket) = pending.swap_remove(i);
                 match finish_connect(socket) {
                     Ok(stream) => record_ready(addr, stream, &mut decide_at),
                     Err(e) => failed.push((addr, e.kind())),
                 }
-            } else {
-                i += 1;
             }
         }
     }
@@ -2540,18 +2534,12 @@ fn run_attempt(
         let refs: Vec<&socket2::Socket> = pending.iter().map(|(_, _, s)| s).collect();
         ready.resize(refs.len(), false);
         crate::util::poll_connect(&refs, wait, &mut ready);
-        let mut i = 0;
-        let mut r = 0;
-        while i < pending.len() {
-            let is_ready = ready[r];
-            r += 1;
-            if is_ready {
+        for i in (0..pending.len()).rev() {
+            if ready[i] {
                 let (index, addr, socket) = pending.swap_remove(i);
                 if let Ok(stream) = finish_connect(socket) {
                     launch(index, addr, stream);
                 }
-            } else {
-                i += 1;
             }
         }
     }
@@ -3098,6 +3086,35 @@ mod race_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn the_race_handles_many_candidates_without_corrupting_ready_indices() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let refused1 = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let refused2 = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let silent1: SocketAddr = "192.0.2.1:7000".parse().unwrap();
+        let silent2: SocketAddr = "192.0.2.2:7000".parse().unwrap();
+        for candidates in [
+            [refused1, silent1, live_addr, refused2, silent2],
+            [refused1, refused2, silent1, silent2, live_addr],
+            [silent1, refused1, refused2, live_addr, silent2],
+        ] {
+            let raced = race(&candidates, None, &AtomicBool::new(false));
+            assert_eq!(
+                raced.best.map(|p| p.addr),
+                Some(live_addr),
+                "candidates {candidates:?}"
+            );
+            assert_eq!(raced.failed.len(), 4, "failed {:?}", raced.failed);
+        }
     }
 
     #[test]
