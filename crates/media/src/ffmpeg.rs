@@ -190,9 +190,19 @@ pub(crate) fn get() -> Result<&'static Ffmpeg, &'static str> {
 }
 
 fn load() -> Result<Ffmpeg, String> {
+    let candidates = candidates();
     let mut tried = Vec::new();
-    for candidate in candidates() {
-        match load_one(&candidate) {
+    // Pass 1: reuse FFmpeg already mapped into the host process (OBS) before
+    // searching disk. Prevents loading FFmpeg 7 from PATH/system when OBS 33
+    // already loaded FFmpeg 8 (or vice versa).
+    for candidate in &candidates {
+        if let Ok(ffmpeg) = load_one(candidate, true) {
+            return Ok(ffmpeg);
+        }
+    }
+    // Pass 2: load from disk (tests, harness, or lazy host).
+    for candidate in &candidates {
+        match load_one(candidate, false) {
             Ok(ffmpeg) => return Ok(ffmpeg),
             Err(e) => tried.push(format!("{}: {e}", candidate.avcodec)),
         }
@@ -200,21 +210,68 @@ fn load() -> Result<Ffmpeg, String> {
     Err(format!("FFmpeg 7 or 8 not found ({})", tried.join("; ")))
 }
 
-fn load_one(candidate: &Candidate) -> Result<Ffmpeg, String> {
-    // SAFETY: loading a library runs its initialisers; these are FFmpeg's
-    // own, which have no unusual ones. Every symbol is resolved now against
-    // the signatures bindgen generated from the matching headers.
-    let avutil = unsafe { Avutil::new(&candidate.avutil) }.map_err(|e| e.to_string())?;
+/// Opens a library only if it is already mapped into the current process.
+///
+/// # Safety
+/// The caller ensures the library's symbols match the expected FFmpeg ABI.
+unsafe fn open_already_loaded(path: &str) -> Result<Library, String> {
+    #[cfg(windows)]
+    {
+        // SAFETY: `open_already_loaded` calls GetModuleHandleExW without
+        // loading new modules from disk and increments the module refcount.
+        unsafe { libloading::os::windows::Library::open_already_loaded(path) }
+            .map(Library::from)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(unix)]
+    {
+        // RTLD_NOLOAD is 0x10 on macOS/BSD and 0x4 on Linux (glibc/musl).
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        const RTLD_NOLOAD: std::os::raw::c_int = 0x10;
+        #[cfg(target_os = "linux")]
+        const RTLD_NOLOAD: std::os::raw::c_int = 0x4;
+
+        let flags = libloading::os::unix::RTLD_LAZY | RTLD_NOLOAD;
+        // SAFETY: RTLD_NOLOAD only returns a handle if the image is already
+        // loaded in this process; it runs no new initialisers.
+        unsafe { libloading::os::unix::Library::open(Some(path), flags) }
+            .map(Library::from)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn load_one(candidate: &Candidate, already_loaded: bool) -> Result<Ffmpeg, String> {
+    let open = |path: &str| -> Result<Library, String> {
+        // SAFETY: loading a library runs its initialisers; these are FFmpeg's
+        // own, which have no unusual ones. Every symbol is resolved now against
+        // the signatures bindgen generated from the matching headers.
+        if already_loaded {
+            unsafe { open_already_loaded(path) }
+        } else {
+            unsafe { Library::new(path) }.map_err(|e| e.to_string())
+        }
+    };
+    let avutil_lib = open(&candidate.avutil)?;
+    let avutil = unsafe { Avutil::from_library(avutil_lib) }.map_err(|e| e.to_string())?;
     // Dependencies of libavcodec that themselves need libavutil, so they come
     // after it; an image loaded here satisfies a later `@rpath` reference.
     let mut preloaded = Vec::new();
-    for path in &candidate.preload {
-        // SAFETY: as above.
-        if let Ok(library) = unsafe { Library::new(path) } {
-            preloaded.push(library);
+    if !already_loaded {
+        for path in &candidate.preload {
+            // SAFETY: as above.
+            if let Ok(library) = unsafe { Library::new(path) } {
+                preloaded.push(library);
+            }
         }
     }
-    let avcodec = unsafe { Avcodec::new(&candidate.avcodec) }.map_err(|e| e.to_string())?;
+    let avcodec_lib = open(&candidate.avcodec)?;
+    let avcodec = unsafe { Avcodec::from_library(avcodec_lib) }.map_err(|e| e.to_string())?;
     // SAFETY: both functions take no arguments and only return a constant.
     let (codec_version, util_version) =
         unsafe { (avcodec.avcodec_version(), avutil.avutil_version()) };
@@ -249,5 +306,29 @@ impl Ffmpeg {
                 .to_string_lossy()
                 .into_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_already_loaded_rejects_unloaded_libraries() {
+        let result = unsafe { open_already_loaded("nonexistent_teleport_test_lib_999.dylib") };
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn already_loaded_pass_reuses_mapped_ffmpeg() {
+        let Ok(_) = get() else {
+            return;
+        };
+        // Once FFmpeg is mapped in this process, Pass 1 must find it without
+        // needing to load anything new from disk.
+        let found = candidates()
+            .iter()
+            .any(|candidate| load_one(candidate, true).is_ok());
+        assert!(found, "expected already-loaded pass to find mapped FFmpeg");
     }
 }

@@ -11,18 +11,19 @@ Base commit: `2296b0d` (`main`)
 - Never break wire compatibility with protocol v2 (existing fixtures in `fixtures/proto/*.bin` must stay green).
 
 ## Baseline Measurements
-_(To be populated after baseline run.)_
 
-- `cargo test --workspace`: pending
-- `cargo clippy --workspace --all-targets`: pending
-- `cargo harness --only game-1440p60 --jpeg-quality 90 --seconds 5 --load 0`: pending
-- `cargo harness --only game-1440p60 --jpeg-quality 90 --link 940 --seconds 5 --load 0`: pending
+- `cargo test --workspace`: pass (0 failures)
+- `cargo clippy --workspace --all-targets -- -D warnings`: pass (0 warnings)
+- `cargo harness --only game-1440p60 --jpeg-quality 90 --seconds 5 --load 0 --check` (localhost):
+  `60.0 fps | latency p50 2.3 / p95 4.8 ms | encode/decode 1.2 / 0.5 ms | 492 Mbit/s | CPU 7.1% | Min PSNR 37.1 dB | 0 missing | audio 234/234 exact (p95 0.2 ms)`
+- `cargo harness --only game-1440p60 --jpeg-quality 90 --link 940 --seconds 5 --load 0 --check` (940 Mbit/s):
+  `60.0 fps | latency p50 9.8 / p95 10.0 ms | encode/decode 0.6 / 0.1 ms | 492 Mbit/s | CPU 8.0% | Min PSNR 37.1 dB | 0 missing | audio 234/234 exact (p95 8.4 ms)`
 
 ---
 
 ## Phase 1 — Stability & Reliability
 
-- [ ] **1.1 Probe already-loaded FFmpeg before loading from disk** (`crates/media/src/ffmpeg.rs`)
+- [x] **1.1 Probe already-loaded FFmpeg before loading from disk** (`crates/media/src/ffmpeg.rs`)
   - Check already-loaded libraries in the host process (`RTLD_NOLOAD` on Unix, `GetModuleHandleW` on Windows) for all supported versions before falling back to disk paths. Prevents loading FFmpeg 7 into an OBS 33 (FFmpeg 8) process when both exist on the machine.
 - [ ] **1.2 Mid-stream hardware decode recovery & software fallback** (`crates/media/src/video.rs`, `crates/engine/src/receiver/video.rs`)
   - Allow `VideoDecoder` to recover after a GPU driver reset, sleep/wake, or mid-stream format/HDR change (`frames_out > 0`) by reopening the hardware decoder once and falling back to software on repeated keyframe decode failures instead of requesting keyframes forever.
