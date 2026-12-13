@@ -406,20 +406,44 @@ unsafe fn set_render_size(width: u32, height: u32) {
     }
 }
 
+/// Cached technique and parameter pointers for one OBS base scale effect,
+/// avoiding four string lookups per frame inside OBS's render callback.
+#[derive(Clone, Copy)]
+struct ScaleParams {
+    effect: *mut sys::gs_effect_t,
+    tech: *mut sys::gs_technique_t,
+    image: *mut sys::gs_eparam_t,
+    bres: *mut sys::gs_eparam_t,
+    bres_i: *mut sys::gs_eparam_t,
+}
+
+impl ScaleParams {
+    /// # Safety
+    /// `effect` is a live OBS base effect and the graphics context is entered.
+    unsafe fn lookup(effect: *mut sys::gs_effect_t) -> Self {
+        // SAFETY: the caller's contract; strings are NUL-terminated.
+        unsafe {
+            ScaleParams {
+                effect,
+                tech: sys::gs_effect_get_technique(effect, c"Draw".as_ptr()),
+                image: sys::gs_effect_get_param_by_name(effect, c"image".as_ptr()),
+                bres: sys::gs_effect_get_param_by_name(effect, c"base_dimension".as_ptr()),
+                bres_i: sys::gs_effect_get_param_by_name(effect, c"base_dimension_i".as_ptr()),
+            }
+        }
+    }
+}
+
 /// Scales `canvas` into `targets.scaled` as `render_output_texture` does.
 ///
 /// # Safety
 /// The graphics context is entered; `targets.scaled` is not null.
-unsafe fn scale(canvas: *mut sys::gs_texture_t, targets: &Targets, effect: *mut sys::gs_effect_t) {
+unsafe fn scale(canvas: *mut sys::gs_texture_t, targets: &Targets, params: &ScaleParams) {
     let (width, height) = targets.out;
     let base = targets.canvas;
-    // SAFETY: the caller's contract; the strings are NUL-terminated.
+    // SAFETY: the caller's contract.
     unsafe {
-        let tech = sys::gs_effect_get_technique(effect, c"Draw".as_ptr());
-        let image = sys::gs_effect_get_param_by_name(effect, c"image".as_ptr());
-        let bres = sys::gs_effect_get_param_by_name(effect, c"base_dimension".as_ptr());
-        let bres_i = sys::gs_effect_get_param_by_name(effect, c"base_dimension_i".as_ptr());
-        if tech.is_null() || image.is_null() {
+        if params.tech.is_null() || params.image.is_null() {
             return;
         }
         sys::gs_set_render_target(targets.scaled, std::ptr::null_mut());
@@ -427,22 +451,25 @@ unsafe fn scale(canvas: *mut sys::gs_texture_t, targets: &Targets, effect: *mut 
         let vec2 = |x: f32, y: f32| sys::vec2 {
             __bindgen_anon_1: sys::vec2__bindgen_ty_1 { ptr: [x, y] },
         };
-        if !bres.is_null() {
-            sys::gs_effect_set_vec2(bres, &vec2(base.0 as f32, base.1 as f32));
+        if !params.bres.is_null() {
+            sys::gs_effect_set_vec2(params.bres, &vec2(base.0 as f32, base.1 as f32));
         }
-        if !bres_i.is_null() {
-            sys::gs_effect_set_vec2(bres_i, &vec2(1.0 / base.0 as f32, 1.0 / base.1 as f32));
+        if !params.bres_i.is_null() {
+            sys::gs_effect_set_vec2(
+                params.bres_i,
+                &vec2(1.0 / base.0 as f32, 1.0 / base.1 as f32),
+            );
         }
-        sys::gs_effect_set_texture_srgb(image, canvas);
+        sys::gs_effect_set_texture_srgb(params.image, canvas);
         sys::gs_enable_framebuffer_srgb(true);
         sys::gs_enable_blending(false);
-        let passes = sys::gs_technique_begin(tech);
+        let passes = sys::gs_technique_begin(params.tech);
         for pass in 0..passes {
-            sys::gs_technique_begin_pass(tech, pass);
+            sys::gs_technique_begin_pass(params.tech, pass);
             sys::gs_draw_sprite(canvas, 0, width, height);
-            sys::gs_technique_end_pass(tech);
+            sys::gs_technique_end_pass(params.tech);
         }
-        sys::gs_technique_end(tech);
+        sys::gs_technique_end(params.tech);
         sys::gs_enable_blending(true);
         sys::gs_enable_framebuffer_srgb(false);
     }
@@ -484,6 +511,7 @@ unsafe fn convert(
     targets: &Targets,
     color: &OutputColor,
     scale_type: sys::obs_scale_type,
+    scale_cache: &mut Option<ScaleParams>,
 ) {
     let vec4 = |v: [f32; 4]| sys::vec4 {
         __bindgen_anon_1: sys::vec4__bindgen_ty_1 { ptr: v },
@@ -503,11 +531,16 @@ unsafe fn convert(
 
         let mut source = canvas;
         if !targets.scaled.is_null() {
-            scale(
-                canvas,
-                targets,
-                scale_effect(scale_type, targets.canvas, targets.out),
-            );
+            let effect = scale_effect(scale_type, targets.canvas, targets.out);
+            let params = match scale_cache {
+                Some(cached) if cached.effect == effect => *cached,
+                _ => {
+                    let fresh = ScaleParams::lookup(effect);
+                    *scale_cache = Some(fresh);
+                    fresh
+                }
+            };
+            scale(canvas, targets, &params);
             source = targets.scaled;
         }
 
@@ -624,6 +657,7 @@ struct Shape {
 struct State {
     /// `None` reads the canvas back as BGRX.
     converter: Option<Converter>,
+    scale_cache: Option<ScaleParams>,
     targets: Option<Targets>,
     color: Option<OutputColor>,
     surfaces: Vec<Surface>,
@@ -1005,9 +1039,23 @@ unsafe fn stage(shared: &Shared) {
             return;
         };
         let planes = state.surfaces[i].planes;
-        match (&state.converter, &state.targets, &state.color) {
+        let State {
+            converter,
+            scale_cache,
+            targets,
+            color: output_color,
+            ..
+        } = &mut *state;
+        match (converter, targets, output_color) {
             (Some(converter), Some(targets), Some(output)) => {
-                convert(converter, texture, targets, output, info.scale_type);
+                convert(
+                    converter,
+                    texture,
+                    targets,
+                    output,
+                    info.scale_type,
+                    scale_cache,
+                );
                 sys::gs_stage_texture(planes[0], targets.y);
                 sys::gs_stage_texture(planes[1], targets.uv);
             }
@@ -1034,10 +1082,74 @@ unsafe fn stage(shared: &Shared) {
     shared.wake.notify_one();
 }
 
+/// Adapts the wait before mapping a staged surface when the GPU stalls
+/// `gs_stagesurface_map`, then returns to the user's configured floor once
+/// mapping is fast again.
+struct AdaptiveWait {
+    floor_ns: u64,
+    ceiling_ns: u64,
+    current_ns: u64,
+    slow_streak: u32,
+    fast_streak: u32,
+}
+
+impl AdaptiveWait {
+    const SLOW_HELD_NS: u64 = 1_500_000;
+    const FAST_HELD_NS: u64 = 500_000;
+    const STEP_UP_NS: u64 = 500_000;
+    const STEP_DOWN_NS: u64 = 250_000;
+    const MAX_EXTRA_NS: u64 = 6_000_000;
+    const SLOW_TRIGGER: u32 = 3;
+    const FAST_TRIGGER: u32 = 60;
+
+    fn new(base_ns: u64) -> Self {
+        Self {
+            floor_ns: base_ns,
+            ceiling_ns: base_ns.saturating_add(Self::MAX_EXTRA_NS),
+            current_ns: base_ns,
+            slow_streak: 0,
+            fast_streak: 0,
+        }
+    }
+
+    fn wait_ns(&self) -> u64 {
+        self.current_ns
+    }
+
+    fn record(&mut self, held_ns: u64) {
+        if held_ns > Self::SLOW_HELD_NS {
+            self.fast_streak = 0;
+            self.slow_streak += 1;
+            if self.slow_streak >= Self::SLOW_TRIGGER {
+                self.current_ns = self
+                    .current_ns
+                    .saturating_add(Self::STEP_UP_NS)
+                    .min(self.ceiling_ns);
+                self.slow_streak = 0;
+            }
+        } else {
+            self.slow_streak = 0;
+            if held_ns <= Self::FAST_HELD_NS && self.current_ns > self.floor_ns {
+                self.fast_streak += 1;
+                if self.fast_streak >= Self::FAST_TRIGGER {
+                    self.current_ns = self
+                        .current_ns
+                        .saturating_sub(Self::STEP_DOWN_NS)
+                        .max(self.floor_ns);
+                    self.fast_streak = 0;
+                }
+            } else {
+                self.fast_streak = 0;
+            }
+        }
+    }
+}
+
 /// The mapper thread: maps each staged frame once it is due, copies it out
 /// and hands it over, logging the timings every minute.
 fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn ReadbackSink) {
     let mut report = Report::new();
+    let mut adaptive = AdaptiveWait::new(map_after);
     loop {
         let job = {
             let mut state = shared.lock();
@@ -1056,7 +1168,7 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
                     state = shared.lock();
                     continue;
                 }
-                let wait = match state.next_due(crate::os_gettime_ns(), map_after) {
+                let wait = match state.next_due(crate::os_gettime_ns(), adaptive.wait_ns()) {
                     Ok(Some(job)) => break Some(job),
                     Ok(None) => Duration::from_secs(1),
                     Err(wait) => wait,
@@ -1123,9 +1235,11 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
             let samples = &mut state.samples;
             match mapped {
                 Some((entered, true)) => {
+                    let held = done - entered;
+                    adaptive.record(held);
                     samples.ready.push(done.saturating_sub(job.tick));
                     samples.wait.push(entered - asked);
-                    samples.held.push(done - entered);
+                    samples.held.push(held);
                 }
                 Some((_, false)) => samples.failed += 1,
                 None => {}
@@ -1291,5 +1405,32 @@ mod tests {
         assert_eq!(state.free_surface(), Some(0));
         assert_eq!(state.next_due(35, 5).unwrap().unwrap().tick, 30);
         assert!(state.next_due(36, 5).unwrap().is_none());
+    }
+
+    #[test]
+    fn adaptive_wait_backs_off_on_repeated_gpu_stalls_and_recovers() {
+        let ms = 1_000_000;
+        let mut wait = AdaptiveWait::new(2 * ms);
+        assert_eq!(wait.wait_ns(), 2 * ms);
+        // Isolated slow maps do not move it.
+        wait.record(3 * ms);
+        wait.record(3 * ms);
+        wait.record(200_000);
+        assert_eq!(wait.wait_ns(), 2 * ms);
+        // Three consecutive slow maps step up by 0.5 ms.
+        for _ in 0..3 {
+            wait.record(2 * ms);
+        }
+        assert_eq!(wait.wait_ns(), 2_500_000);
+        // Steady fast maps return down to the configured floor, never below it.
+        for _ in 0..120 {
+            wait.record(300_000);
+        }
+        assert_eq!(wait.wait_ns(), 2 * ms);
+        // Ceiling caps runaway growth.
+        for _ in 0..100 {
+            wait.record(5 * ms);
+        }
+        assert_eq!(wait.wait_ns(), 8 * ms);
     }
 }
