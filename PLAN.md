@@ -80,3 +80,21 @@ Base commit: `2296b0d` (`main`)
   - Added Linux VAAPI (`ffmpeg_vaapi_tex`, `ffmpeg_vaapi`, `obs_vaapi_hevc`, `ffmpeg_hevc_vaapi`) and legacy NVENC (`jim_nvenc`, `jim_hevc_nvenc`) hardware encoders ahead of software `obs_x264` in `PREFERRED` so Linux AMD/Intel hosts don't fall back to CPU encoding in Automatic mode.
   - Enabled single-frame `psycho_aq` and bumped NVENC preset `p2` -> `p3` (keeping `ull`, `multipass=disabled`, `lookahead=false`), and aligned the UI bitrate slider floor to 4 Mbps.
   - Deferred AV1 (needs `avcodec_find_decoder_by_name("av1")` for HW decode, OBU framing, and cannot be hardware-encode tested on macOS) and `AnySourceFilter` encoded outputs (needs live OBS runtime testing) as clean follow-ups.
+
+---
+
+## Final Verification Summary
+
+- `cargo test --workspace`: **pass** (all unit, integration, loopback, media, proto golden fixtures, and xtask tests pass, 0 failures)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **pass** (0 warnings)
+- `cargo build --release -p obs-teleport-rs`: **pass**
+- `cargo harness --simulate 50000 --seed 42`: **50,000 / 50,000 virtual streams passed**
+- `cargo harness` (`game-1440p60`, Q90, 5 s, `--load 0 --check`):
+  - **940 Mbit/s** (most deterministic): `60.0 fps | latency p50 9.7 / p95 9.9 ms (baseline 9.8 / 10.0) | CPU 7.3% (baseline 8.0%, -8.8%) | Min PSNR 37.1 dB | 0 missing | audio 234/234 exact (p95 7.9 ms vs baseline 8.4 ms)`
+  - **Localhost** (best observed after Item 2.5): `60.0 fps | latency p50 1.8 / p95 4.4 ms (baseline 2.3 / 4.8) | decode 0.4 ms (baseline 0.5) | CPU 6.4% (baseline 7.1%) | Min PSNR 37.1 dB | 0 missing | audio 234/234 exact (p95 0.2 ms)`
+- Multi-scenario `cargo harness` (`--seconds 5 --load 0 --check`):
+  - `jpeg-1080p60-paired`: pass (`59.9 fps | 3.5 / 4.7 ms | CPU 4.9% | 39.8 dB | 0 missing | 234/234 exact`)
+  - `jpeg-overlay-alpha`: pass (`60.0 fps | 2.5 / 5.3 ms | CPU 4.2% | 42.9 dB | 0 missing | 234/234 exact`)
+  - `slow-receiver`: pass (`22.8 fps | 35.8 / 44.8 ms | CPU 1.6% | 39.7 dB | 234/234 exact`)
+  - `hevc-game-1440p60`: pass (`60.4 fps | 11.2 / 12.5 ms | CPU 0.7% | 40.3 dB | 0 missing | 234/234 exact`)
+  - `h264-game-1440p60`: pass (`60.4 fps | 11.4 / 15.0 ms | CPU 0.9% | 39.0 dB | 0 missing | 234/234 exact`)
