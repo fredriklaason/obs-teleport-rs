@@ -164,3 +164,46 @@ fn tightly_packed_and_padded_planes_copy_the_same_pixels() {
         }
     }
 }
+
+#[test]
+fn copy_from_unpremultiplied_recovers_straight_alpha_across_all_pairs() {
+    // Build a 256×256 BGRA image covering every (c, a) pair in 0..=255.
+    let mut pixels = vec![0u8; 256 * 256 * 4];
+    for a in 0..256usize {
+        for c in 0..256usize {
+            let idx = (a * 256 + c) * 4;
+            pixels[idx] = c as u8;
+            pixels[idx + 1] = c.min(a) as u8;
+            pixels[idx + 2] = (255 - c).min(a) as u8;
+            pixels[idx + 3] = a as u8;
+        }
+    }
+    let plane = [Plane {
+        data: &pixels,
+        linesize: 256 * 4,
+    }];
+    let src = FrameRef::new(PixelFormat::Bgra, 256, 256, &plane).unwrap();
+    let mut owned = OwnedFrame::new();
+    owned.copy_from_unpremultiplied(&src);
+    let out = owned.as_frame_ref().unwrap();
+    let dst = out.planes()[0];
+    for a in 0..256usize {
+        let row = &dst.data[a * dst.linesize..][..256 * 4];
+        for c in 0..256usize {
+            let px = &row[c * 4..c * 4 + 4];
+            let expected = |v: usize| -> u8 {
+                if a == 0 {
+                    0
+                } else if a == 255 {
+                    v as u8
+                } else {
+                    ((v * 255 + a / 2) / a).min(255) as u8
+                }
+            };
+            assert_eq!(px[0], expected(c), "c={c} a={a} B");
+            assert_eq!(px[1], expected(c.min(a)), "c={c} a={a} G");
+            assert_eq!(px[2], expected((255 - c).min(a)), "c={c} a={a} R");
+            assert_eq!(px[3], a as u8, "c={c} a={a} A");
+        }
+    }
+}
