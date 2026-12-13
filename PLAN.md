@@ -29,7 +29,7 @@ Base commit: `2296b0d` (`main`)
   - Allow `VideoDecoder` to recover after a GPU driver reset, sleep/wake, or mid-stream format/HDR change (`frames_out > 0`) by reopening the hardware decoder once and falling back to software on repeated keyframe decode failures instead of requesting keyframes forever.
 - [x] **1.3 Hardware encoder fallback on `initialize_encoders()` failure** (`crates/plugin/src/encoding.rs`)
   - When "Automatic" encoder selection is used and the first preferred hardware encoder fails `create`/`initialize_encoders()`, iterate through remaining compatible encoders in `PREFERRED` (and finally any compatible encoder) before giving up.
-- [ ] **1.4 Resilient `Pacer` panic recovery** (`crates/engine/src/pacer.rs`)
+- [x] **1.4 Resilient `Pacer` panic recovery** (`crates/engine/src/pacer.rs`)
   - Wrap `run(&shared)` in a restart loop (honoring `queue.stop`, matching Decision D7) so a single panic doesn't permanently freeze video for the source's lifetime.
 - [ ] **1.5 Eliminate detached connect/probe threads in `race()` and `Attempt::start()`** (`crates/engine/src/receiver.rs`)
   - Replace up to 32 detached `teleport-connect` / `teleport-try` threads per attempt with non-blocking `socket2` sockets polled on the existing thread (`poll` / `WSAPoll`), eliminating detached threads that can outlive `Receiver::drop` / plugin unload and reducing thread churn during periodic Wi-Fi→wired checks.

@@ -340,12 +340,14 @@ impl Pacer {
             .spawn({
                 let shared = shared.clone();
                 move || {
-                    let ran =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared)));
-                    if ran.is_err() {
-                        log::error!(
-                            "the pacer stopped after a panic; this source shows nothing more"
-                        );
+                    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared)))
+                        .is_err()
+                    {
+                        log::error!("the video pacer stopped after a panic; starting it again");
+                        if lock(&shared.queue).stop {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             })
@@ -876,5 +878,58 @@ mod tests {
         pacer.stop();
         push(5, 0);
         assert_eq!(lock(&recorder.shown).len(), 2);
+    }
+
+    #[test]
+    fn pacer_restarts_after_an_output_panic_and_keeps_delivering() {
+        use media::{PixelFormat, Plane};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicOnce {
+            panicked: AtomicBool,
+            shown: Mutex<Vec<u8>>,
+        }
+
+        impl Output for Arc<PanicOnce> {
+            fn video(&self, frame: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                if !self.panicked.swap(true, Ordering::SeqCst) {
+                    panic!("simulated output panic");
+                }
+                lock(&self.shown).push(frame.planes()[0].data[0]);
+            }
+            fn clear(&self) {}
+            fn ticks(&self) -> Option<(u64, u64)> {
+                None
+            }
+            fn now(&self) -> u64 {
+                100 * MS
+            }
+        }
+
+        let output = Arc::new(PanicOnce {
+            panicked: AtomicBool::new(false),
+            shown: Mutex::new(Vec::new()),
+        });
+        let pacer = Pacer::new(output.clone());
+        let push = |v: u8| {
+            let data = [v];
+            let frame = FrameRef::new(
+                PixelFormat::Y800,
+                1,
+                1,
+                &[Plane {
+                    data: &data,
+                    linesize: 1,
+                }],
+            )
+            .unwrap();
+            pacer.video(&frame, 50 * MS, &color(), Transfer::Sdr);
+        };
+        push(1);
+        wait_for(|| output.panicked.load(Ordering::SeqCst));
+        push(2);
+        wait_for(|| !lock(&output.shown).is_empty());
+        assert_eq!(*lock(&output.shown), [2]);
+        pacer.stop();
     }
 }
