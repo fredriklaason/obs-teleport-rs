@@ -54,10 +54,10 @@ Base commit: `2296b0d` (`main`)
 - [x] **2.3 Avoid double `proto::encode_video` for GOP cache & eliminate immediate-mode H.264/HEVC `OwnedFrame` copy** (`crates/proto/src/frame.rs`, `crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`, `crates/engine/src/receiver/video.rs`, `crates/plugin/src/receiver.rs`)
   - Share one encoded buffer between live send and GOP cache, lazily materializing the `catch_up`-flagged copy via `proto::set_video_catch_up` only when a late joiner or keyframe retry needs it.
   - Pass `&FrameRef` directly to `FrameSink::video` in `stream_decode_worker` (`present_ref`), so immediate-mode OBS and test/harness sinks skip the intermediate `OwnedFrame` copy and paced mode copies once straight into `Pacer`'s spare pool.
-- [ ] **2.4 Codec & conversion micro-optimizations** (`crates/media/src/crew.rs`, `crates/media/src/convert.rs`, `crates/media/src/jpeg.rs`, `crates/proto/src/frame.rs`, `crates/plugin/src/bridge.rs`)
-  - `Crew::Batch`: atomic `finished` counter + targeted `notify_one()` only when caller waits for the completed index.
+- [x] **2.4 Codec & conversion micro-optimizations** (`crates/media/src/crew.rs`, `crates/media/src/convert.rs`, `crates/media/src/jpeg.rs`, `crates/proto/src/frame.rs`, `crates/plugin/src/bridge.rs`)
+  - `Crew::Batch`: atomic `finished_count` / `panicked` + targeted `notify_one()` only when the caller waits for the completed index or all work finishes.
   - Parallelize per-strip packed 4:2:2 (`YUY2`/`UYVY`/`YVYU`) splitting like `Nv12`.
-  - Fast opacity check in `encode_alpha` before extracting RGBA/BGRA alpha into scratch buffer.
+  - Fast read-only opacity scan in `encode_alpha` before allocating/extracting RGBA/BGRA alpha into scratch buffer.
   - Bulk little-endian `f32` copy in `proto::encode_audio` and `bridge::output_audio`.
 - [ ] **2.5 Direct `libjpeg` strip-decode C wrapper** (`crates/media/src/jpeg/`)
   - Reuse parsed JPEG header / DQT / DHT tables across strips instead of copying ~600-byte headers and calling `tj3DecompressHeader` 45–64× per frame. Benchmark CPU & latency with `cargo harness`.

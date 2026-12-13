@@ -4,9 +4,9 @@
 //! strides, but it reads every luma row and column up to the next multiple of
 //! the chroma subsampling factor. Planar and NV12 luma whose size is already
 //! a multiple is passed through without copying; odd-sized luma is copied
-//! into scratch with its last column and row repeated. NV12 chroma is split
-//! strip by strip on the threads that code the strips; packed 4:2:2 is split
-//! into scratch planes up front. Both honour `linesize`.
+//! into scratch with its last column and row repeated. NV12 chroma and packed
+//! 4:2:2 frames are split strip by strip on the threads that code the strips.
+//! Both honour `linesize`.
 
 use turbojpeg::Subsamp;
 
@@ -111,9 +111,11 @@ pub(crate) struct Nv12<'a> {
     chroma_width: usize,
 }
 
-/// One strip's Cb and Cr planes, reused across frames.
+/// One strip's split planes, reused across frames (`luma` is only allocated
+/// for packed 4:2:2; NV12 reads luma in place and uses `cb`/`cr` only).
 #[derive(Debug, Default)]
 pub(crate) struct Chroma {
+    luma: Vec<u8>,
     cb: Vec<u8>,
     cr: Vec<u8>,
 }
@@ -166,46 +168,67 @@ impl<'a> Nv12<'a> {
     }
 }
 
-/// Packed 4:2:2 (YUY2, UYVY, YVYU) split into I422 planes.
-pub(crate) fn packed_422<'a>(
-    frame: &FrameRef<'_>,
+/// Packed 4:2:2 (YUY2, UYVY, YVYU) split strip by strip on the threads that
+/// code the strips, just like [`Nv12`].
+pub(crate) struct Packed422Frame<'a> {
+    src: Plane<'a>,
     order: Packed422,
-    scratch: &'a mut Scratch,
-) -> Yuv<'a> {
-    let (src, row_bytes, height) = frame.plane(0);
+    width: usize,
+    row_bytes: usize,
+    chroma_width: usize,
+    padded_width: usize,
+}
+
+pub(crate) fn packed_422<'a>(frame: &FrameRef<'a>, order: Packed422) -> Packed422Frame<'a> {
+    let (src, row_bytes, _height) = frame.plane(0);
     let width = frame.width() as usize;
     let chroma_width = row_bytes / 4;
     let padded_width = chroma_width * 2;
-    let [luma, cb, cr] = &mut scratch.planes;
-    let luma = sized(luma, padded_width, height);
-    let cb = sized(cb, chroma_width, height);
-    let cr = sized(cr, chroma_width, height);
-
-    let rows = luma
-        .chunks_exact_mut(padded_width)
-        .zip(cb.chunks_exact_mut(chroma_width))
-        .zip(cr.chunks_exact_mut(chroma_width));
-    for (row, ((luma_row, cb_row), cr_row)) in rows.enumerate() {
-        let (pixels, _) = src.row(row, row_bytes).as_chunks::<4>();
-        let (luma_pairs, _) = luma_row.as_chunks_mut::<2>();
-        let dst = luma_pairs
-            .iter_mut()
-            .zip(cb_row.iter_mut())
-            .zip(cr_row.iter_mut());
-        for (px, ((y, cb), cr)) in pixels.iter().zip(dst) {
-            y[0] = px[order.y0];
-            y[1] = px[order.y1];
-            *cb = px[order.u];
-            *cr = px[order.v];
-        }
+    Packed422Frame {
+        src,
+        order,
+        width,
+        row_bytes,
+        chroma_width,
+        padded_width,
     }
-    // An odd width's last Y1 is padding inside the macropixel.
-    replicate_edges(luma, padded_width, width, height);
+}
 
-    Yuv {
-        planes: [luma, cb, cr],
-        strides: [padded_width, chroma_width, chroma_width],
-        subsamp: Subsamp::Sub2x1,
+impl Packed422Frame<'_> {
+    /// I422 planes for the `rows` rows starting at `y`, split into `planes`.
+    pub(crate) fn strip<'c>(&self, y: usize, rows: usize, planes: &'c mut Chroma) -> Yuv<'c> {
+        let padded_width = self.padded_width;
+        let chroma_width = self.chroma_width;
+        let luma = sized(&mut planes.luma, padded_width, rows);
+        let cb = sized(&mut planes.cb, chroma_width, rows);
+        let cr = sized(&mut planes.cr, chroma_width, rows);
+
+        let dst_rows = luma
+            .chunks_exact_mut(padded_width)
+            .zip(cb.chunks_exact_mut(chroma_width))
+            .zip(cr.chunks_exact_mut(chroma_width));
+        for (row, ((luma_row, cb_row), cr_row)) in dst_rows.enumerate() {
+            let (pixels, _) = self.src.row(y + row, self.row_bytes).as_chunks::<4>();
+            let (luma_pairs, _) = luma_row.as_chunks_mut::<2>();
+            let dst = luma_pairs
+                .iter_mut()
+                .zip(cb_row.iter_mut())
+                .zip(cr_row.iter_mut());
+            for (px, ((y_pair, cb_dst), cr_dst)) in pixels.iter().zip(dst) {
+                y_pair[0] = px[self.order.y0];
+                y_pair[1] = px[self.order.y1];
+                *cb_dst = px[self.order.u];
+                *cr_dst = px[self.order.v];
+            }
+        }
+        // An odd width's last Y1 is padding inside the macropixel.
+        replicate_edges(luma, padded_width, self.width, rows);
+
+        Yuv {
+            planes: [luma, cb, cr],
+            strides: [padded_width, chroma_width, chroma_width],
+            subsamp: Subsamp::Sub2x1,
+        }
     }
 }
 
