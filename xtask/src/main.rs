@@ -1176,6 +1176,9 @@ unsafe fn run_smoke(
         use std::time::Duration;
 
         let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        // Let asynchronous teardowns from the preceding smoke step settle so
+        // they do not starve the initial handshake clock ping on small CI VMs.
+        std::thread::sleep(Duration::from_millis(250));
         let sender = Sender::start(
             SenderConfig {
                 id: "smoke-tone".into(),
@@ -1266,9 +1269,9 @@ unsafe fn run_smoke(
                     sender.receivers()
                 ));
             }
-            // The source maps timestamps only after its first clock ping
-            // answer, a moment after it counts as connected.
-            std::thread::sleep(Duration::from_millis(300));
+            // Wait past the second 500 ms clock ping so any handshake RTT
+            // jitter has settled before checking bit-exact audio samples.
+            std::thread::sleep(Duration::from_millis(750));
             let pushed = tone::send(&sender, track - 1);
             std::thread::sleep(Duration::from_millis(500));
             drop(receiver);
@@ -4543,6 +4546,9 @@ unsafe fn run_smoke(
         unsafe { set_ui_handler(inline) };
 
         let discovery = Arc::new(engine::Discovery::new().map_err(|e| e.to_string())?);
+        // Let asynchronous teardowns from the preceding smoke step settle so
+        // they do not starve the initial handshake clock ping on small CI VMs.
+        std::thread::sleep(Duration::from_millis(250));
         let sender = Sender::start(
             SenderConfig {
                 id: "smoke-lineup".into(),
