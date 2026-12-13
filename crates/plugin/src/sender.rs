@@ -559,12 +559,13 @@ where
         format: ReadbackFormat,
         width: u32,
         height: u32,
-    ) -> Option<[ReadbackPlane<'_>; 2]> {
+    ) -> Option<[ReadbackPlane<'_>; 3]> {
         let format = match format {
             ReadbackFormat::Nv12 => PixelFormat::Nv12,
+            ReadbackFormat::I444 => PixelFormat::I444,
             ReadbackFormat::Bgrx => PixelFormat::BgrxJfif,
         };
-        let [(first, first_linesize), (second, second_linesize), ..] =
+        let [(first, first_linesize), (second, second_linesize), (third, third_linesize), ..] =
             self.frame.planes_mut(format, width, height)?;
         Some([
             ReadbackPlane {
@@ -574,6 +575,10 @@ where
             ReadbackPlane {
                 data: second,
                 linesize: second_linesize,
+            },
+            ReadbackPlane {
+                data: third,
+                linesize: third_linesize,
             },
         ])
     }

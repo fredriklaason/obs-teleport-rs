@@ -41,6 +41,9 @@ const CANVASES: &CStr = c"canvases";
 pub const FAST_CAPTURE: &CStr = c"fast-capture";
 /// How long after staging a frame to read it back, in ms.
 pub const FAST_CAPTURE_AFTER: &CStr = c"fast-capture-after-ms";
+/// Send full-chroma I444 (4:4:4) from Faster Frame Capture even when OBS's
+/// global output format is NV12.
+pub const FAST_CAPTURE_FULL_CHROMA: &CStr = c"fast-capture-444";
 const DEFAULT_FAST_CAPTURE_AFTER_MS: i64 = 2;
 /// Route key and output name of the main canvas.
 const PROGRAM: &str = "program";
@@ -94,13 +97,20 @@ struct Route {
     audio: Mutex<Vec<RawAudioTap>>,
 }
 
+/// Configuration for [`MainReadback`] ("Faster Frame Capture").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastCapture {
+    after: Duration,
+    full_chroma: bool,
+}
+
 /// What a route's video capture should be, and the readback if it runs.
 struct Video {
     /// A receiver takes video.
     on: bool,
     codec: Codec,
-    /// Read JPEG's frames from the canvas this long after staging them.
-    fast: Option<Duration>,
+    /// Read JPEG's frames from the canvas with these settings.
+    fast: Option<FastCapture>,
     readback: Option<MainReadback>,
 }
 
@@ -152,7 +162,7 @@ impl Route {
         self: &Arc<Self>,
         config: Option<SenderConfig>,
         encoding: Option<Encoding>,
-        fast: Option<Duration>,
+        fast: Option<FastCapture>,
     ) {
         let codec = config.as_ref().map_or(Codec::Jpeg, |c| c.codec);
         // A new encoder or bitrate needs the output restarted: drop the
@@ -172,6 +182,9 @@ impl Route {
         self.capture_video(|video| {
             if video.codec != codec {
                 video.on = false;
+            }
+            if video.fast != fast {
+                video.readback = None;
             }
             video.codec = codec;
             video.fast = fast;
@@ -218,8 +231,11 @@ impl Route {
         let mut raw = video.on && jpeg && !readback;
         if readback && video.readback.is_none() {
             capture(&self.key, self.raw, &self.raw_capturing, false);
-            let after = video.fast.unwrap_or_default();
-            match self.start_readback(after) {
+            let fast = video.fast.unwrap_or(FastCapture {
+                after: Duration::ZERO,
+                full_chroma: false,
+            });
+            match self.start_readback(fast) {
                 Ok(started) => {
                     obs::log!(
                         Level::Info,
@@ -227,9 +243,10 @@ impl Route {
                         self.key,
                         match started.format() {
                             obs::ReadbackFormat::Nv12 => "NV12 converted on the GPU",
+                            obs::ReadbackFormat::I444 => "I444 (4:4:4) converted on the GPU",
                             obs::ReadbackFormat::Bgrx => "the canvas as BGRX",
                         },
-                        after.as_millis()
+                        fast.after.as_millis()
                     );
                     video.readback = Some(started);
                 }
@@ -252,10 +269,10 @@ impl Route {
         );
     }
 
-    /// Reads OBS's frame back for JPEG as soon as it is drawn: NV12 at the
-    /// output size, converted on the GPU as OBS converts it for its raw
-    /// output (or, failing that, the canvas as BGRX).
-    fn start_readback(self: &Arc<Self>, after: Duration) -> Result<MainReadback, String> {
+    /// Reads OBS's frame back for JPEG as soon as it is drawn: NV12 or I444
+    /// (4:4:4) at the output size, converted on the GPU as OBS converts it for
+    /// its raw output (or, failing that, the canvas as BGRX).
+    fn start_readback(self: &Arc<Self>, fast: FastCapture) -> Result<MainReadback, String> {
         let route = Arc::downgrade(self);
         let fallback_route = Arc::downgrade(self);
         let sink = sender::ReadbackPush::new(
@@ -276,7 +293,7 @@ impl Route {
                 });
             },
         );
-        MainReadback::start(&self.key, after, sink)
+        MainReadback::start(&self.key, fast.after, fast.full_chroma, sink)
     }
 
     /// Stops an active `MainReadback` that became unsupported mid-stream (e.g.
@@ -387,7 +404,10 @@ pub fn apply(settings: DataRef<'_>) {
     let encoding = encoding::encoding(settings);
     let fast = settings.bool(FAST_CAPTURE).then(|| {
         let ms = settings.int(FAST_CAPTURE_AFTER).clamp(0, 16);
-        Duration::from_millis(ms as u64)
+        FastCapture {
+            after: Duration::from_millis(ms as u64),
+            full_chroma: settings.bool(FAST_CAPTURE_FULL_CHROMA),
+        }
     });
 
     let mut wanted: Vec<(String, Option<CanvasHandle>, Option<SenderConfig>)> =
@@ -680,6 +700,7 @@ impl SettingsSource for SettingsDialog {
         settings.set_default_bool(TRACKS[0], true);
         settings.set_default_bool(FAST_CAPTURE, false);
         settings.set_default_int(FAST_CAPTURE_AFTER, DEFAULT_FAST_CAPTURE_AFTER_MS);
+        settings.set_default_bool(FAST_CAPTURE_FULL_CHROMA, false);
     }
 
     fn properties(&self, props: &mut Properties<Self>) {
@@ -744,6 +765,11 @@ impl SettingsSource for SettingsDialog {
                 .add_int(FAST_CAPTURE_AFTER, "Read Back After (ms)", 0, 16, 1)
                 .long_description(
                     "Increase the wait before reading from the GPU if OBS reports rendering lag or the log shows ‘graphics held’ above 1 ms.",
+                );
+            props
+                .add_bool(FAST_CAPTURE_FULL_CHROMA, "Full colour (4:4:4)")
+                .long_description(
+                    "Keep full chroma resolution instead of 4:2:0 for crisp coloured text and UI edges. Uses about 30% more bandwidth (~640 Mbit/s at 1440p60 Q90); recommended on 2.5 GbE.",
                 );
         });
         crate::help_link(props);
