@@ -154,11 +154,7 @@ impl<'a> Nv12<'a> {
         let cr = sized(&mut chroma.cr, width, count);
         let rows = cb.chunks_exact_mut(width).zip(cr.chunks_exact_mut(width));
         for (row, (cb_row, cr_row)) in rows.enumerate() {
-            let (pairs, _) = self.uv.row(first + row, width * 2).as_chunks::<2>();
-            for ((&[u, v], cb), cr) in pairs.iter().zip(cb_row.iter_mut()).zip(cr_row.iter_mut()) {
-                *cb = u;
-                *cr = v;
-            }
+            split_uv_row(self.uv.row(first + row, width * 2), cb_row, cr_row);
         }
         Yuv {
             planes: [&self.luma[y * self.luma_stride..], cb, cr],
@@ -208,18 +204,13 @@ impl Packed422Frame<'_> {
             .zip(cb.chunks_exact_mut(chroma_width))
             .zip(cr.chunks_exact_mut(chroma_width));
         for (row, ((luma_row, cb_row), cr_row)) in dst_rows.enumerate() {
-            let (pixels, _) = self.src.row(y + row, self.row_bytes).as_chunks::<4>();
-            let (luma_pairs, _) = luma_row.as_chunks_mut::<2>();
-            let dst = luma_pairs
-                .iter_mut()
-                .zip(cb_row.iter_mut())
-                .zip(cr_row.iter_mut());
-            for (px, ((y_pair, cb_dst), cr_dst)) in pixels.iter().zip(dst) {
-                y_pair[0] = px[self.order.y0];
-                y_pair[1] = px[self.order.y1];
-                *cb_dst = px[self.order.u];
-                *cr_dst = px[self.order.v];
-            }
+            split_packed422_row(
+                self.src.row(y + row, self.row_bytes),
+                self.order,
+                luma_row,
+                cb_row,
+                cr_row,
+            );
         }
         // An odd width's last Y1 is padding inside the macropixel.
         replicate_edges(luma, padded_width, self.width, rows);
@@ -257,5 +248,192 @@ fn replicate_edges(dst: &mut [u8], stride: usize, width: usize, rows: usize) {
     let total_rows = dst.len() / stride;
     for y in rows..total_rows {
         dst.copy_within((y - 1) * stride..y * stride, y * stride);
+    }
+}
+
+/// Deinterleaves `src` (`width * 2` bytes of `[U, V]` pairs) into `cb` and `cr`.
+fn split_uv_row(src: &[u8], cb: &mut [u8], cr: &mut [u8]) {
+    let width = cb.len().min(cr.len()).min(src.len() / 2);
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld2q_u8, vst1q_u8};
+        while i + 16 <= width {
+            // SAFETY: `i + 16 <= width` guarantees `2 * (i + 16) <= src.len()`
+            // and `i + 16 <= cb.len(), cr.len()`. NEON is baseline on aarch64.
+            unsafe {
+                let uv = vld2q_u8(src.as_ptr().add(i * 2));
+                vst1q_u8(cb.as_mut_ptr().add(i), uv.0);
+                vst1q_u8(cr.as_mut_ptr().add(i), uv.1);
+            }
+            i += 16;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_loadu_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_srli_epi16,
+            _mm_storeu_si128,
+        };
+        // SAFETY: SSE2 is baseline on x86_64; bounds checked by `i + 16 <= width`.
+        unsafe {
+            let mask = _mm_set1_epi16(0x00FF);
+            while i + 16 <= width {
+                let lo = _mm_loadu_si128(src.as_ptr().add(i * 2).cast());
+                let hi = _mm_loadu_si128(src.as_ptr().add(i * 2 + 16).cast());
+                let u = _mm_packus_epi16(_mm_and_si128(lo, mask), _mm_and_si128(hi, mask));
+                let v = _mm_packus_epi16(_mm_srli_epi16(lo, 8), _mm_srli_epi16(hi, 8));
+                _mm_storeu_si128(cb.as_mut_ptr().add(i).cast(), u);
+                _mm_storeu_si128(cr.as_mut_ptr().add(i).cast(), v);
+                i += 16;
+            }
+        }
+    }
+
+    while i < width {
+        cb[i] = src[i * 2];
+        cr[i] = src[i * 2 + 1];
+        i += 1;
+    }
+}
+
+/// Splits one packed 4:2:2 row (`chroma_width * 4` bytes) into planar luma, Cb, Cr.
+fn split_packed422_row(
+    src: &[u8],
+    order: Packed422,
+    luma: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+) {
+    let chroma_width = cb
+        .len()
+        .min(cr.len())
+        .min(luma.len() / 2)
+        .min(src.len() / 4);
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint8x16x2_t, vld4q_u8, vst1q_u8, vst2q_u8};
+        while i + 16 <= chroma_width {
+            // SAFETY: `i + 16 <= chroma_width` guarantees 64 readable bytes in
+            // `src`, 32 writable bytes in `luma`, and 16 each in `cb`/`cr`.
+            unsafe {
+                let lanes = vld4q_u8(src.as_ptr().add(i * 4));
+                let pick = [lanes.0, lanes.1, lanes.2, lanes.3];
+                let y_interleaved = uint8x16x2_t(pick[order.y0], pick[order.y1]);
+                vst2q_u8(luma.as_mut_ptr().add(i * 2), y_interleaved);
+                vst1q_u8(cb.as_mut_ptr().add(i), pick[order.u]);
+                vst1q_u8(cr.as_mut_ptr().add(i), pick[order.v]);
+            }
+            i += 16;
+        }
+    }
+
+    while i < chroma_width {
+        let px = &src[i * 4..i * 4 + 4];
+        luma[i * 2] = px[order.y0];
+        luma[i * 2 + 1] = px[order.y1];
+        cb[i] = px[order.u];
+        cr[i] = px[order.v];
+        i += 1;
+    }
+}
+
+/// Returns `true` if every 4-byte pixel in `row` (`width * 4` bytes) has alpha
+/// (byte 3) equal to 255.
+pub(crate) fn row_is_opaque(row: &[u8]) -> bool {
+    let pixels = row.len() / 4;
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld4q_u8, vminvq_u8};
+        while i + 16 <= pixels {
+            // SAFETY: `i + 16 <= pixels` guarantees 64 readable bytes.
+            let min_alpha = unsafe { vminvq_u8(vld4q_u8(row.as_ptr().add(i * 4)).3) };
+            if min_alpha != 255 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi32,
+        };
+        // SAFETY: SSE2 is baseline on x86_64; bounds checked by `i + 4 <= pixels`.
+        unsafe {
+            let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            while i + 4 <= pixels {
+                let v = _mm_loadu_si128(row.as_ptr().add(i * 4).cast());
+                let eq = _mm_cmpeq_epi8(_mm_and_si128(v, alpha_mask), alpha_mask);
+                if (_mm_movemask_epi8(eq) & 0x8888) != 0x8888 {
+                    return false;
+                }
+                i += 4;
+            }
+        }
+    }
+
+    while i < pixels {
+        if row[i * 4 + 3] != 255 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_split_uv_and_packed422_match_scalar_across_all_tail_widths() {
+        for width in 0..=67usize {
+            let src: Vec<u8> = (0..width * 2).map(|k| ((k * 37 + 11) % 256) as u8).collect();
+            let (mut cb, mut cr) = (vec![0u8; width], vec![0u8; width]);
+            split_uv_row(&src, &mut cb, &mut cr);
+            for i in 0..width {
+                assert_eq!(cb[i], src[i * 2], "uv cb width={width} i={i}");
+                assert_eq!(cr[i], src[i * 2 + 1], "uv cr width={width} i={i}");
+            }
+
+            let src4: Vec<u8> = (0..width * 4).map(|k| ((k * 53 + 7) % 256) as u8).collect();
+            for order in [YUY2, UYVY, YVYU] {
+                let (mut y, mut u, mut v) = (vec![0u8; width * 2], vec![0u8; width], vec![0u8; width]);
+                split_packed422_row(&src4, order, &mut y, &mut u, &mut v);
+                for i in 0..width {
+                    let px = &src4[i * 4..i * 4 + 4];
+                    assert_eq!(y[i * 2], px[order.y0], "422 y0 width={width} i={i}");
+                    assert_eq!(y[i * 2 + 1], px[order.y1], "422 y1 width={width} i={i}");
+                    assert_eq!(u[i], px[order.u], "422 u width={width} i={i}");
+                    assert_eq!(v[i], px[order.v], "422 v width={width} i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_row_is_opaque_detects_single_transparent_pixel_at_any_position() {
+        for pixels in 0..=67usize {
+            let mut row = vec![255u8; pixels * 4];
+            for p in 0..pixels {
+                row[p * 4] = (p % 251) as u8;
+                row[p * 4 + 1] = ((p * 3) % 251) as u8;
+                row[p * 4 + 2] = ((p * 7) % 251) as u8;
+            }
+            assert!(row_is_opaque(&row), "all opaque pixels={pixels}");
+            for p in 0..pixels {
+                row[p * 4 + 3] = 254;
+                assert!(!row_is_opaque(&row), "pixels={pixels} transparent at {p}");
+                row[p * 4 + 3] = 255;
+            }
+        }
     }
 }
