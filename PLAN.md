@@ -98,3 +98,34 @@ Base commit: `2296b0d` (`main`)
   - `slow-receiver`: pass (`22.8 fps | 35.8 / 44.8 ms | CPU 1.6% | 39.7 dB | 234/234 exact`)
   - `hevc-game-1440p60`: pass (`60.4 fps | 11.2 / 12.5 ms | CPU 0.7% | 40.3 dB | 0 missing | 234/234 exact`)
   - `h264-game-1440p60`: pass (`60.4 fps | 11.4 / 15.0 ms | CPU 0.9% | 39.0 dB | 0 missing | 234/234 exact`)
+
+---
+
+## Iteration 2 — 2.5 GbE 1440p60 Upgrades (Bandwidth-Safe)
+
+### Baseline on 2.5 GbE (`--link 2350 --seconds 5 --load 0 --check`)
+- `game-1440p60` Q90: `60.0 fps | latency p50 4.5 / p95 4.7 ms | encode/decode 0.7 / 0.1 ms | 492 Mbit/s | CPU 6.1% | Min PSNR 37.1 dB | audio 234/234 exact (p95 2.9 ms)`
+- `game-1440p60` Q95: `60.0 fps | latency p50 6.4 / p95 6.7 ms | encode/decode 0.8 / 0.2 ms | 749 Mbit/s | CPU 7.7% | Min PSNR 41.0 dB | audio 234/234 exact (p95 4.6 ms)`
+
+### Empirical Pre-Check (1440p60 True RGB PSNR vs Full-Res Ground Truth)
+- `I420 Q90`: `498 Mbit/s (21.2% of 2.5G)` | game `34.00 dB` | card `21.25 dB`
+- `I420 Q95`: `757 Mbit/s (32.2% of 2.5G)` | game `35.48 dB` | card `21.26 dB`
+- `I444 Q85`: `456 Mbit/s (19.4% of 2.5G)` | game `34.24 dB` | card `33.28 dB`
+- `I444 Q90`: `597 Mbit/s (25.4% of 2.5G)` | game `35.85 dB` | card `37.00 dB` (**+15.7 dB on UI/text, beats I420 Q95 on gameplay for 160 Mbit/s less bandwidth!**)
+- `I444 Q95`: `920 Mbit/s (39.2% of 2.5G)` | game `39.35 dB` | card `41.64 dB`
+- Lossless NV12 horizontal-delta entropy floor: `1,405 Mbit/s` (real LZ4 would approach/exceed 2.5 GbE on noisy games while still losing 75% chroma) → **Item 3 (Lossless LZ4) skipped**.
+
+### Iteration 2 Items
+
+- [x] **4.1 Extend `planar.c` screen-tuned encoder to 4:4:4 & 4:2:2 + opt-in Full-Chroma 4:4:4 capture** (`crates/media/src/jpeg/planar.c`, `crates/media/src/jpeg/planar.rs`, `crates/media/src/jpeg.rs`, `crates/obs/src/readback.rs`, `crates/plugin/src/program.rs`)
+  - Extended `planar.c` (`teleport_planar_encode`) to 4:4:4 (`Subsamp::None`) and 4:2:2 (`Subsamp::Sub2x1`) with screen-tuned quantization & `screen_ac` Huffman tables (4:2:0 bit-for-bit unchanged; 1440p60 I444 Q90 hits 36.96 dB gameplay / 39.77 dB UI at 641 Mbit/s = 27% of 2.5 GbE).
+  - Added GPU `ReadbackFormat::I444` conversion using OBS's built-in `Planar_Y`/`Planar_U`/`Planar_V` techniques in `MainReadback` and an opt-in "Full colour (4:4:4)" toggle under Show Advanced (off by default; automatically preserved if OBS's global Color Format is already `I444`).
+- [x] **4.2 Harden `MainReadback` ("Faster Frame Capture") for 1440p60** (`crates/obs/src/readback.rs`, `crates/plugin/src/program.rs`, `crates/plugin/src/sender.rs`, `crates/plugin/src/encoding.rs`)
+  - Preserves OBS's native `I444` output format in `MainReadback` (instead of silently downgrading to NV12), supports dynamic format switches between `Nv12` and `I444` in `stage()`, and fixes `Route::apply` so changing `FAST_CAPTURE_AFTER` or `FAST_CAPTURE_FULL_CHROMA` restarts `MainReadback` cleanly while a receiver is connected.
+- [x] **4.3 Fast lossless strip codec (LZ4)** *(evaluated & skipped)*
+  - Empirical measurement proved NV12 lossless horizontal-delta entropy is already 1,405 Mbit/s on `game-1440p60` (risking 2.5 GbE saturation on grainy games while still suffering 4:2:0 chroma blur), whereas 4:4:4 JPEG Q90 achieves higher true RGB PSNR (+15.7 dB on UI/text) at 597 Mbit/s (25% of 2.5 GbE).
+- [ ] **4.4 >1 Gbps burst stability & CPU efficiency** (`crates/engine/src/sender.rs`, `crates/engine/src/receiver.rs`, `crates/engine/src/util.rs`, `crates/proto/src/frame.rs`, `crates/media/src/convert.rs`, `crates/media/src/jpeg.rs`)
+  - **4.4a** Explicit TCP `SO_SNDBUF` / `SO_RCVBUF` floor (4 MiB, never shrinking larger OS defaults) via `socket2` to prevent high-bitrate burst micro-stalls on Windows/macOS.
+  - **4.4b** `VideoPart` buffer pooling (`Vec<u8>` reuse) in receiver read/decode path to cut ~3,000–3,840 heap allocations/sec at 1440p60.
+  - **4.4c** SIMD (NEON on aarch64, SSE2/SSSE3 on x86_64) NV12 UV deinterleave, packed 4:2:2 split, and BGRA/RGBA opacity scan in `crates/media/src/convert.rs` and `crates/media/src/jpeg.rs`.
+  - **4.4d** Evaluate `Pacer` (`pick_delay`) on 2.5 GbE and tighten only if safe without hurting jitter resilience.

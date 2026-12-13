@@ -50,16 +50,29 @@ pub enum ReadbackFormat {
     /// luma plane, `width` bytes a row, and an interleaved chroma plane of
     /// half the height, also `width` bytes a row. Width and height are even.
     Nv12,
+    /// Full-chroma I444 (4:4:4) at OBS's output size, converted on the GPU
+    /// with OBS's `Planar_Y`/`Planar_U`/`Planar_V` techniques: three `GS_R8`
+    /// planes of `width` bytes a row and `height` rows each.
+    I444,
 }
 
 impl ReadbackFormat {
     /// Each plane's bytes per row and rows for a `width`×`height` frame; a
     /// plane the format does not have is `(0, 0)`.
-    fn planes(self, width: u32, height: u32) -> [(usize, usize); 2] {
+    pub(crate) fn planes(self, width: u32, height: u32) -> [(usize, usize); 3] {
         let (w, h) = (width as usize, height as usize);
         match self {
-            ReadbackFormat::Bgrx => [(w * 4, h), (0, 0)],
-            ReadbackFormat::Nv12 => [(w, h), (w, h / 2)],
+            ReadbackFormat::Bgrx => [(w * 4, h), (0, 0), (0, 0)],
+            ReadbackFormat::Nv12 => [(w, h), (w, h / 2), (0, 0)],
+            ReadbackFormat::I444 => [(w, h), (w, h), (w, h)],
+        }
+    }
+
+    fn plane_count(self) -> usize {
+        match self {
+            ReadbackFormat::Bgrx => 1,
+            ReadbackFormat::Nv12 => 2,
+            ReadbackFormat::I444 => 3,
         }
     }
 
@@ -67,6 +80,7 @@ impl ReadbackFormat {
         match self {
             ReadbackFormat::Bgrx => "BGRX",
             ReadbackFormat::Nv12 => "NV12",
+            ReadbackFormat::I444 => "I444",
         }
     }
 }
@@ -102,7 +116,7 @@ pub trait ReadbackSink: Send + 'static {
         format: ReadbackFormat,
         width: u32,
         height: u32,
-    ) -> Option<[ReadbackPlane<'_>; 2]>;
+    ) -> Option<[ReadbackPlane<'_>; 3]>;
 
     /// The buffer last handed out holds the frame rendered for `timestamp`,
     /// as a raw output would stamp it, in `color`: OBS's output colour for
@@ -123,16 +137,25 @@ fn jfif_color() -> Option<ColorParams> {
 }
 
 /// OBS's `format_conversion.effect`, loaded once for this readback, with the
-/// techniques and parameters its NV12 conversion uses.
+/// techniques and parameters its NV12 and I444 conversions use.
 struct Converter {
     effect: *mut sys::gs_effect_t,
-    y: *mut sys::gs_technique_t,
-    uv: *mut sys::gs_technique_t,
+    nv12_y: *mut sys::gs_technique_t,
+    nv12_uv: *mut sys::gs_technique_t,
+    planar_y: *mut sys::gs_technique_t,
+    planar_u: *mut sys::gs_technique_t,
+    planar_v: *mut sys::gs_technique_t,
     image: *mut sys::gs_eparam_t,
     color_vec0: *mut sys::gs_eparam_t,
     color_vec1: *mut sys::gs_eparam_t,
     color_vec2: *mut sys::gs_eparam_t,
     width_i: *mut sys::gs_eparam_t,
+}
+
+impl Converter {
+    fn supports_i444(&self) -> bool {
+        !self.planar_y.is_null() && !self.planar_u.is_null() && !self.planar_v.is_null()
+    }
 }
 
 // SAFETY: the pointers are only dereferenced by libobs, under the graphics
@@ -228,26 +251,30 @@ impl Converter {
                 ));
             }
             let param = |name: &CStr| sys::gs_effect_get_param_by_name(effect, name.as_ptr());
+            let tech = |name: &CStr| sys::gs_effect_get_technique(effect, name.as_ptr());
             let converter = Converter {
                 effect,
-                y: sys::gs_effect_get_technique(effect, c"NV12_Y".as_ptr()),
-                uv: sys::gs_effect_get_technique(effect, c"NV12_UV".as_ptr()),
+                nv12_y: tech(c"NV12_Y"),
+                nv12_uv: tech(c"NV12_UV"),
+                planar_y: tech(c"Planar_Y"),
+                planar_u: tech(c"Planar_U"),
+                planar_v: tech(c"Planar_V"),
                 image: param(c"image"),
                 color_vec0: param(c"color_vec0"),
                 color_vec1: param(c"color_vec1"),
                 color_vec2: param(c"color_vec2"),
                 width_i: param(c"width_i"),
             };
-            let all = [
-                converter.y.cast::<c_void>(),
-                converter.uv.cast(),
+            let required = [
+                converter.nv12_y.cast::<c_void>(),
+                converter.nv12_uv.cast(),
                 converter.image.cast(),
                 converter.color_vec0.cast(),
                 converter.color_vec1.cast(),
                 converter.color_vec2.cast(),
                 converter.width_i.cast(),
             ];
-            if all.iter().any(|p| p.is_null()) {
+            if required.iter().any(|p| p.is_null()) {
                 sys::gs_effect_destroy(effect);
                 return Err(
                     "OBS's format_conversion.effect has no NV12_Y and NV12_UV techniques".into(),
@@ -258,27 +285,46 @@ impl Converter {
     }
 }
 
-/// The textures one output size is converted through. Created and used
-/// only in the rendered callback, destroyed under the graphics context.
+/// The textures one output size and format is converted through. Created and
+/// used only in the rendered callback, destroyed under the graphics context.
 struct Targets {
+    format: ReadbackFormat,
     canvas: (u32, u32),
     out: (u32, u32),
     /// The canvas scaled to the output size; null when it is not scaled.
     scaled: *mut sys::gs_texture_t,
-    y: *mut sys::gs_texture_t,
-    uv: *mut sys::gs_texture_t,
+    /// Plane render targets: `[y, uv, null]` for NV12, `[y, u, v]` for I444.
+    planes: [*mut sys::gs_texture_t; 3],
 }
 
 impl Targets {
     /// # Safety
     /// The graphics context is entered.
-    unsafe fn create(canvas: (u32, u32), out: (u32, u32)) -> Option<Targets> {
+    unsafe fn create(
+        format: ReadbackFormat,
+        canvas: (u32, u32),
+        out: (u32, u32),
+    ) -> Option<Targets> {
         // SAFETY: the caller's contract; no initial data is passed.
         unsafe {
-            let texture = |(w, h): (u32, u32), format| {
-                sys::gs_texture_create(w, h, format, 1, std::ptr::null_mut(), GS_RENDER_TARGET)
+            let texture = |(w, h): (u32, u32), gs_fmt| {
+                sys::gs_texture_create(w, h, gs_fmt, 1, std::ptr::null_mut(), GS_RENDER_TARGET)
+            };
+            let planes = match format {
+                ReadbackFormat::Nv12 => [
+                    texture(out, sys::GS_R8),
+                    texture((out.0 / 2, out.1 / 2), sys::GS_R8G8),
+                    std::ptr::null_mut(),
+                ],
+                ReadbackFormat::I444 => [
+                    texture(out, sys::GS_R8),
+                    texture(out, sys::GS_R8),
+                    texture(out, sys::GS_R8),
+                ],
+                ReadbackFormat::Bgrx => return None,
             };
             let targets = Targets {
+                format,
                 canvas,
                 out,
                 scaled: if canvas == out {
@@ -286,13 +332,10 @@ impl Targets {
                 } else {
                     texture(out, sys::GS_BGRA)
                 },
-                y: texture(out, sys::GS_R8),
-                uv: texture((out.0 / 2, out.1 / 2), sys::GS_R8G8),
+                planes,
             };
-            if targets.y.is_null()
-                || targets.uv.is_null()
-                || (canvas != out && targets.scaled.is_null())
-            {
+            let missing_plane = planes[..format.plane_count()].iter().any(|p| p.is_null());
+            if missing_plane || (canvas != out && targets.scaled.is_null()) {
                 targets.destroy();
                 return None;
             }
@@ -303,7 +346,12 @@ impl Targets {
     /// # Safety
     /// The graphics context is entered and nothing uses these any more.
     unsafe fn destroy(self) {
-        for texture in [self.scaled, self.y, self.uv] {
+        for texture in [
+            self.scaled,
+            self.planes[0],
+            self.planes[1],
+            self.planes[2],
+        ] {
             if !texture.is_null() {
                 // SAFETY: the caller's contract.
                 unsafe { sys::gs_texture_destroy(texture) };
@@ -317,6 +365,7 @@ impl Targets {
 struct OutputColor {
     space: sys::video_colorspace,
     range: sys::video_range_type,
+    format: ReadbackFormat,
     /// What the frames are stamped with: the YUV → RGB parameters.
     params: ColorParams,
     /// The conversion's `color_vec0..2`: rows of the RGB → YUV matrix, as
@@ -325,8 +374,16 @@ struct OutputColor {
 }
 
 impl OutputColor {
-    fn new(space: sys::video_colorspace, range: sys::video_range_type) -> Option<OutputColor> {
-        let params = ColorParams::for_format(space, range, VideoFormat::Nv12)?;
+    fn new(
+        space: sys::video_colorspace,
+        range: sys::video_range_type,
+        format: ReadbackFormat,
+    ) -> Option<OutputColor> {
+        let video_format = match format {
+            ReadbackFormat::I444 => VideoFormat::I444,
+            _ => VideoFormat::Nv12,
+        };
+        let params = ColorParams::for_format(space, range, video_format)?;
         let row = |i: usize| -> sys::vec4 {
             sys::vec4 {
                 __bindgen_anon_1: sys::vec4__bindgen_ty_1 {
@@ -351,6 +408,7 @@ impl OutputColor {
         Some(OutputColor {
             space,
             range,
+            format,
             params,
             vecs: [floats(&inverse.x), floats(&inverse.y), floats(&inverse.z)],
         })
@@ -545,18 +603,34 @@ unsafe fn convert(
         }
 
         sys::gs_enable_blending(false);
-        sys::gs_effect_set_texture(converter.image, source);
-        sys::gs_effect_set_vec4(converter.color_vec0, &vec4(color.vecs[0]));
-        convert_plane(converter.y, targets.y, targets.out);
-        sys::gs_effect_set_texture(converter.image, source);
-        sys::gs_effect_set_vec4(converter.color_vec1, &vec4(color.vecs[1]));
-        sys::gs_effect_set_vec4(converter.color_vec2, &vec4(color.vecs[2]));
-        sys::gs_effect_set_float(converter.width_i, 1.0 / targets.out.0 as f32);
-        convert_plane(
-            converter.uv,
-            targets.uv,
-            (targets.out.0 / 2, targets.out.1 / 2),
-        );
+        match targets.format {
+            ReadbackFormat::I444 => {
+                sys::gs_effect_set_texture(converter.image, source);
+                sys::gs_effect_set_vec4(converter.color_vec0, &vec4(color.vecs[0]));
+                convert_plane(converter.planar_y, targets.planes[0], targets.out);
+                sys::gs_effect_set_texture(converter.image, source);
+                sys::gs_effect_set_vec4(converter.color_vec1, &vec4(color.vecs[1]));
+                convert_plane(converter.planar_u, targets.planes[1], targets.out);
+                sys::gs_effect_set_texture(converter.image, source);
+                sys::gs_effect_set_vec4(converter.color_vec2, &vec4(color.vecs[2]));
+                convert_plane(converter.planar_v, targets.planes[2], targets.out);
+            }
+            ReadbackFormat::Nv12 => {
+                sys::gs_effect_set_texture(converter.image, source);
+                sys::gs_effect_set_vec4(converter.color_vec0, &vec4(color.vecs[0]));
+                convert_plane(converter.nv12_y, targets.planes[0], targets.out);
+                sys::gs_effect_set_texture(converter.image, source);
+                sys::gs_effect_set_vec4(converter.color_vec1, &vec4(color.vecs[1]));
+                sys::gs_effect_set_vec4(converter.color_vec2, &vec4(color.vecs[2]));
+                sys::gs_effect_set_float(converter.width_i, 1.0 / targets.out.0 as f32);
+                convert_plane(
+                    converter.nv12_uv,
+                    targets.planes[1],
+                    (targets.out.0 / 2, targets.out.1 / 2),
+                );
+            }
+            ReadbackFormat::Bgrx => {}
+        }
 
         sys::gs_set_render_target_with_color_space(target, zstencil, space);
         sys::gs_blend_state_pop();
@@ -567,11 +641,11 @@ unsafe fn convert(
     }
 }
 
-/// A set of stage surfaces for one frame, one per plane (the second null
-/// for BGRX). Created, staged and destroyed under the graphics context;
-/// mapped by the mapper thread under it too.
+/// A set of stage surfaces for one frame, one per plane (unused slots null).
+/// Created, staged and destroyed under the graphics context; mapped by the
+/// mapper thread under it too.
 struct Surface {
-    planes: [*mut sys::gs_stagesurf_t; 2],
+    planes: [*mut sys::gs_stagesurf_t; 3],
     busy: bool,
 }
 
@@ -585,17 +659,24 @@ impl Surface {
                 ReadbackFormat::Bgrx => [
                     sys::gs_stagesurface_create(w, h, sys::GS_BGRA),
                     std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 ],
                 ReadbackFormat::Nv12 => [
                     sys::gs_stagesurface_create(w, h, sys::GS_R8),
                     sys::gs_stagesurface_create(w / 2, h / 2, sys::GS_R8G8),
+                    std::ptr::null_mut(),
+                ],
+                ReadbackFormat::I444 => [
+                    sys::gs_stagesurface_create(w, h, sys::GS_R8),
+                    sys::gs_stagesurface_create(w, h, sys::GS_R8),
+                    sys::gs_stagesurface_create(w, h, sys::GS_R8),
                 ],
             };
             let surface = Surface {
                 planes,
                 busy: false,
             };
-            if planes[0].is_null() || (format == ReadbackFormat::Nv12 && planes[1].is_null()) {
+            if planes[..format.plane_count()].iter().any(|p| p.is_null()) {
                 surface.destroy();
                 return None;
             }
@@ -618,7 +699,7 @@ impl Surface {
 
 /// One staged frame waiting to be mapped.
 struct Job {
-    planes: [*mut sys::gs_stagesurf_t; 2],
+    planes: [*mut sys::gs_stagesurf_t; 3],
     format: ReadbackFormat,
     size: (u32, u32),
     color: ColorParams,
@@ -726,6 +807,9 @@ struct Shared {
     wake: Condvar,
     /// BGRX frames' stamp.
     jfif: ColorParams,
+    /// Request full-chroma I444 (4:4:4) conversion on the GPU even when OBS's
+    /// global output format is NV12.
+    full_chroma: bool,
 }
 
 impl Shared {
@@ -748,13 +832,15 @@ impl MainReadback {
     /// the copy; waiting a little lets it finish first. `name` labels the
     /// timing lines it logs every minute.
     ///
-    /// Reads NV12 at the output size if OBS's conversion effect loads, the
-    /// canvas as BGRX otherwise; fails, saying why, if neither can work
-    /// now: the canvas not 8-bit, an odd output size, or BGRX with the
-    /// output scaled.
+    /// Reads NV12 (or full-chroma I444 when `full_chroma` is set or OBS's own
+    /// output format is I444) at the output size if OBS's conversion effect
+    /// loads, the canvas as BGRX otherwise; fails, saying why, if neither can
+    /// work now: the canvas not 8-bit, an odd output size for NV12, or BGRX
+    /// with the output scaled.
     pub fn start(
         name: &str,
         map_after: Duration,
+        full_chroma: bool,
         mut sink: impl ReadbackSink,
     ) -> Result<Self, String> {
         let jfif = jfif_color().ok_or("no JFIF colour parameters")?;
@@ -784,16 +870,30 @@ impl MainReadback {
             (canvas?, converter)
         };
         let out = (info.output_width, info.output_height);
-        let converter = match converter {
+        let want_i444 = full_chroma || info.output_format == sys::VIDEO_FORMAT_I444;
+        let (converter, format) = match converter {
             Some(Ok(converter)) => {
-                if out.0 % 2 != 0 || out.1 % 2 != 0 {
+                let format = if want_i444 && converter.supports_i444() {
+                    ReadbackFormat::I444
+                } else {
+                    if want_i444 {
+                        log(
+                            Level::Warning,
+                            &format!(
+                                "{name}: OBS's format_conversion.effect lacks Planar_Y/U/V; using NV12"
+                            ),
+                        );
+                    }
+                    ReadbackFormat::Nv12
+                };
+                if format == ReadbackFormat::Nv12 && (out.0 % 2 != 0 || out.1 % 2 != 0) {
                     keep_converter(converter);
                     return Err(format!(
                         "the output size {}x{} is odd; NV12 needs an even width and height",
                         out.0, out.1
                     ));
                 }
-                Some(converter)
+                (Some(converter), format)
             }
             Some(Err(why)) if canvas != out => {
                 return Err(format!(
@@ -806,14 +906,9 @@ impl MainReadback {
                     Level::Warning,
                     &format!("{name}: faster frame capture reads the canvas as BGRX: {why}"),
                 );
-                None
+                (None, ReadbackFormat::Bgrx)
             }
-            None => None,
-        };
-        let format = if converter.is_some() {
-            ReadbackFormat::Nv12
-        } else {
-            ReadbackFormat::Bgrx
+            None => (None, ReadbackFormat::Bgrx),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -822,6 +917,7 @@ impl MainReadback {
             }),
             wake: Condvar::new(),
             jfif,
+            full_chroma,
         });
         let map_after = u64::try_from(map_after.as_nanos()).unwrap_or(u64::MAX);
         let mapper = {
@@ -965,21 +1061,31 @@ unsafe fn stage(shared: &Shared) {
             state.samples.unsupported += 1;
             return;
         }
-        let (format, size, color) = if state.converter.is_some() {
+        let (format, size, color) = if let Some(converter) = state.converter.as_ref() {
             let out = (info.output_width, info.output_height);
-            if out.0 % 2 != 0 || out.1 % 2 != 0 || out.0 == 0 || out.1 == 0 {
+            let want_i444 =
+                (shared.full_chroma || info.output_format == sys::VIDEO_FORMAT_I444)
+                    && converter.supports_i444();
+            let format = if want_i444 {
+                ReadbackFormat::I444
+            } else {
+                ReadbackFormat::Nv12
+            };
+            if out.0 == 0
+                || out.1 == 0
+                || (format == ReadbackFormat::Nv12 && (out.0 % 2 != 0 || out.1 % 2 != 0))
+            {
                 state.samples.unsupported += 1;
                 state.unsupported_reason = Some("the output size is odd; NV12 needs even dimensions");
                 drop(state);
                 shared.wake.notify_one();
                 return;
             }
-            let fresh = state
-                .color
-                .as_ref()
-                .is_some_and(|c| c.space == info.colorspace && c.range == info.range);
+            let fresh = state.color.as_ref().is_some_and(|c| {
+                c.space == info.colorspace && c.range == info.range && c.format == format
+            });
             if !fresh {
-                state.color = OutputColor::new(info.colorspace, info.range);
+                state.color = OutputColor::new(info.colorspace, info.range, format);
             }
             let Some(color) = state.color else {
                 state.samples.unsupported += 1;
@@ -988,18 +1094,18 @@ unsafe fn stage(shared: &Shared) {
             if state
                 .targets
                 .as_ref()
-                .is_none_or(|t| t.canvas != canvas || t.out != out)
+                .is_none_or(|t| t.format != format || t.canvas != canvas || t.out != out)
             {
                 if let Some(old) = state.targets.take() {
                     old.destroy();
                 }
-                state.targets = Targets::create(canvas, out);
+                state.targets = Targets::create(format, canvas, out);
             }
             if state.targets.is_none() {
                 state.samples.unsupported += 1;
                 return;
             }
-            (ReadbackFormat::Nv12, out, color.params)
+            (format, out, color.params)
         } else {
             let out = (info.output_width, info.output_height);
             if canvas != out {
@@ -1056,8 +1162,9 @@ unsafe fn stage(shared: &Shared) {
                     info.scale_type,
                     scale_cache,
                 );
-                sys::gs_stage_texture(planes[0], targets.y);
-                sys::gs_stage_texture(planes[1], targets.uv);
+                for p in 0..targets.format.plane_count() {
+                    sys::gs_stage_texture(planes[p], targets.planes[p]);
+                }
             }
             _ => sys::gs_stage_texture(planes[0], texture),
         }
@@ -1313,11 +1420,17 @@ impl Report {
         };
         let seconds = now.saturating_sub(self.since) as f64 / 1e9;
         let what = match shape.format {
-            Some(ReadbackFormat::Nv12) if shape.canvas != shape.out => format!(
-                "NV12 from the GPU, scaled from {}x{}",
-                shape.canvas.0, shape.canvas.1
-            ),
-            Some(ReadbackFormat::Nv12) => "NV12 from the GPU".to_owned(),
+            Some(fmt @ (ReadbackFormat::Nv12 | ReadbackFormat::I444)) if shape.canvas != shape.out => {
+                format!(
+                    "{} from the GPU, scaled from {}x{}",
+                    fmt.name(),
+                    shape.canvas.0,
+                    shape.canvas.1
+                )
+            }
+            Some(fmt @ (ReadbackFormat::Nv12 | ReadbackFormat::I444)) => {
+                format!("{} from the GPU", fmt.name())
+            }
             Some(format @ ReadbackFormat::Bgrx) => format.name().to_owned(),
             None => "none".to_owned(),
         };
@@ -1372,6 +1485,7 @@ mod tests {
             // Opaque identifiers used only for equality, never dereferenced.
             let planes = [
                 std::ptr::without_provenance_mut(tick as usize),
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
             ];
             let surface = Surface { planes, busy: true };
@@ -1432,5 +1546,24 @@ mod tests {
             wait.record(5 * ms);
         }
         assert_eq!(wait.wait_ns(), 8 * ms);
+    }
+
+    #[test]
+    fn readback_format_planes_match_bgrx_nv12_and_i444_layouts() {
+        assert_eq!(
+            ReadbackFormat::Bgrx.planes(2560, 1440),
+            [(2560 * 4, 1440), (0, 0), (0, 0)]
+        );
+        assert_eq!(
+            ReadbackFormat::Nv12.planes(2560, 1440),
+            [(2560, 1440), (2560, 720), (0, 0)]
+        );
+        assert_eq!(
+            ReadbackFormat::I444.planes(2560, 1440),
+            [(2560, 1440), (2560, 1440), (2560, 1440)]
+        );
+        assert_eq!(ReadbackFormat::Bgrx.plane_count(), 1);
+        assert_eq!(ReadbackFormat::Nv12.plane_count(), 2);
+        assert_eq!(ReadbackFormat::I444.plane_count(), 3);
     }
 }

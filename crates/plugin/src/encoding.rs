@@ -133,6 +133,10 @@ pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>
             crate::program::FAST_CAPTURE_AFTER,
             !encoded && settings.bool(crate::program::FAST_CAPTURE),
         ),
+        (
+            crate::program::FAST_CAPTURE_FULL_CHROMA,
+            !encoded && settings.bool(crate::program::FAST_CAPTURE),
+        ),
     ] {
         if let Some(property) = props.get(name) {
             property.set_visible(visible);
