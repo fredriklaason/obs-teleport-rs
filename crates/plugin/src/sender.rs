@@ -511,27 +511,31 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
 /// the GPU, or the canvas as packed BGRX) straight into `frame`, which the
 /// sender then takes without copying it again, stamped with the colour the
 /// readback reports.
-pub struct ReadbackPush<F> {
+pub struct ReadbackPush<F, U> {
     frame: OwnedFrame,
     /// Runs its argument with the sender, if one runs.
     with_sender: F,
+    on_unsupported: U,
 }
 
-impl<F> ReadbackPush<F>
+impl<F, U> ReadbackPush<F, U>
 where
     F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
+    U: FnMut(&str) + Send + 'static,
 {
-    pub fn new(with_sender: F) -> Self {
+    pub fn new(with_sender: F, on_unsupported: U) -> Self {
         ReadbackPush {
             frame: OwnedFrame::new(),
             with_sender,
+            on_unsupported,
         }
     }
 }
 
-impl<F> obs::ReadbackSink for ReadbackPush<F>
+impl<F, U> obs::ReadbackSink for ReadbackPush<F, U>
 where
     F: FnMut(&mut dyn FnMut(&Sender)) + Send + 'static,
+    U: FnMut(&str) + Send + 'static,
 {
     fn buffer(
         &mut self,
@@ -558,9 +562,13 @@ where
     }
 
     fn filled(&mut self, timestamp: u64, color: &ColorParams) {
-        let ReadbackPush { frame, with_sender } = self;
+        let ReadbackPush { frame, with_sender, .. } = self;
         let color = bridge::color_info(color);
         with_sender(&mut |sender| sender.push_owned_video(frame, timestamp, &color));
+    }
+
+    fn unsupported(&mut self, reason: &str) {
+        (self.on_unsupported)(reason);
     }
 }
 

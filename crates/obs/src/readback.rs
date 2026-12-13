@@ -109,6 +109,11 @@ pub trait ReadbackSink: Send + 'static {
     /// NV12, JFIF's matrix (BT.601, full range) for BGRX, which the JPEG
     /// encoder converts with.
     fn filled(&mut self, timestamp: u64, color: &ColorParams);
+
+    /// Called once from the mapper thread if OBS's canvas or output becomes
+    /// unsupported mid-stream (e.g. switching to 10-bit/HDR or odd dimensions).
+    /// Must not drop the [`MainReadback`] synchronously on this thread.
+    fn unsupported(&mut self, _reason: &str) {}
 }
 
 /// The colour of BGRX frames coded as JFIF JPEGs (BT.601, full range): the
@@ -172,6 +177,24 @@ fn keep_converter(converter: Converter) {
         sys::obs_enter_graphics();
         sys::gs_effect_destroy(converter.effect);
         sys::obs_leave_graphics();
+    }
+}
+
+/// Releases the process-wide cached conversion effect. Call while OBS's
+/// graphics context is still alive (e.g. on `FrontendEvent::Exit`) after all
+/// [`MainReadback`] instances have been dropped.
+pub fn release_readback_cache() {
+    let kept = CONVERTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(converter) = kept {
+        // SAFETY: no readback uses this effect; called while graphics is alive.
+        unsafe {
+            sys::obs_enter_graphics();
+            sys::gs_effect_destroy(converter.effect);
+            sys::obs_leave_graphics();
+        }
     }
 }
 
@@ -614,6 +637,8 @@ struct State {
     pending: VecDeque<Job>,
     samples: Samples,
     shape: Shape,
+    unsupported_reason: Option<&'static str>,
+    notified_unsupported: bool,
     stop: bool,
 }
 
@@ -888,6 +913,11 @@ unsafe fn stage(shared: &Shared) {
         });
         if sys::gs_texture_get_color_format(texture) != sys::GS_BGRA {
             state.samples.unsupported += 1;
+            state.unsupported_reason = Some(
+                "the canvas is no longer 8-bit (OBS uses 16-bit floats for HDR and 10-bit colour formats)",
+            );
+            drop(state);
+            shared.wake.notify_one();
             return;
         }
         let canvas = (
@@ -905,6 +935,9 @@ unsafe fn stage(shared: &Shared) {
             let out = (info.output_width, info.output_height);
             if out.0 % 2 != 0 || out.1 % 2 != 0 || out.0 == 0 || out.1 == 0 {
                 state.samples.unsupported += 1;
+                state.unsupported_reason = Some("the output size is odd; NV12 needs even dimensions");
+                drop(state);
+                shared.wake.notify_one();
                 return;
             }
             let fresh = state
@@ -934,6 +967,15 @@ unsafe fn stage(shared: &Shared) {
             }
             (ReadbackFormat::Nv12, out, color.params)
         } else {
+            let out = (info.output_width, info.output_height);
+            if canvas != out {
+                state.samples.unsupported += 1;
+                state.unsupported_reason =
+                    Some("the canvas is scaled while BGRX readback requires unscaled output");
+                drop(state);
+                shared.wake.notify_one();
+                return;
+            }
             (ReadbackFormat::Bgrx, canvas, shared.jfif)
         };
         if state.surfaces_for != Some((format, size)) || state.surfaces.is_empty() {
@@ -1004,6 +1046,15 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
                     drop(state);
                     report.log(name, shared, true);
                     return;
+                }
+                if let Some(reason) = state.unsupported_reason
+                    && !state.notified_unsupported
+                {
+                    state.notified_unsupported = true;
+                    drop(state);
+                    sink.unsupported(reason);
+                    state = shared.lock();
+                    continue;
                 }
                 let wait = match state.next_due(crate::os_gettime_ns(), map_after) {
                     Ok(Some(job)) => break Some(job),

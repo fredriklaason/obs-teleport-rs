@@ -58,7 +58,12 @@ struct CanvasWatch {
 impl CanvasWatch {
     fn new() -> CanvasWatch {
         let lifecycle = Arc::new(Lifecycle::new());
-        let signals = [c"canvas_create", c"canvas_remove", c"canvas_video_reset"]
+        let signals = [
+            c"canvas_create",
+            c"canvas_remove",
+            c"canvas_video_reset",
+            c"video_reset",
+        ]
             .into_iter()
             .filter_map(|signal| {
                 let lifecycle = lifecycle.clone();
@@ -258,6 +263,7 @@ fn on_frontend_event(event: FrontendEvent) {
                 // Joins a running re-apply before the routes go.
                 drop(ui.canvases.take());
                 program::shutdown();
+                obs::release_readback_cache();
                 let saved = obs::module_config_path(CONFIG_FILE)
                     .is_some_and(|path| ui.settings.source().settings().save_json_file(&path));
                 if !saved {
