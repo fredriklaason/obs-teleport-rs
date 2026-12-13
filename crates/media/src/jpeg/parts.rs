@@ -12,11 +12,15 @@ use std::time::{Duration, Instant};
 /// was not decoded ([`Error::Abandoned`] when it was given up).
 pub type Done = Box<dyn FnOnce(OwnedFrame, Result<Duration, Error>) + Send>;
 
+type Recycler = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
 /// Starts frames that arrive in parts (see [`Encoder::encode_parts`]).
 /// Keep one per receiving connection; its handle is reused.
 pub struct PartDecoder {
     /// Reads and checks headers.
     decompressor: Decompressor,
+    /// Optional callback that receives finished part buffers for reuse.
+    recycle: Option<Recycler>,
 }
 
 impl fmt::Debug for PartDecoder {
@@ -29,7 +33,25 @@ impl PartDecoder {
     pub fn new() -> Result<PartDecoder, Error> {
         Ok(PartDecoder {
             decompressor: Decompressor::new()?,
+            recycle: None,
         })
+    }
+
+    /// Like [`new`](Self::new), returning finished strip buffers to `recycle`
+    /// so callers can pool `Vec<u8>` allocations across frames.
+    pub fn with_recycler(
+        recycle: impl Fn(Vec<u8>) + Send + Sync + 'static,
+    ) -> Result<PartDecoder, Error> {
+        Ok(PartDecoder {
+            decompressor: Decompressor::new()?,
+            recycle: Some(Arc::new(recycle)),
+        })
+    }
+
+    fn recycle_buf(&self, buf: Vec<u8>) {
+        if let Some(recycle) = &self.recycle {
+            recycle(buf);
+        }
     }
 
     /// Starts decoding a frame into `frame` from its first part, checking
@@ -52,6 +74,7 @@ impl PartDecoder {
                 if let Ok(fresh) = Decompressor::new() {
                     self.decompressor = fresh;
                 }
+                self.recycle_buf(part);
                 done(frame, Err(e.into()));
                 return None;
             }
@@ -59,6 +82,7 @@ impl PartDecoder {
         let Some(head) =
             strips::Head::read(&part).filter(|head| head.data(&part, 0, last).is_some())
         else {
+            self.recycle_buf(part);
             done(frame, Err(Error::BadPart));
             return None;
         };
@@ -68,6 +92,7 @@ impl PartDecoder {
             first: part,
             frame: Mutex::new(Some(frame)),
             cancelled: AtomicBool::new(false),
+            recycle: self.recycle.clone(),
             state: Mutex::new(State {
                 done: Some(Box::new(done)),
                 error: None,
@@ -130,6 +155,9 @@ impl PartedFrame {
     /// the frame up and returns [`Error::BadPart`].
     pub fn add(&mut self, index: u16, last: bool, part: Vec<u8>) -> Result<(), Error> {
         if usize::from(index) != self.next || self.next == 0 {
+            if let Some(recycle) = &self.inner.recycle {
+                recycle(part);
+            }
             self.give_up();
             return Err(Error::BadPart);
         }
@@ -158,6 +186,9 @@ impl PartedFrame {
             .then(|| self.targets.get_mut(k).and_then(Option::take))
             .flatten();
         let (Some(target), Some(range)) = (target, range) else {
+            if let (Some(part), Some(recycle)) = (part, &self.inner.recycle) {
+                recycle(part);
+            }
             self.give_up();
             return Err(Error::BadPart);
         };
@@ -224,7 +255,19 @@ struct Inner {
     remaining: AtomicUsize,
     /// Skip what is left: set with `state` locked.
     cancelled: AtomicBool,
+    recycle: Option<Recycler>,
     state: Mutex<State>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(recycle) = self.recycle.take() {
+            let first = std::mem::take(&mut self.first);
+            if !first.is_empty() {
+                recycle(first);
+            }
+        }
+    }
 }
 
 struct State {
@@ -303,6 +346,9 @@ impl Task {
             target,
         } = self;
         if frame.cancelled.load(Ordering::Relaxed) {
+            if let (Some(part), Some(recycle)) = (part, &frame.recycle) {
+                recycle(part);
+            }
             return Ok(());
         }
         let result = match lane {
@@ -315,6 +361,9 @@ impl Task {
             }
             None => Err(Error::Codec("no decoder".into())),
         };
+        if let (Some(part), Some(recycle)) = (part, &frame.recycle) {
+            recycle(part);
+        }
         if result.is_err() {
             // A failed decode can leave a handle mid-header.
             *lane = DecodeLane::new().ok();

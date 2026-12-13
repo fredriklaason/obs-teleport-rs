@@ -379,6 +379,16 @@ pub fn write_message<W: Write + ?Sized>(writer: &mut W, message: &Message) -> io
 /// A payload over its cap is rejected from the header alone, before anything is
 /// allocated or read.
 pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>, ReadError> {
+    read_message_with(reader, &mut default_alloc)
+}
+
+/// Like [`read_message`], calling `alloc(len)` to obtain the backing `Vec<u8>`
+/// for media payloads (`Video`, `VideoPart`, `Audio`) so callers can recycle
+/// buffers across frames without per-strip heap allocations.
+pub fn read_message_with<R: Read + ?Sized>(
+    reader: &mut R,
+    alloc: &mut impl FnMut(usize) -> Vec<u8>,
+) -> Result<Option<Message>, ReadError> {
     loop {
         let Some((message_type, len)) = read_header(reader)? else {
             return Ok(None);
@@ -410,7 +420,7 @@ pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>,
             continue;
         }
         if matches!(message_type, TYPE_VIDEO | TYPE_VIDEO_PART | TYPE_AUDIO) {
-            return read_media(reader, message_type, len as usize).map(Some);
+            return read_media(reader, message_type, len as usize, alloc).map(Some);
         }
         let payload = read_payload(reader, len as usize)?;
         return decode(message_type, &payload)
@@ -420,6 +430,11 @@ pub fn read_message<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Message>,
                 reason,
             });
     }
+}
+
+fn default_alloc(len: usize) -> Vec<u8> {
+    const FIRST_CHUNK: usize = 1024 * 1024;
+    Vec::with_capacity(len.min(FIRST_CHUNK))
 }
 
 /// Reads the first message a sender expects: a `Hello`, rejected before any
@@ -475,8 +490,16 @@ fn read_header<R: Read + ?Sized>(reader: &mut R) -> Result<Option<(u16, u32)>, R
 /// bytes that actually arrive, so a peer that lies about the length and stops
 /// sending costs at most what it sent.
 fn read_payload<R: Read + ?Sized>(reader: &mut R, len: usize) -> Result<Vec<u8>, ReadError> {
-    const FIRST_CHUNK: usize = 1024 * 1024;
-    let mut payload = Vec::with_capacity(len.min(FIRST_CHUNK));
+    read_payload_with(reader, len, &mut default_alloc)
+}
+
+fn read_payload_with<R: Read + ?Sized>(
+    reader: &mut R,
+    len: usize,
+    alloc: &mut impl FnMut(usize) -> Vec<u8>,
+) -> Result<Vec<u8>, ReadError> {
+    let mut payload = alloc(len);
+    payload.clear();
     reader
         .take(len as u64)
         .read_to_end(&mut payload)
@@ -496,6 +519,7 @@ fn read_media<R: Read + ?Sized>(
     reader: &mut R,
     message_type: u16,
     len: usize,
+    alloc: &mut impl FnMut(usize) -> Vec<u8>,
 ) -> Result<Message, ReadError> {
     let bad = |reason: &'static str| ReadError::Malformed {
         message_type,
@@ -524,11 +548,11 @@ fn read_media<R: Read + ?Sized>(
                 }
                 let alpha_len = prefix.rest() - colour_len;
                 (
-                    read_payload(reader, colour_len)?,
-                    read_payload(reader, alpha_len)?,
+                    read_payload_with(reader, colour_len, alloc)?,
+                    read_payload_with(reader, alpha_len, alloc)?,
                 )
             } else {
-                (read_payload(reader, prefix.rest())?, Vec::new())
+                (read_payload_with(reader, prefix.rest(), alloc)?, Vec::new())
             };
             Ok(Message::Video(Video {
                 timestamp_ns,
@@ -550,7 +574,7 @@ fn read_media<R: Read + ?Sized>(
                 timestamp_ns,
                 index,
                 last: flags & 1 != 0,
-                data: read_payload(reader, prefix.rest())?,
+                data: read_payload_with(reader, prefix.rest(), alloc)?,
             }))
         }
         TYPE_AUDIO => {
@@ -574,7 +598,7 @@ fn read_media<R: Read + ?Sized>(
             if audio.expected_len() != Some(prefix.rest()) {
                 return Err(bad("audio data length is not channels * frames * 4"));
             }
-            audio.data = read_payload(reader, prefix.rest())?;
+            audio.data = read_payload_with(reader, prefix.rest(), alloc)?;
             Ok(Message::Audio(audio))
         }
         _ => unreachable!("read_message sends only media types here"),
@@ -997,5 +1021,29 @@ mod tests {
         let mut ping = Vec::new();
         encode(&Message::Ping(Ping { t1: 1 }), &mut ping).unwrap();
         assert!(!set_video_catch_up(&mut ping, true));
+    }
+
+    #[test]
+    fn read_message_with_reuses_caller_provided_buffer() {
+        let mut wire = Vec::new();
+        encode_video_part(&mut wire, 99, 3, true, b"strip-payload-bytes").unwrap();
+        let spare = Vec::with_capacity(4096);
+        let expected_ptr = spare.as_ptr();
+        let mut slot = Some(spare);
+        let mut slice = wire.as_slice();
+        let msg = read_message_with(&mut slice, &mut |len| {
+            slot.take().unwrap_or_else(|| Vec::with_capacity(len))
+        })
+        .unwrap()
+        .unwrap();
+        match msg {
+            Message::VideoPart(part) => {
+                assert_eq!(part.data.as_ptr(), expected_ptr);
+                assert_eq!(part.data, b"strip-payload-bytes");
+                assert_eq!(part.index, 3);
+                assert!(part.last);
+            }
+            other => panic!("expected VideoPart, got {other:?}"),
+        }
     }
 }
