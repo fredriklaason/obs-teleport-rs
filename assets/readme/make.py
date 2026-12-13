@@ -6,8 +6,7 @@ Writes overview, latency, audio-tracks and strip-streaming (.svg and
 -dark.svg) next to this file. The README shows them with <picture>, so
 GitHub picks the variant that matches the reader's theme. The variants
 differ only in their <style> colours: change a diagram here, not in the
-SVGs, and run this again. The numbers come from the README's tables and
-docs/PERFORMANCE.md; update them there first.
+SVGs, and run this again. The network timings come from docs/SETUP.md.
 """
 from pathlib import Path
 
@@ -22,13 +21,27 @@ THEMES = {
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
 
-# Median and p95 in milliseconds, at 940 and 2350 Mbit/s, respectively.
-LATENCY = [
-    ("1080p60", "JPEG", (6.3, 6.6), (2.9, 3.2)),
-    ("1440p60", "JPEG", (9.6, 9.9), (4.3, 4.6)),
-    ("4K60", "JPEG", (18.5, 20.5), (7.8, 8.3)),
-    ("1440p60", "HEVC", (8.9, 9.9), (8.8, 9.5)),
-]
+
+def network_timings():
+    """Read median / p95 pairs in milliseconds from the setup guide."""
+    guide = (OUT.parents[1] / "docs" / "SETUP.md").read_text()
+    header = "| Stream | Gigabit Ethernet | 2.5 GbE |"
+    _, found, following = guide.partition(header)
+    if not found:
+        raise ValueError("Missing network timing table in docs/SETUP.md")
+    table = following.strip().split("\n\n", 1)[0]
+
+    def pair(cell):
+        median, p95 = cell.replace("**", "").split(" ms")[0].split(" / ")
+        return float(median), float(p95)
+
+    for row in table.splitlines()[1:]:
+        stream, gigabit, faster = row.strip("| ").split(" | ")
+        resolution, codec = stream.split(", ")
+        yield resolution, codec, pair(gigabit), pair(faster)
+
+
+LATENCY = list(network_timings())
 
 
 def style(t):
@@ -112,14 +125,15 @@ def overview(t):
     out.append(port(px, py))
     out.append(port(R, py))
     cx = (px + R) / 2
-    median = LATENCY[0][2][0]
+    median = next(gbe[0] for res, codec, gbe, _ in LATENCY if (res, codec) == ("1080p60", "JPEG 90"))
     out.append(f'<text x="{cx}" y="80" text-anchor="middle" font-size="28" font-weight="600" class="t">{median:.1f} ms</text>')
-    out.append(f'<text x="{cx}" y="101" text-anchor="middle" font-size="12" class="m">1080p60 JPEG over gigabit</text>')
+    out.append(f'<text x="{cx}" y="101" text-anchor="middle" font-size="12" class="m">1080p60 JPEG · simulated gigabit</text>')
+    out.append(f'<text x="{cx}" y="119" text-anchor="middle" font-size="12" class="m">Median to decode, before OBS playback</text>')
     out.append(f'<text x="{cx}" y="150" text-anchor="middle" font-size="13" class="t">JPEG, HEVC or H.264</text>')
     out.append(f'<text x="{cx}" y="181" text-anchor="middle" font-size="12" class="m">over Ethernet or Wi-Fi</text>')
     out.append(f'<text x="{cx}" y="228" text-anchor="middle" font-size="12" class="m">found by name, no IP addresses</text>')
     out.append(f'<text x="{cx}" y="246" text-anchor="middle" font-size="12" class="m">optional encryption with a code</text>')
-    return svg(880, 266, f"Teleport RS sends OBS's program output, one source or a scene from the gaming PC as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader. The streaming PC streams and records. Median delivery time for 1080p60 JPEG over simulated gigabit Ethernet was {median:.1f} ms.", "\n".join("  " + s for s in out), t)
+    return svg(880, 266, f"Teleport RS sends OBS's program output, one source or a scene from the gaming PC as JPEG, HEVC or H.264. On the streaming PC a Teleport RS source shows the picture and Audio Track sources give each track its own fader. The streaming PC streams and records. For 1080p60 JPEG over simulated gigabit, median time from encoder input to decoded frame was {median:.1f} ms before OBS playback.", "\n".join("  " + s for s in out), t)
 
 
 # ---------------------------------------------------------------- latency chart
@@ -127,8 +141,8 @@ def latency(t):
     X0, X1, MAX = 196, 860, 24
     def X(ms): return X0 + (X1 - X0) * ms / MAX
     out = []
-    out.append('<text x="0" y="18" font-size="15" font-weight="600" class="t">Frame delivery time by network</text>')
-    out.append('<text x="0" y="38" font-size="12" class="m">Median (bar) / p95 (tick) in milliseconds. Game scene at 60 fps on simulated links, JPEG quality 90 or HEVC.</text>')
+    out.append('<text x="0" y="18" font-size="15" font-weight="600" class="t">Frame delivery before OBS playback</text>')
+    out.append('<text x="0" y="38" font-size="12" class="m">Encoder input to decoded frame, median (bar) / p95 (tick) in milliseconds. Game scene at 60 fps on simulated links.</text>')
     # legend
     out.append(f'<rect x="{X1-232}" y="8" width="12" height="12" rx="2" class="a"/>')
     out.append(f'<text x="{X1-214}" y="18.5" font-size="12" class="t">Gigabit Ethernet</text>')
@@ -165,7 +179,7 @@ def latency(t):
         bar(y, gbe, "a")
         bar(y + bh + gap, two, "b")
     out.append(f'<line x1="{X0}" y1="{top-10}" x2="{X0}" y2="{bottom}" class="ms" stroke-width="1"/>')
-    label = "Median and p95 frame delivery times in milliseconds on simulated Ethernet links. "
+    label = "Median and p95 times from encoder input to decoded frame in milliseconds on simulated Ethernet links, before OBS playback. "
     label += " ".join(
         f"{res} {codec} took {a:.1f} and {b:.1f} over gigabit, {c:.1f} and {d:.1f} over 2.5 GbE."
         for res, codec, (a, b), (c, d) in LATENCY
@@ -221,7 +235,7 @@ def audio(t):
     out.append(f'<text x="{cx}" y="{top+step/2-10}" text-anchor="middle" font-size="12" class="m">the picture</text>')
     ty = top + step * 2.5
     out.append(f'<rect x="{cx-100}" y="{ty-11}" width="200" height="22" class="bg"/>')
-    out.append(f'<text x="{cx}" y="{ty+4}" text-anchor="middle" font-size="12" class="m">audio only, about 3 Mbit/s each</text>')
+    out.append(f'<text x="{cx}" y="{ty+4}" text-anchor="middle" font-size="12" class="m">48 kHz stereo · 3.1 Mbit/s each</text>')
 
     # return audio: the streaming PC's alerts back to the gaming PC's headset
     out.append(f'<text x="{L+0.5}" y="{ret_top-10}" class="cap">BACK TO THE GAMING PC</text>')
@@ -239,7 +253,7 @@ def audio(t):
     out.append(port(R, cy, "b"))
     out.append(f'<rect x="{cx-112}" y="{cy-11}" width="224" height="22" class="bg"/>')
     out.append(f'<text x="{cx}" y="{cy+4}" text-anchor="middle" font-size="12" class="m">heard, but sent back in no track</text>')
-    return svg(880, h, "Separate audio: on the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Audio Track source per track gives each its own fader. Each audio connection carries no video, about 3 Mbit/s. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, so the gaming PC does not send it back in any track.", "\n".join("  " + s for s in out), t)
+    return svg(880, h, "Separate audio: on the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Audio Track source per track gives each its own fader. Each 48 kHz stereo track uses about 3.1 Mbit/s for audio alone. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, so the gaming PC does not send it back in any track.", "\n".join("  " + s for s in out), t)
 
 
 # ---------------------------------------------------------------- strip streaming

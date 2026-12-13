@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 358" width="880" height="358" role="img" aria-label="Separate audio: on the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Audio Track source per track gives each its own fader. Each audio connection carries no video, about 3 Mbit/s. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, so the gaming PC does not send it back in any track.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 358" width="880" height="358" role="img" aria-label="Separate audio: on the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Audio Track source per track gives each its own fader. Each 48 kHz stereo track uses about 3.1 Mbit/s for audio alone. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, so the gaming PC does not send it back in any track.">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
     .t { fill: #1f2328; }
@@ -85,7 +85,7 @@
   <rect x="382.0" y="41.0" width="116" height="16" class="bg"/>
   <text x="440.0" y="53.0" text-anchor="middle" font-size="12" class="m">the picture</text>
   <rect x="340.0" y="144.0" width="200" height="22" class="bg"/>
-  <text x="440.0" y="159.0" text-anchor="middle" font-size="12" class="m">audio only, about 3 Mbit/s each</text>
+  <text x="440.0" y="159.0" text-anchor="middle" font-size="12" class="m">48 kHz stereo · 3.1 Mbit/s each</text>
   <text x="1.0" y="290" class="cap">BACK TO THE GAMING PC</text>
   <rect x="0.5" y="300" width="300" height="46" rx="8" class="box"/>
   <rect x="579.5" y="300" width="300" height="46" rx="8" class="box"/>

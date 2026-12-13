@@ -82,8 +82,8 @@ and music on track 3.
    **Game**, **Chat** and **Music**.
 
 **Camera or mic on the streaming PC?** In the picture source, pick them
-under **Sync local devices with the stream**. Teleport RS delays them
-to match the gameplay. Leave **Show frames immediately** off for this.
+under **Sync local devices with the stream**. Teleport RS uses the
+picture's playback target to delay them. Leave **Show frames immediately** off for this.
 
 The [audio guide](docs/SETUP.md#separate-audio-on-the-streaming-pc)
 shows the routing diagram and how to hear alerts in your gaming headset
@@ -115,9 +115,13 @@ and saved the full frame, crops and difference maps as lossless PNGs.
 | 1440p60 | Gigabit Ethernet | 170 Mbit/s in the race, 494 Mbit/s in a detailed pan |
 | 4K60 | 2.5 GbE | 916 Mbit/s |
 
-These are averages for the scenes we tested. Fine detail and fast motion
-can raise the rate. A direct Ethernet cable between the PCs works too.
-On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 16 Mbps.
+These are eight-second averages for video alone. We tested the same
+detailed pan at all three resolutions in 1.8.5. The race is a separate
+1.8.0 test. Leave room for audio, network overhead and busier scenes.
+A direct Ethernet cable between the PCs works too.
+
+On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 8 Mbps on
+a busy link and try 16 Mbps if playback stays smooth.
 For a link that sometimes slows down, enable **Lower bitrate to avoid
 drops** and set the highest bitrate you want. Choose **H.264** if either
 computer lacks HEVC support.
@@ -125,13 +129,37 @@ computer lacks HEVC support.
 
 ## Performance
 
-At 1440p60 with buffered playback, video and audio reached the second OBS
-about **50 ms** after the first OBS rendered the frame. We ran both copies
-of OBS on one M5 Pro with a simulated gigabit link. Your hardware, game
-and network will affect the result.
+**Buffered playback picks a delay for each connection.** Check
+**Connection → Timing** on your receiving source to see yours.
 
-Compared with 1.7.0 at JPEG 90, the race used **4.5% less bandwidth**
-and **9.5% less receiver CPU time per frame**. In the two scenes we
+### Where the 50 ms goes
+
+At 60 fps, **50 ms is three frames**. That was the playback target in
+[five runs with 1.8.5](docs/PERFORMANCE.md#buffered-playback-in-185)
+at 1440p60, JPEG 90, on one M5 Pro over simulated gigabit Ethernet.
+Median video delay ranged from **48.7 to 55.1 ms** because OBS can
+only change the picture on a render tick. Audio took **about 50 ms**
+between OBS mixes.
+
+We [timed each stage](docs/PERFORMANCE.md#where-the-50-ms-goes) in five
+more runs. Video and audio travel in parallel, so read each column
+from top to bottom.
+
+| Time in each stage | Video | Audio |
+|---|---:|---:|
+| OBS prepares the frame or audio block on the sender | 21.3 ms | 14.0 ms |
+| Teleport RS delivers it, including JPEG processing for video | 9.5 ms | 2.7 ms |
+| Time left until the playback target | 19.2 ms | 33.3 ms |
+| **Playback target** | **50 ms** | **50 ms** |
+
+On average, the receiver had the decoded picture after **30.8 ms** and
+the audio after **16.7 ms**. The time left lets it absorb uneven arrivals
+and line up the sound with the picture.
+
+### JPEG performance
+
+In the race, 1.8.0 used **4.5% less video bandwidth** and **9.6% less
+receiver CPU time per frame** than 1.7.0 at JPEG 90. In the two scenes we
 tested, the overall RGB error decreased while luma SSIM, a measure of
 brightness and structure, fell slightly. The [full results](docs/PERFORMANCE.md#1440p60-at-default-settings-2026-12-12)
 include the preview build, JPEG 95, RGB PSNR, luma SSIM and audio sync.

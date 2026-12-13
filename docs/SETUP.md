@@ -12,7 +12,7 @@ PC's scene, above its Teleport RS source.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/overview-dark.svg">
-    <img src="../assets/readme/overview.svg" width="880" alt="On the gaming PC, Teleport RS sends OBS's program output with its audio tracks and canvases, one source with alpha, or a whole scene. It travels as JPEG, HEVC or H.264 over Ethernet or Wi-Fi, found by name and optionally encrypted. The harness measured 6.3 ms for 1080p60 JPEG over simulated gigabit. On the streaming PC a Teleport RS source shows the picture, Audio Track sources give each track a fader, and the streaming PC streams and records">
+    <img src="../assets/readme/overview.svg" width="880" alt="On the gaming PC, Teleport RS sends OBS's program output with its audio tracks and canvases, one source with alpha, or a whole scene. It travels as JPEG, HEVC or H.264 over Ethernet or Wi-Fi, found by name and optionally encrypted. For 1080p60 JPEG over simulated gigabit, median time from encoder input to decoded frame was 6.3 ms before OBS playback. On the streaming PC a Teleport RS source shows the picture, Audio Track sources give each track a fader, and the streaming PC streams and records">
   </picture>
 </p>
 
@@ -91,7 +91,8 @@ Video settings appear only on senders that can send video.
 
 **Faster Frame Capture** is an experimental option in **Show Advanced**
 for the main JPEG output. Leave it off to use normal OBS capture.
-It can read a frame from the GPU about 14 ms earlier at 60 fps. It needs
+In a 1080p60 test on one Mac with an empty canvas, the receiver decoded
+frames about 14 ms sooner with this option on. It needs
 an 8-bit colour format. If the format is unsupported, the plugin uses
 normal capture and logs why. If the log consistently reports more than
 1 ms under “graphics held” or OBS reports lagged frames, raise
@@ -103,8 +104,9 @@ Add a "Teleport RS" source and pick the sender under Stream.
 In Paired mode, paste the sender's pairing code. Click OK to connect.
 
 - **Connection** shows the network, encryption, codec, actual audio track
-  and playback timing. Latency measures capture through decoding. Playback
-  delay is how long after capture the picture and sound play. Click
+  and playback timing. In the **Timing** row, **latency** is the median
+  time from capture through decoding. **Playback delay** is the target
+  time from capture to playback. Both start at capture, so don't add them. Click
   **Refresh** to update the stream list and readings.
 - **Playback** lets you choose an audio track and what to show on disconnect.
   Leave **Show frames immediately** off for smoother motion and local device
@@ -113,22 +115,26 @@ In Paired mode, paste the sender's pairing code. Click OK to connect.
   also shows the timing breakdown, frame counts for this connection and
   playback totals for the life of the source.
 
-**Picture and sound play at a fixed delay after capture.** For the first
-second of a connection the source watches how late frames arrive, then
-picks a delay with room to spare (the second-latest arrival, so one
-held-up frame does not count, plus half a frame and 6 ms, rounded up to
-5 ms steps) and keeps it for the whole
-connection. Its sound and every Teleport RS Audio Track source of the same
-sender play at the same delay, so the tracks stay in step with the
-picture. The tracks follow the new delay on reconnect or when you
-change "Show frames immediately".
+**Buffered playback picks a target for each connection.** After about
+a second, the source normally has enough decoded frames to choose a
+delay. It ignores the frame with the longest delay, adds headroom and rounds
+up to the next 5 ms step. This target stays fixed for the connection.
+For example, if **Timing** shows **31 ms latency** and **50 ms playback
+delay**, the typical frame is already decoded 31 ms after capture.
+That leaves about **19 ms** for the receiver to absorb uneven arrivals
+and line up with an OBS render tick. See the [measured breakdown for
+video and audio](PERFORMANCE.md#where-the-50-ms-goes).
+
+OBS updates the picture once per frame. At 60 fps, the source aims for
+a render tick up to 8.3 ms before or 11.3 ms after the target. A stall
+can delay the picture further. Audio tracks from the same sender follow
+the picture's target, including after a reconnect or a change to
+**Show frames immediately**.
+
 If the gaming PC starts buffering more audio than this delay allows,
 the affected audio can briefly drop out and then play later than the
 picture. The receiving PC logs "late audio" with the skipped packet count
 and both delays. The sound returns to the picture delay when it can.
-The picture can only change on one of OBS's render ticks, so it lands up
-to half a frame before the delay or half a frame and 3 ms after it (8 and
-11 ms at 60 fps).
 
 "On disconnect" decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
@@ -146,7 +152,7 @@ streaming PC’s mixer by sending their audio tracks or by sending each source.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/audio-tracks-dark.svg">
-    <img src="../assets/readme/audio-tracks.svg" width="880" alt="On the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Teleport RS Audio Track source per track gives each its own fader. Each audio connection carries no video, about 3 Mbit/s. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, which sends it back in no track">
+    <img src="../assets/readme/audio-tracks.svg" width="880" alt="On the gaming PC, game, voice chat, music and microphone each go to their own track. On the streaming PC a Teleport RS source set to Audio Track None carries the picture, and one Teleport RS Audio Track source per track gives each its own fader. Each 48 kHz stereo track uses about 3.1 Mbit/s for audio alone. Back the other way, an alert source on the streaming PC with the Teleport RS (Audio) filter plays in the gaming PC's headset through a Teleport RS source set to Play Only on This PC, which sends it back in no track">
   </picture>
 </p>
 
@@ -154,8 +160,8 @@ streaming PC’s mixer by sending their audio tracks or by sending each source.
   Advanced Audio Properties) and tick those tracks in Tools → Teleport RS.
   On the streaming PC, add a "Teleport RS Audio Track" source per track,
   each with the same Stream and its own Audio Track. These connections
-  carry no video, about 3 Mbit/s each, and stay in sync with the
-  picture. Set the "Teleport RS" source's Audio Track to "None (video
+  carry no video. Each 48 kHz stereo track uses about 3.1 Mbit/s before
+  network overhead. Set the "Teleport RS" source's Audio Track to "None (video
   only)" so nothing plays twice.
 - **By source.** Add the "Teleport RS (Audio)" filter to a source on the
   gaming PC (Discord, music, a microphone) and receive it with a "Teleport
@@ -177,8 +183,9 @@ source).
   microphone, this is a **Render Delay** effect filter. A jump in the
   webcam's timestamps won't empty its queue. OBS delays the picture by
   whole frames, so Teleport RS picks the nearest frame and shows the
-  resulting delay under **Sync**. At 60 fps a 45 ms target gives 50 ms
-  of delay, even though the filter's slider reads 67 ms.
+  resulting delay under **Sync**. For example, at 60 fps the nearest
+  match to a 45 ms target is three frames (50 ms). The slider reads
+  67 ms because OBS counts the frame being written to the filter too.
 - If you use the camera's own audio, select that camera for both devices.
   Teleport RS uses **Video Delay (Async)** and leaves its Sync Offset alone.
   It also uses this filter for an audio-capable camera with no separate
@@ -216,34 +223,35 @@ same on OBS 32 and 33.
 
 ## Which network?
 
-JPEG gives the lowest delay, and above 1080p the network link sets most of
-it. A 1440p frame takes about 10 ms to cross gigabit Ethernet and about
-4 ms on 2.5 GbE at the default quality.
+At 1440p60, the median time to encode, transfer and decode a JPEG 90
+frame was **9.6 ms** on simulated gigabit Ethernet and **4.5 ms** on
+simulated 2.5 GbE. These times exclude OBS capture and playback.
+The [roughly 50 ms between OBS render ticks](PERFORMANCE.md#where-the-50-ms-goes)
+already includes that work.
 
-The harness ran a game scene at 60 fps with the
-[updated JPEG encoder](PERFORMANCE.md#1440p60-at-default-settings-2026-12-12)
-and simulated Ethernet links. Times are median / 95th percentile from
-the sender taking a frame to the receiver handing it off, before OBS
-displays it. JPEG bandwidth is the mean video rate over 480 frames.
-The JPEG 90 measurements use the 1.8.0 codec.
+The [1.8.5 harness tests](PERFORMANCE.md#frame-delivery-in-185) used
+the same detailed pan at 60 fps. Times are median / 95th percentile.
+JPEG rates average all 480 frames and exclude audio and network overhead.
+The HEVC test used VideoToolbox with a 100 Mbps cap. Its video rate was
+16 Mbit/s in the last second of each run.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/latency-dark.svg">
-    <img src="../assets/readme/latency.svg" width="880" alt="At 4K60, JPEG quality 90 exceeded one frame of delay over gigabit and took about 8 ms over 2.5 GbE. The table gives median and p95 latency for each stream.">
+    <img src="../assets/readme/latency.svg" width="880" alt="At 4K60, JPEG quality 90 exceeded one frame of delay over gigabit and took about 8 ms over 2.5 GbE. The table gives median and p95 times through decoding, before OBS playback.">
   </picture>
 </p>
 
 | Stream | Gigabit Ethernet | 2.5 GbE |
 |---|---|---|
-| 1080p60, JPEG 90 | 6.3 / 6.6 ms, 317 Mbit/s | 2.9 / 3.2 ms |
-| 1440p60, JPEG 90 | 9.6 / 9.9 ms, 494 Mbit/s | **4.3 / 4.6 ms** |
-| 4K60, JPEG 90 | 18.5 / 20.5 ms, 916 Mbit/s | 7.8 / 8.3 ms |
-| 1440p60, HEVC | 8.9 / 9.9 ms, 16 Mbit/s | 8.8 / 9.5 ms |
+| 1080p60, JPEG 90 | 6.3 / 6.5 ms, 317 Mbit/s | 3.0 / 3.1 ms |
+| 1440p60, JPEG 90 | 9.6 / 9.9 ms, 494 Mbit/s | **4.5 / 4.7 ms** |
+| 4K60, JPEG 90 | 18.4 / 20.5 ms, 916 Mbit/s | 7.6 / 8.4 ms |
+| 1440p60, HEVC | 9.4 / 10.4 ms | 9.4 / 10.4 ms |
 
 - **1080p60** runs comfortably on wired gigabit.
 - **1440p** works on gigabit. On 2.5 GbE, even JPEG Quality 95 took
-  only 6.5 ms at p95.
+  only 6.7 ms at p95.
 - **4K60 with JPEG** works best on 2.5 GbE. Even when a scene fits on
   gigabit, other traffic or a more detailed picture can fill the link.
 - For **Wi-Fi, powerline or 100 Mbit/s**, use HEVC or H.264.
@@ -273,20 +281,19 @@ sender. Automatic adjustments during streaming do not restart it.
 
 ### JPEG quality
 
-Here is how JPEG Quality affects the same game scene over 2.5 GbE
-(p50 / p95, approximate video bandwidth and minimum RGB PSNR).
-The times for 95 and 100 come from the earlier preview, which sent
-the same number of bytes at those qualities.
+We tested the same pan over simulated 2.5 GbE in 1.8.5. The table shows
+median / p95 time through decoding, mean video rate and the lowest RGB
+PSNR of three sampled frames.
 
 | Stream | Quality 90 | Quality 95 | Quality 100 |
 |---|---|---|---|
-| 1080p60 | 2.9 / 3.2 ms, 317 Mbit/s, 36.6 dB | 4.0 / 4.1 ms, 466 Mbit/s, 40.8 dB | 7.0 / 7.1 ms, 854 Mbit/s, 53.1 dB |
-| 1440p60 | 4.3 / 4.6 ms, 494 Mbit/s, 37.1 dB | 6.4 / 6.5 ms, 752 Mbit/s, 41.0 dB | 11.2 / 11.5 ms, 1408 Mbit/s, 53.2 dB |
-| 4K60 | 7.8 / 8.3 ms, 916 Mbit/s, 37.8 dB | 11.9 / 12.4 ms, 1467 Mbit/s, 41.4 dB | does not fit (2849 Mbit/s) |
+| 1080p60 | 3.0 / 3.1 ms, 317 Mbit/s, 36.6 dB | 4.1 / 4.3 ms, 466 Mbit/s, 40.8 dB | 7.1 / 7.3 ms, 854 Mbit/s, 53.1 dB |
+| 1440p60 | 4.5 / 4.7 ms, 494 Mbit/s, 37.1 dB | 6.4 / 6.7 ms, 752 Mbit/s, 41.0 dB | 11.3 / 11.8 ms, 1408 Mbit/s, 53.2 dB |
+| 4K60 | 7.6 / 8.4 ms, 916 Mbit/s, 37.8 dB | 11.9 / 12.5 ms, 1467 Mbit/s, 41.4 dB | does not fit (2849 Mbit/s) |
 
-Quality 100 is close to indistinguishable from the source, at about twice
-the bandwidth and delay of 95. On gigabit it fits only at 1080p60 in
-this scene (854 Mbit/s, 19.3 ms p95, little room for other traffic).
+At 1440p60, quality 100 used almost twice the bandwidth of 95. On
+gigabit, only 1080p60 fit at quality 100 in this scene. Even there,
+854 Mbit/s and a p95 of 17.1 ms leave little room for other traffic.
 
 If both PCs support 2.5 GbE, you can connect them directly without
 a 2.5 GbE switch. Keep each PC's normal internet connection, plug the
@@ -322,8 +329,9 @@ addresses, give each end a fixed address instead (for example 10.0.0.1
 and 10.0.0.2, no gateway), and pick the cable under Network Interface on
 the sender (Show Advanced).
 
-**Stutter or dropped frames.** JPEG at quality 90 needs about 300 Mbit/s at
-1080p60 and 500 Mbit/s at 1440p60, so it wants wired gigabit Ethernet.
+**Stutter or dropped frames.** Try wired gigabit Ethernet. In our
+detailed pan, JPEG 90 averaged 317 Mbit/s at 1080p60 and 494 Mbit/s at
+1440p60. The rate changes with the scene.
 For 4K60, prefer 2.5 GbE (see [Which network?](#which-network)). If the
 sender's OBS log says "receiver lagging", the link or the receiving PC
 can't keep up. If that happens only now and then (another download, a
@@ -348,8 +356,9 @@ since, use Show Log Files and pick the log from that session.
 
 ## Picture
 
-This 1080p60 animation shows the harness's game scene with the 1.7.0
-JPEG encoder at quality 90, scaled down and recompressed for this page.
+The harness sent this game scene at 1080p60 with the 1.7.0 JPEG encoder
+at quality 90. The animation on this page is a recompressed 720 × 378
+preview at 30 fps.
 
 <p align="center">
   <img src="../assets/readme/game-1080p60.webp" width="720" alt="A fast pan across a grassy game-like scene with coloured shapes and HUD panels, as received">

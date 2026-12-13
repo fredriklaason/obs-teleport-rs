@@ -90,14 +90,16 @@ for the planar JPEG encoder.
 
 ## Performance
 
-The [performance log](PERFORMANCE.md#1440p60-at-default-settings-2026-12-12)
-compares the new encoder with 1.7.0 on the game scene and a racing clip.
-At 1440p60 with buffered playback over simulated gigabit, the picture took
-about 50 ms from one OBS instance's render tick to the other's. This
-includes the time OBS takes to hand over the frame and the playback buffer.
+The [buffered playback tests](PERFORMANCE.md#buffered-playback-in-185)
+measure between two OBS render ticks, including sender readback and the
+wait for playback. At 1440p60 over simulated gigabit, 1.8.5 picked a
+50 ms target in five runs. Median video delay ranged from 48.7 to 55.1 ms.
+The [stage timings](PERFORMANCE.md#where-the-50-ms-goes) show how much
+of that time went to sender readback, frame delivery and playback.
 
-The table measures the shorter trip from sending a frame to handing it
-off for display, over localhost at JPEG Quality 90. Each run lasted 8 s
+The [1.8.5 harness tests](PERFORMANCE.md#frame-delivery-in-185)
+below measure from `push_video` to decoded frame hand-off over localhost
+at JPEG Quality 90. They exclude OBS readback and playback. Each run lasted 8 s
 on an Apple M5 Pro with one core kept busy. The 1440p row uses the
 median of three runs and the others use one run each. CPU covers both
 ends as a percentage of the whole 18-core machine. Game bitrates are
@@ -105,12 +107,12 @@ averages over the pan. The other rates sample the last second.
 
 | Stream | Latency p50 / p95 | Bitrate | CPU |
 |---|---|---|---|
-| 1080p60, game-like scene in a fast pan | **0.93 / 1.15 ms** | 317 Mbit/s | 3.4 % |
-| 1080p60, test card | 0.73 / 0.83 ms | 246 Mbit/s | 2.6 % |
-| 1080p60, encrypted (Paired) | 1.11 / 1.33 ms | 250 Mbit/s | 2.9 % |
-| 1440p60, game-like scene | **1.32 / 1.51 ms** | 494 Mbit/s | 5.2 % |
-| 4K60, game-like scene | **2.43 / 2.76 ms** | 916 Mbit/s | 9.9 % |
-| 720p60 overlay with transparency | 1.54 / 1.72 ms | 329 Mbit/s | 3.0 % |
+| 1080p60, game-like scene in a fast pan | **1.23 / 1.51 ms** | 317 Mbit/s | 3.2 % |
+| 1080p60, test card | 0.91 / 1.34 ms | 250 Mbit/s | 2.6 % |
+| 1080p60, test card, encrypted (Paired) | 1.01 / 1.23 ms | 246 Mbit/s | 2.6 % |
+| 1440p60, game-like scene | **1.75 / 1.91 ms** | 494 Mbit/s | 5.1 % |
+| 4K60, game-like scene | **2.86 / 3.14 ms** | 916 Mbit/s | 9.8 % |
+| 720p60 overlay with transparency | 1.64 / 1.95 ms | 324 Mbit/s | 2.9 % |
 
 <p align="center">
   <picture>
