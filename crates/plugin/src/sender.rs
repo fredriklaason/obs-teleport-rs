@@ -509,18 +509,10 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
 
 /// Copies `frame` into `owned` while unpremultiplying BGRA/RGBA alpha, then
 /// swaps `owned` into `sender` without a second copy.
-pub fn push_unpremultiplied_video(
-    sender: &Sender,
-    frame: &VideoFrame<'_>,
-    owned: &mut OwnedFrame,
-) {
+pub fn push_unpremultiplied_video(sender: &Sender, frame: &VideoFrame<'_>, owned: &mut OwnedFrame) {
     if let Some(frame_ref) = bridge::frame_ref(frame) {
         owned.copy_from_unpremultiplied(&frame_ref);
-        sender.push_owned_video(
-            owned,
-            frame.timestamp(),
-            &bridge::color_info(frame.color()),
-        );
+        sender.push_owned_video(owned, frame.timestamp(), &bridge::color_info(frame.color()));
     }
 }
 
@@ -565,8 +557,12 @@ where
             ReadbackFormat::I444 => PixelFormat::I444,
             ReadbackFormat::Bgrx => PixelFormat::BgrxJfif,
         };
-        let [(first, first_linesize), (second, second_linesize), (third, third_linesize), ..] =
-            self.frame.planes_mut(format, width, height)?;
+        let [
+            (first, first_linesize),
+            (second, second_linesize),
+            (third, third_linesize),
+            ..,
+        ] = self.frame.planes_mut(format, width, height)?;
         Some([
             ReadbackPlane {
                 data: first,
@@ -584,7 +580,9 @@ where
     }
 
     fn filled(&mut self, timestamp: u64, color: &ColorParams) {
-        let ReadbackPush { frame, with_sender, .. } = self;
+        let ReadbackPush {
+            frame, with_sender, ..
+        } = self;
         let color = bridge::color_info(color);
         with_sender(&mut |sender| sender.push_owned_video(frame, timestamp, &color));
     }

@@ -64,12 +64,12 @@ impl CanvasWatch {
             c"canvas_video_reset",
             c"video_reset",
         ]
-            .into_iter()
-            .filter_map(|signal| {
-                let lifecycle = lifecycle.clone();
-                GlobalSignal::connect(signal, move || lifecycle.run(reapply_program))
-            })
-            .collect();
+        .into_iter()
+        .filter_map(|signal| {
+            let lifecycle = lifecycle.clone();
+            GlobalSignal::connect(signal, move || lifecycle.run(reapply_program))
+        })
+        .collect();
         CanvasWatch {
             _signals: signals,
             _lifecycle: lifecycle,

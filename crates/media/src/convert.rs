@@ -396,7 +396,9 @@ mod tests {
     #[test]
     fn simd_split_uv_and_packed422_match_scalar_across_all_tail_widths() {
         for width in 0..=67usize {
-            let src: Vec<u8> = (0..width * 2).map(|k| ((k * 37 + 11) % 256) as u8).collect();
+            let src: Vec<u8> = (0..width * 2)
+                .map(|k| ((k * 37 + 11) % 256) as u8)
+                .collect();
             let (mut cb, mut cr) = (vec![0u8; width], vec![0u8; width]);
             split_uv_row(&src, &mut cb, &mut cr);
             for i in 0..width {
@@ -406,7 +408,8 @@ mod tests {
 
             let src4: Vec<u8> = (0..width * 4).map(|k| ((k * 53 + 7) % 256) as u8).collect();
             for order in [YUY2, UYVY, YVYU] {
-                let (mut y, mut u, mut v) = (vec![0u8; width * 2], vec![0u8; width], vec![0u8; width]);
+                let (mut y, mut u, mut v) =
+                    (vec![0u8; width * 2], vec![0u8; width], vec![0u8; width]);
                 split_packed422_row(&src4, order, &mut y, &mut u, &mut v);
                 for i in 0..width {
                     let px = &src4[i * 4..i * 4 + 4];
