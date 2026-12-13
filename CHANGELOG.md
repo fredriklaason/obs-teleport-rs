@@ -5,6 +5,13 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.8 (2026-12-13)
+
+- Clarified labels, inline warnings and tooltips across sender settings so
+  bandwidth, encoder fallback, adaptive floor, readback latency and 2.5 GbE
+  **Full colour (4:4:4)** trade-offs are clearer right inside OBS.
+- Compatible with 1.8.x; update either PC first.
+
 ## 1.8.7 (2026-12-13)
 
 - Added **Full colour (4:4:4)** under **Faster Frame Capture** (off by
