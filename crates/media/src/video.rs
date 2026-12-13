@@ -167,6 +167,26 @@ impl VideoDecoder {
         self.last_hardware
     }
 
+    /// Whether a hardware device context is currently attached to this decoder.
+    pub fn has_hardware(&self) -> bool {
+        self.hardware.is_some()
+    }
+
+    /// Reopens the codec context, creating a fresh hardware device when
+    /// `hardware` is true and available, or opening in software otherwise.
+    /// Resets `frames_out` so first-frame fallback applies to the new context.
+    pub fn reopen(&mut self, hardware: bool) -> Result<(), DecodeError> {
+        self.frames_out = 0;
+        self.last_hardware = false;
+        let device = if hardware { hardware_device() } else { None };
+        if let Some(device) = device
+            && self.open(Some(device)).is_ok()
+        {
+            return Ok(());
+        }
+        self.open(None)
+    }
+
     /// (Re)creates the codec context, with a hardware device if given. On
     /// failure no context is left: `decode` and `flush` then do nothing,
     /// rather than hand FFmpeg a context it never opened.
@@ -255,12 +275,56 @@ impl VideoDecoder {
         match self.decode_once(data, emit) {
             // Fall back to software once if the hardware never produced a
             // frame, then retry this access unit (docs/DESIGN.md §6).
-            Err(DecodeError::Corrupt(why)) if self.hardware.is_some() && self.frames_out == 0 => {
+            Err(e @ (DecodeError::Corrupt(_) | DecodeError::UnsupportedFormat(_)))
+                if self.hardware.is_some() && self.frames_out == 0 =>
+            {
                 self.open(None)?;
                 self.decode_once(data, emit)
-                    .map_err(|e| DecodeError::Corrupt(format!("{e} (hardware: {why})")))
+                    .map_err(|sw| DecodeError::Corrupt(format!("{sw} (hardware: {e})")))
             }
             other => other,
+        }
+    }
+
+    /// Decodes a keyframe with mid-stream hardware recovery: if an active
+    /// hardware decoder fails after having decoded earlier frames (e.g. GPU
+    /// driver reset, sleep/wake, or mid-stream HDR/profile switch), reopen
+    /// the hardware device once and retry; if that still fails, try software
+    /// and stay in software only if software actually decodes the keyframe
+    /// (so a corrupt network packet does not permanently disable hardware).
+    pub fn decode_keyframe(
+        &mut self,
+        data: &[u8],
+        emit: &mut dyn FnMut(&FrameRef<'_>),
+    ) -> Result<usize, DecodeError> {
+        let had_frames = self.frames_out > 0;
+        let was_hardware = self.hardware.is_some();
+        match self.decode(data, emit) {
+            Ok(n) => Ok(n),
+            Err(err @ (DecodeError::Corrupt(_) | DecodeError::UnsupportedFormat(_)))
+                if had_frames && was_hardware =>
+            {
+                // First try a fresh hardware device (handles GPU TDR / sleep-wake).
+                if self.reopen(true).is_ok()
+                    && self.hardware.is_some()
+                    && let Ok(n) = self.decode_once(data, emit)
+                {
+                    return Ok(n);
+                }
+                // Next try software (handles unsupported mid-stream profile/HDR).
+                if self.open(None).is_ok() {
+                    self.frames_out = 0;
+                    self.last_hardware = false;
+                    if let Ok(n) = self.decode_once(data, emit) {
+                        return Ok(n);
+                    }
+                }
+                // Both failed: the packet itself is corrupt. Restore hardware for
+                // the next clean keyframe rather than sticking to software.
+                let _ = self.reopen(true);
+                Err(err)
+            }
+            Err(err) => Err(err),
         }
     }
 

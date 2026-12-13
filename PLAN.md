@@ -25,7 +25,7 @@ Base commit: `2296b0d` (`main`)
 
 - [x] **1.1 Probe already-loaded FFmpeg before loading from disk** (`crates/media/src/ffmpeg.rs`)
   - Check already-loaded libraries in the host process (`RTLD_NOLOAD` on Unix, `GetModuleHandleW` on Windows) for all supported versions before falling back to disk paths. Prevents loading FFmpeg 7 into an OBS 33 (FFmpeg 8) process when both exist on the machine.
-- [ ] **1.2 Mid-stream hardware decode recovery & software fallback** (`crates/media/src/video.rs`, `crates/engine/src/receiver/video.rs`)
+- [x] **1.2 Mid-stream hardware decode recovery & software fallback** (`crates/media/src/video.rs`, `crates/engine/src/receiver/video.rs`)
   - Allow `VideoDecoder` to recover after a GPU driver reset, sleep/wake, or mid-stream format/HDR change (`frames_out > 0`) by reopening the hardware decoder once and falling back to software on repeated keyframe decode failures instead of requesting keyframes forever.
 - [ ] **1.3 Hardware encoder fallback on `initialize_encoders()` failure** (`crates/plugin/src/encoding.rs`)
   - When "Automatic" encoder selection is used and the first preferred hardware encoder fails `create`/`initialize_encoders()`, iterate through remaining compatible encoders in `PREFERRED` (and finally any compatible encoder) before giving up.
