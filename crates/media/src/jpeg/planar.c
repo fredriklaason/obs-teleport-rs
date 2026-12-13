@@ -175,3 +175,226 @@ size_t teleport_420_encode(struct encoder *enc, unsigned width, unsigned height,
     jpeg_finish_compress(jpeg);
     return capacity - enc->dest.free_in_buffer;
 }
+
+/*
+ * Direct raw planar strip decoder. Feeds a small header (full header on table
+ * change, or [SOI, SOF0, SOS] when DQT/DHT are already loaded in `jpeg`) plus
+ * the borrowed strip entropy bytes and a static EOI through a two-segment
+ * jpeg_source_mgr, avoiding per-strip entropy copies and tj3DecompressHeader's
+ * double header parse.
+ */
+static const unsigned char TELEPORT_EOI[2] = {0xFF, 0xD9};
+
+struct mem2_src {
+    struct jpeg_source_mgr pub;
+    const unsigned char *seg1;
+    size_t seg1_len;
+    int stage; /* 0 = header, 1 = entropy, 2 = EOI, 3 = exhausted */
+};
+
+struct decoder {
+    struct jpeg_decompress_struct jpeg;
+    struct jpeg_error_mgr error;
+    struct mem2_src src;
+    jmp_buf bailout;
+    unsigned char *discard_row;
+    size_t discard_cap;
+};
+
+static void dec_fail(j_common_ptr jpeg)
+{
+    /* jpeg is the first member of decoder. */
+    longjmp(((struct decoder *)jpeg)->bailout, 1);
+}
+
+static void dec_quiet_msg(j_common_ptr jpeg) { (void)jpeg; }
+static void src_noop(j_decompress_ptr jpeg) { (void)jpeg; }
+
+static boolean src_fill(j_decompress_ptr jpeg)
+{
+    struct mem2_src *src = (struct mem2_src *)jpeg->src;
+    if (src->stage == 0) {
+        src->stage = 1;
+        if (src->seg1_len > 0) {
+            src->pub.next_input_byte = src->seg1;
+            src->pub.bytes_in_buffer = src->seg1_len;
+            return TRUE;
+        }
+    }
+    if (src->stage == 1) {
+        src->stage = 2;
+        src->pub.next_input_byte = TELEPORT_EOI;
+        src->pub.bytes_in_buffer = sizeof(TELEPORT_EOI);
+        return TRUE;
+    }
+    src->stage = 3;
+    src->pub.next_input_byte = TELEPORT_EOI;
+    src->pub.bytes_in_buffer = sizeof(TELEPORT_EOI);
+    return TRUE;
+}
+
+static void src_skip(j_decompress_ptr jpeg, long num_bytes)
+{
+    struct mem2_src *src = (struct mem2_src *)jpeg->src;
+    if (num_bytes <= 0)
+        return;
+    size_t skip = (size_t)num_bytes;
+    while (skip > src->pub.bytes_in_buffer) {
+        skip -= src->pub.bytes_in_buffer;
+        src_fill(jpeg);
+        if (src->stage == 3) {
+            src->pub.bytes_in_buffer = 0;
+            return;
+        }
+    }
+    src->pub.next_input_byte += skip;
+    src->pub.bytes_in_buffer -= skip;
+}
+
+void teleport_planar_decoder_free(struct decoder *dec)
+{
+    if (!dec)
+        return;
+    jpeg_destroy_decompress(&dec->jpeg);
+    free(dec->discard_row);
+    free(dec);
+}
+
+struct decoder *teleport_planar_decoder_new(void)
+{
+    struct decoder *volatile dec = calloc(1, sizeof(*dec));
+    if (!dec)
+        return NULL;
+    dec->jpeg.err = jpeg_std_error(&dec->error);
+    dec->error.error_exit = dec_fail;
+    dec->error.output_message = dec_quiet_msg;
+    if (setjmp(dec->bailout)) {
+        teleport_planar_decoder_free(dec);
+        return NULL;
+    }
+    jpeg_create_decompress(&dec->jpeg);
+    dec->src.pub.init_source = src_noop;
+    dec->src.pub.fill_input_buffer = src_fill;
+    dec->src.pub.skip_input_data = src_skip;
+    dec->src.pub.resync_to_restart = jpeg_resync_to_restart;
+    dec->src.pub.term_source = src_noop;
+    dec->jpeg.src = &dec->src.pub;
+    return dec;
+}
+
+/* Returns 0 on success, -1 on corrupt/mismatched input (caller resets handle),
+ * -2 if stride fits downsampled_width but not width_in_blocks * DCTSIZE
+ * (caller may fall back to TurboJPEG). */
+int teleport_planar_decode(struct decoder *dec,
+                           const unsigned char *header, size_t header_len,
+                           const unsigned char *entropy, size_t entropy_len,
+                           unsigned int plane_count,
+                           unsigned char *const planes[3],
+                           const size_t strides[3],
+                           const size_t rows[3])
+{
+    struct jpeg_decompress_struct *jpeg = &dec->jpeg;
+    if (setjmp(dec->bailout))
+        return -1;
+
+    dec->src.pub.next_input_byte = header;
+    dec->src.pub.bytes_in_buffer = header_len;
+    dec->src.seg1 = entropy;
+    dec->src.seg1_len = entropy_len;
+    dec->src.stage = 0;
+    /* Never inherit a restart interval from an earlier decode. */
+    jpeg->restart_interval = 0;
+
+    if (jpeg_read_header(jpeg, TRUE) != JPEG_HEADER_OK) {
+        jpeg_abort_decompress(jpeg);
+        return -1;
+    }
+    if (jpeg->progressive_mode || jpeg->arith_code) {
+        jpeg_abort_decompress(jpeg);
+        return -1;
+    }
+    int comps = jpeg->num_components;
+    if (comps != (int)plane_count || (comps != 1 && comps != 3)) {
+        jpeg_abort_decompress(jpeg);
+        return -1;
+    }
+    if (comps == 1) {
+        if (jpeg->jpeg_color_space != JCS_GRAYSCALE) {
+            jpeg_abort_decompress(jpeg);
+            return -1;
+        }
+    } else {
+        if (jpeg->jpeg_color_space != JCS_YCbCr) {
+            jpeg_abort_decompress(jpeg);
+            return -1;
+        }
+        if (jpeg->comp_info[0].h_samp_factor > 2 || jpeg->comp_info[0].v_samp_factor > 2 ||
+            jpeg->comp_info[1].h_samp_factor != 1 || jpeg->comp_info[1].v_samp_factor != 1 ||
+            jpeg->comp_info[2].h_samp_factor != 1 || jpeg->comp_info[2].v_samp_factor != 1) {
+            jpeg_abort_decompress(jpeg);
+            return -2;
+        }
+    }
+
+    jpeg->out_color_space = jpeg->jpeg_color_space;
+    jpeg->raw_data_out = TRUE;
+    jpeg->do_fancy_upsampling = FALSE;
+    jpeg_calc_output_dimensions(jpeg);
+
+    size_t max_blk_w = 0;
+    for (int p = 0; p < comps; p++) {
+        size_t down_w = (size_t)jpeg->comp_info[p].downsampled_width;
+        size_t down_h = (size_t)jpeg->comp_info[p].downsampled_height;
+        size_t blk_w = (size_t)jpeg->comp_info[p].width_in_blocks * DCTSIZE;
+        if (down_w == 0 || down_h == 0 || down_w > strides[p] || down_h > rows[p]) {
+            jpeg_abort_decompress(jpeg);
+            return -1;
+        }
+        if (blk_w > strides[p]) {
+            jpeg_abort_decompress(jpeg);
+            return -2;
+        }
+        if (blk_w > max_blk_w)
+            max_blk_w = blk_w;
+    }
+    if (max_blk_w > dec->discard_cap) {
+        unsigned char *buf = realloc(dec->discard_row, max_blk_w);
+        if (!buf) {
+            jpeg_abort_decompress(jpeg);
+            return -1;
+        }
+        dec->discard_row = buf;
+        dec->discard_cap = max_blk_w;
+    }
+
+    jpeg_start_decompress(jpeg);
+
+    unsigned int max_v = (unsigned int)jpeg->max_v_samp_factor;
+    unsigned int mcu_h = max_v * DCTSIZE;
+    JSAMPROW row_ptrs[3][16];
+    JSAMPARRAY group[3] = {row_ptrs[0], row_ptrs[1], row_ptrs[2]};
+
+    while (jpeg->output_scanline < jpeg->output_height) {
+        unsigned int y = jpeg->output_scanline;
+        for (int p = 0; p < comps; p++) {
+            unsigned int v_samp = (unsigned int)jpeg->comp_info[p].v_samp_factor;
+            unsigned int comp_rows = v_samp * DCTSIZE;
+            unsigned int down = max_v / v_samp;
+            unsigned int comp_y = y / down;
+            for (unsigned int r = 0; r < comp_rows; r++) {
+                size_t row = (size_t)(comp_y + r);
+                if (row < rows[p]) {
+                    row_ptrs[p][r] = planes[p] + row * strides[p];
+                } else {
+                    row_ptrs[p][r] = dec->discard_row;
+                }
+            }
+        }
+        if (jpeg_read_raw_data(jpeg, group, mcu_h) == 0) {
+            jpeg_abort_decompress(jpeg);
+            return -1;
+        }
+    }
+    jpeg_finish_decompress(jpeg);
+    return 0;
+}

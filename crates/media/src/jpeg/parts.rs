@@ -308,14 +308,8 @@ impl Task {
         let result = match lane {
             Some(lane) => {
                 let data = &part.as_deref().unwrap_or(&frame.first)[range];
-                frame.head.write(&frame.first, k, data, &mut lane.jpeg);
-                let DecodeLane {
-                    packed,
-                    planes,
-                    jpeg,
-                } = lane;
                 catch_unwind(AssertUnwindSafe(|| {
-                    DecodeLane::decode(packed, planes, jpeg, target)
+                    lane.decode_strip(&frame.head, &frame.first, k, data, target)
                 }))
                 .unwrap_or_else(|_| Err(Error::Codec("strip decoder panicked".into())))
             }

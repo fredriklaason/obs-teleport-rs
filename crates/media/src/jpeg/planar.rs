@@ -2,10 +2,11 @@
 //! The public libjpeg interface exposes the tables and accepts raw MCU rows.
 //! See planar.c for the compressor and its C-only error boundary.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::ptr::NonNull;
 
 use super::{Error, MAX_DIMENSION, Subsamp, Yuv};
+use crate::strips;
 
 unsafe extern "C" {
     fn teleport_420_new() -> *mut c_void;
@@ -20,6 +21,20 @@ unsafe extern "C" {
         output: *mut u8,
         capacity: usize,
     ) -> usize;
+
+    fn teleport_planar_decoder_new() -> *mut c_void;
+    fn teleport_planar_decoder_free(decoder: *mut c_void);
+    fn teleport_planar_decode(
+        decoder: *mut c_void,
+        header: *const u8,
+        header_len: usize,
+        entropy: *const u8,
+        entropy_len: usize,
+        plane_count: c_uint,
+        planes: *const *mut u8,
+        strides: *const usize,
+        rows: *const usize,
+    ) -> c_int;
 }
 
 struct Handle(NonNull<c_void>);
@@ -105,6 +120,128 @@ impl Encoder {
         // SAFETY: the encoder wrote exactly this prefix of the allocation.
         unsafe { self.bytes.set_len(len) }
         Ok(())
+    }
+}
+
+struct DecoderHandle(NonNull<c_void>);
+
+// SAFETY: each lane owns its decoder handle exclusively and uses it on one
+// thread at a time (`&mut self`).
+unsafe impl Send for DecoderHandle {}
+
+impl Drop for DecoderHandle {
+    fn drop(&mut self) {
+        // SAFETY: unique owner of a successful `teleport_planar_decoder_new`.
+        unsafe { teleport_planar_decoder_free(self.0.as_ptr()) }
+    }
+}
+
+pub(super) enum DecodeOutcome {
+    Ok,
+    /// Stride or sampling factor not handled by the direct raw planar path;
+    /// caller should fall back to TurboJPEG.
+    Fallback,
+    Err(Error),
+}
+
+/// Borrowed strip header and entropy bytes passed to [`Decoder::decode_strip`].
+pub(super) struct StripInput<'a> {
+    pub(super) head: &'a strips::Head,
+    pub(super) first: &'a [u8],
+    pub(super) index: usize,
+    pub(super) entropy: &'a [u8],
+}
+
+/// Direct libjpeg raw planar strip decoder with DQT/DHT header-table reuse and
+/// zero-copy entropy reads.
+#[derive(Default)]
+pub(super) struct Decoder {
+    handle: Option<DecoderHandle>,
+    /// Normalized header (height & DRI zeroed) currently loaded in `handle`.
+    cached_header: Vec<u8>,
+    /// Reusable scratch buffer for the patched full header or 33-byte mini header.
+    work_header: Vec<u8>,
+    #[cfg(test)]
+    cache_hits: usize,
+}
+
+impl Decoder {
+    /// Decodes a strip directly from borrowed entropy bytes into `planes`.
+    pub(super) fn decode_strip(
+        &mut self,
+        input: StripInput<'_>,
+        planes: &mut [&mut [u8]],
+        strides: [usize; 3],
+        rows: [usize; 3],
+    ) -> DecodeOutcome {
+        let count = planes.len();
+        if count != 1 && count != 3 {
+            return DecodeOutcome::Err(Error::Codec("unsupported plane count".into()));
+        }
+        let mut pointers = [std::ptr::null_mut::<u8>(); 3];
+        for (i, plane) in planes.iter_mut().enumerate().take(3) {
+            if plane.len() < strides[i] * rows[i] {
+                return DecodeOutcome::Err(Error::Codec("decode plane too small".into()));
+            }
+            pointers[i] = plane.as_mut_ptr();
+        }
+
+        let cache_hit =
+            self.handle.is_some() && input.head.header_matches(&self.cached_header, input.first);
+        if cache_hit {
+            #[cfg(test)]
+            {
+                self.cache_hits += 1;
+            }
+            input
+                .head
+                .write_mini_header(input.first, input.index, &mut self.work_header);
+        } else {
+            // Recreate the handle on table changes so JPOOL_PERMANENT never
+            // grows and no stale DQT/DHT tables survive across streams.
+            self.cached_header.clear();
+            self.handle = NonNull::new(unsafe { teleport_planar_decoder_new() }).map(DecoderHandle);
+            input
+                .head
+                .write_header(input.first, input.index, &mut self.work_header);
+        }
+        let Some(handle) = &self.handle else {
+            return DecodeOutcome::Err(Error::Codec("could not create a planar decoder".into()));
+        };
+
+        // SAFETY: `pointers[i]` has at least `strides[i] * rows[i]` writable
+        // bytes (verified above), C verifies `downsampled_width <= strides[i]`,
+        // `width_in_blocks * 8 <= strides[i]` and `downsampled_height <= rows[i]`
+        // before writing, and `work_header`/`entropy` are read within bounds.
+        let status = unsafe {
+            teleport_planar_decode(
+                handle.0.as_ptr(),
+                self.work_header.as_ptr(),
+                self.work_header.len(),
+                input.entropy.as_ptr(),
+                input.entropy.len(),
+                count as c_uint,
+                pointers.as_ptr(),
+                strides.as_ptr(),
+                rows.as_ptr(),
+            )
+        };
+        match status {
+            0 => {
+                if !cache_hit {
+                    input
+                        .head
+                        .write_normalized_header(input.first, &mut self.cached_header);
+                }
+                DecodeOutcome::Ok
+            }
+            -2 => DecodeOutcome::Fallback,
+            _ => {
+                self.handle = None;
+                self.cached_header.clear();
+                DecodeOutcome::Err(Error::Codec("planar JPEG decode failed".into()))
+            }
+        }
     }
 }
 
@@ -244,6 +381,84 @@ mod tests {
                 assert_eq!(&current[65..70], &[3, 3, 4, 4, 4]);
             }
             previous = current;
+        }
+    }
+
+    #[test]
+    fn planar_strip_decoder_reuses_tables_across_strips_and_reloads_on_quality_change() {
+        let (w, h) = (64usize, 64usize);
+        let y_src: Vec<u8> = (0..w * h).map(|i| ((i * 13 + i / 7) % 256) as u8).collect();
+        let u_src: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| ((i * 29 + 40) % 256) as u8)
+            .collect();
+        let v_src: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| ((i * 17 + 160) % 256) as u8)
+            .collect();
+        let planes = [
+            crate::frame::Plane {
+                data: &y_src,
+                linesize: w,
+            },
+            crate::frame::Plane {
+                data: &u_src,
+                linesize: w / 2,
+            },
+            crate::frame::Plane {
+                data: &v_src,
+                linesize: w / 2,
+            },
+        ];
+        let frame = crate::frame::FrameRef::new(
+            crate::format::PixelFormat::I420,
+            w as u32,
+            h as u32,
+            &planes,
+        )
+        .unwrap();
+
+        let mut enc = super::super::Encoder::new().unwrap();
+        let mut dec = Decoder::default();
+
+        for (round, quality) in [90u8, 90, 82].into_iter().enumerate() {
+            let mut jpeg = Vec::new();
+            enc.encode_parts(&frame, quality, &mut jpeg, &mut |_| {})
+                .unwrap();
+            let cuts = strips::split(&jpeg).expect("64x64 splits into strips");
+            assert!(cuts.head.strips.len() >= 2);
+            let reference = turbojpeg::decompress_to_yuv(&jpeg).unwrap();
+            let hits_before = dec.cache_hits;
+
+            for (k, strip) in cuts.head.strips.iter().enumerate() {
+                let mut y = vec![0u8; w * strip.rows];
+                let mut u = vec![0u8; (w / 2) * (strip.rows / 2)];
+                let mut v = vec![0u8; (w / 2) * (strip.rows / 2)];
+                let outcome = dec.decode_strip(
+                    StripInput {
+                        head: &cuts.head,
+                        first: &jpeg,
+                        index: k,
+                        entropy: cuts.strip_data(&jpeg, k),
+                    },
+                    &mut [&mut y, &mut u, &mut v],
+                    [w, w / 2, w / 2],
+                    [strip.rows, strip.rows / 2, strip.rows / 2],
+                );
+                assert!(matches!(outcome, DecodeOutcome::Ok));
+                // Verify bit-exact luma rows against whole-frame TurboJPEG decode.
+                let ref_y = &reference.pixels[strip.y * w..(strip.y + strip.rows) * w];
+                assert_eq!(y, ref_y, "round {round} quality {quality} strip {k}");
+            }
+
+            let expected_new_hits = match round {
+                0 => cuts.head.strips.len() - 1, // strip 0 loads tables, rest hit cache
+                1 => cuts.head.strips.len(),     // same quality: every strip hits cache
+                _ => cuts.head.strips.len() - 1, // quality changed: strip 0 reloads, rest hit
+            };
+            assert_eq!(
+                dec.cache_hits - hits_before,
+                expected_new_hits,
+                "round {round} quality {quality}"
+            );
         }
     }
 }

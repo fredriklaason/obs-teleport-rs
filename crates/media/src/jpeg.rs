@@ -725,9 +725,11 @@ pub struct Decoder {
 struct DecodeLane {
     /// Into interleaved pixels.
     packed: Decompressor,
-    /// Into separate planes.
+    /// Direct libjpeg raw planar strip decoder (reuses DQT/DHT, zero-copy entropy).
+    planar: planar::Decoder,
+    /// Fallback planar decompressor for whole JPEGs or narrow strides.
     planes: PlanesDecompressor,
-    /// This lane's strip as a standalone JPEG.
+    /// This lane's strip as a standalone JPEG (for packed RGB or fallback).
     jpeg: Vec<u8>,
 }
 
@@ -735,6 +737,7 @@ impl DecodeLane {
     fn new() -> Result<DecodeLane, Error> {
         Ok(DecodeLane {
             packed: Decompressor::new()?,
+            planar: planar::Decoder::default(),
             planes: PlanesDecompressor::new()?,
             jpeg: Vec::new(),
         })
@@ -885,17 +888,6 @@ fn pieces(jpeg: &[u8], height: usize) -> (Vec<Strip>, Option<Cuts>) {
     }
 }
 
-/// Piece `k` of `jpeg`: the whole JPEG, or strip `k` written into `buffer`.
-fn piece<'a>(jpeg: &'a [u8], cuts: Option<&Cuts>, k: usize, buffer: &'a mut Vec<u8>) -> &'a [u8] {
-    match cuts {
-        Some(cuts) => {
-            cuts.write(jpeg, k, buffer);
-            buffer
-        }
-        None => jpeg,
-    }
-}
-
 /// Cuts the next strip's run off the front of `region`: `len` bytes, or all
 /// that is left for the `last` strip.
 fn cut<'a>(region: &mut &'a mut [u8], len: usize, last: bool) -> &'a mut [u8] {
@@ -1006,13 +998,8 @@ fn targets<'a>(shape: &Shape, pixels: &'a mut [u8], strips: &[Strip]) -> Vec<Tar
 }
 
 impl DecodeLane {
-    /// Decodes `jpeg`, one strip (or a whole image), into `target`.
-    fn decode(
-        packed: &mut Decompressor,
-        planes: &mut PlanesDecompressor,
-        jpeg: &[u8],
-        target: Target<'_>,
-    ) -> Result<(), Error> {
+    /// Decodes a whole JPEG `jpeg` into `target`.
+    fn decode_whole(&mut self, jpeg: &[u8], target: Target<'_>) -> Result<(), Error> {
         match target {
             Target::Rows {
                 run,
@@ -1028,7 +1015,7 @@ impl DecodeLane {
                     height: rows,
                     format,
                 };
-                packed.decompress(jpeg, image)?;
+                self.packed.decompress(jpeg, image)?;
                 Ok(())
             }
             Target::Planes {
@@ -1036,7 +1023,53 @@ impl DecodeLane {
                 count,
                 strides,
                 rows,
-            } => planes.decode(jpeg, &mut runs[..count], strides, rows),
+            } => self.planes.decode(jpeg, &mut runs[..count], strides, rows),
+        }
+    }
+
+    /// Decodes strip `k` of a stitched JPEG (`head`, `first`, borrowed
+    /// `entropy`) into `target`. Planar YCbCr and greyscale strips decode
+    /// directly without copying `entropy` or re-parsing DQT/DHT tables.
+    fn decode_strip(
+        &mut self,
+        head: &strips::Head,
+        first: &[u8],
+        k: usize,
+        entropy: &[u8],
+        target: Target<'_>,
+    ) -> Result<(), Error> {
+        match target {
+            Target::Planes {
+                mut runs,
+                count,
+                strides,
+                rows,
+            } => match self.planar.decode_strip(
+                planar::StripInput {
+                    head,
+                    first,
+                    index: k,
+                    entropy,
+                },
+                &mut runs[..count],
+                strides,
+                rows,
+            ) {
+                planar::DecodeOutcome::Ok => Ok(()),
+                planar::DecodeOutcome::Err(e) => Err(e),
+                planar::DecodeOutcome::Fallback => {
+                    head.write(first, k, entropy, &mut self.jpeg);
+                    self.planes
+                        .decode(&self.jpeg, &mut runs[..count], strides, rows)
+                }
+            },
+            target @ Target::Rows { .. } => {
+                head.write(first, k, entropy, &mut self.jpeg);
+                let jpeg = std::mem::take(&mut self.jpeg);
+                let result = self.decode_whole(&jpeg, target);
+                self.jpeg = jpeg;
+                result
+            }
         }
     }
 }
@@ -1055,9 +1088,12 @@ fn decode_image(
     while lanes.len() < work.len() {
         lanes.push(DecodeLane::new()?);
     }
-    each_lane(lanes, work, |k, lane, target| {
-        let data = piece(jpeg, cuts.as_ref(), k, &mut lane.jpeg);
-        DecodeLane::decode(&mut lane.packed, &mut lane.planes, data, target)
+    each_lane(lanes, work, |k, lane, target| match cuts.as_ref() {
+        Some(cuts) => {
+            let entropy = cuts.strip_data(jpeg, k);
+            lane.decode_strip(&cuts.head, jpeg, k, entropy, target)
+        }
+        None => lane.decode_whole(jpeg, target),
     })
 }
 

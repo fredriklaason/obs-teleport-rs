@@ -59,8 +59,9 @@ Base commit: `2296b0d` (`main`)
   - Parallelize per-strip packed 4:2:2 (`YUY2`/`UYVY`/`YVYU`) splitting like `Nv12`.
   - Fast read-only opacity scan in `encode_alpha` before allocating/extracting RGBA/BGRA alpha into scratch buffer.
   - Bulk little-endian `f32` copy in `proto::encode_audio` and `bridge::output_audio`.
-- [ ] **2.5 Direct `libjpeg` strip-decode C wrapper** (`crates/media/src/jpeg/`)
-  - Reuse parsed JPEG header / DQT / DHT tables across strips instead of copying ~600-byte headers and calling `tj3DecompressHeader` 45–64× per frame. Benchmark CPU & latency with `cargo harness`.
+- [x] **2.5 Direct `libjpeg` strip-decode C wrapper** (`crates/media/src/jpeg/planar.c`, `crates/media/src/jpeg/planar.rs`, `crates/media/src/strips.rs`, `crates/media/src/jpeg.rs`, `crates/media/src/jpeg/parts.rs`)
+  - Reuse parsed DQT/DHT tables across strips and frames via a 33-byte `[SOI, SOF0, SOS]` mini-header and a two-segment zero-copy `jpeg_source_mgr` that reads strip entropy bytes directly without copying them or double-parsing headers via `tj3DecompressHeader`.
+  - Verified bit-exact with TurboJPEG across all 8-bit formats and odd dimensions; `cargo harness` localhost latency dropped 2.3/4.8 -> 1.8/4.4 ms and CPU dropped 7.1% -> 6.4% (940 Mbit/s CPU 8.0% -> 7.4%).
 
 ---
 

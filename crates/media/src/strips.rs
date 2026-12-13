@@ -62,6 +62,8 @@ pub(crate) fn plan(
 /// Where the parts of a JPEG's header are, up to its scan.
 #[derive(Debug)]
 struct Header {
+    /// The SOF segment: from its marker to the end of the segment.
+    sof: (usize, usize),
     /// Offset of the frame height in the SOF segment.
     height_at: usize,
     width: usize,
@@ -137,13 +139,14 @@ fn header(jpeg: &[u8]) -> Option<Header> {
                 } else {
                     (8 * h_max, 8 * v_max)
                 };
-                sof = Some((at + 5, be16(jpeg, at + 7)?, be16(jpeg, at + 5)?, mcu));
+                sof = Some(((at, end), at + 5, be16(jpeg, at + 7)?, be16(jpeg, at + 5)?, mcu));
             }
             0xDD if len == 4 => restart_at = Some(at + 4),
             0xDD => return None,
             0xDA => {
-                let (height_at, width, height, mcu) = sof?;
+                let (sof_range, height_at, width, height, mcu) = sof?;
                 return Some(Header {
+                    sof: sof_range,
                     height_at,
                     width,
                     height,
@@ -217,6 +220,10 @@ pub(crate) struct Head {
     pub strips: Vec<Strip>,
     /// End of the header (after the SOS segment).
     header_end: usize,
+    /// The SOF segment byte range inside the header.
+    sof: (usize, usize),
+    /// The SOS segment byte range inside the header.
+    sos: (usize, usize),
     height_at: usize,
     restart_at: Option<usize>,
 }
@@ -254,6 +261,8 @@ impl Head {
         Some(Head {
             strips,
             header_end: h.sos.1,
+            sof: h.sof,
+            sos: h.sos,
             height_at: h.height_at,
             restart_at: h.restart_at,
         })
@@ -285,6 +294,15 @@ impl Head {
     pub(crate) fn write(&self, first: &[u8], k: usize, data: &[u8], out: &mut Vec<u8>) {
         out.clear();
         out.reserve(self.header_end + data.len() + 2);
+        self.write_header(first, k, out);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+    }
+
+    /// Writes only the patched header (SOI..end of SOS, with strip `k`'s
+    /// height and DRI cleared) into `out`, without copying entropy data.
+    pub(crate) fn write_header(&self, first: &[u8], k: usize, out: &mut Vec<u8>) {
+        out.clear();
         out.extend_from_slice(&first[..self.header_end]);
         let rows = self.strips[k].rows as u16;
         out[self.height_at..self.height_at + 2].copy_from_slice(&rows.to_be_bytes());
@@ -294,8 +312,52 @@ impl Head {
         if let Some(at) = self.restart_at {
             out[at..at + 2].fill(0);
         }
-        out.extend_from_slice(data);
-        out.extend_from_slice(&[0xFF, 0xD9]);
+    }
+
+    /// Writes a normalized copy of `first`'s header (with height and DRI
+    /// zeroed) for exact table-cache comparison across strips and frames.
+    pub(crate) fn write_normalized_header(&self, first: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&first[..self.header_end]);
+        out[self.height_at..self.height_at + 2].fill(0);
+        if let Some(at) = self.restart_at {
+            out[at..at + 2].fill(0);
+        }
+    }
+
+    /// Whether `cached` (written by [`Self::write_normalized_header`]) has the
+    /// exact same tables and markers as `first` (ignoring height and DRI).
+    pub(crate) fn header_matches(&self, cached: &[u8], first: &[u8]) -> bool {
+        if cached.len() != self.header_end {
+            return false;
+        }
+        let src = &first[..self.header_end];
+        let mut gaps = [self.height_at, self.restart_at.unwrap_or(self.height_at)];
+        if gaps[0] > gaps[1] {
+            gaps.swap(0, 1);
+        }
+        let (a, b) = (gaps[0], gaps[1]);
+        if cached[..a] != src[..a] {
+            return false;
+        }
+        if a == b {
+            cached[a + 2..] == src[a + 2..]
+        } else {
+            cached[a + 2..b] == src[a + 2..b] && cached[b + 2..] == src[b + 2..]
+        }
+    }
+
+    /// Writes a minimal header (`SOI` + `SOF` with strip `k`'s height + `SOS`)
+    /// for a decoder that already holds this header's DQT and DHT tables.
+    pub(crate) fn write_mini_header(&self, first: &[u8], k: usize, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        let sof_start = out.len();
+        out.extend_from_slice(&first[self.sof.0..self.sof.1]);
+        let rows = self.strips[k].rows as u16;
+        let h_rel = self.height_at - self.sof.0;
+        out[sof_start + h_rel..sof_start + h_rel + 2].copy_from_slice(&rows.to_be_bytes());
+        out.extend_from_slice(&first[self.sos.0..self.sos.1]);
     }
 }
 
@@ -309,9 +371,16 @@ pub(crate) struct Cuts {
 
 impl Cuts {
     /// Writes strip `k` of `jpeg` as a standalone JPEG into `out`.
+    #[cfg(test)]
     pub(crate) fn write(&self, jpeg: &[u8], k: usize, out: &mut Vec<u8>) {
         let (start, end) = self.data[k];
         self.head.write(jpeg, k, &jpeg[start..end], out);
+    }
+
+    /// Borrows strip `k`'s entropy-coded data directly from `jpeg`.
+    pub(crate) fn strip_data<'a>(&self, jpeg: &'a [u8], k: usize) -> &'a [u8] {
+        let (start, end) = self.data[k];
+        &jpeg[start..end]
     }
 }
 
