@@ -45,8 +45,11 @@ const PREFERRED: &[(Codec, &[&str])] = &[
             // Intel Macs.
             "com.apple.videotoolbox.videoencoder.hevc.vcp",
             "obs_nvenc_hevc_tex",
+            "jim_hevc_nvenc",
             "h265_texture_amf",
             "obs_qsv11_hevc",
+            "obs_vaapi_hevc",
+            "ffmpeg_hevc_vaapi",
         ],
     ),
     (
@@ -55,8 +58,11 @@ const PREFERRED: &[(Codec, &[&str])] = &[
             "com.apple.videotoolbox.videoencoder.ave.avc",
             "com.apple.videotoolbox.videoencoder.h264.gva",
             "obs_nvenc_h264_tex",
+            "jim_nvenc",
             "h264_texture_amf",
             "obs_qsv11_v2",
+            "ffmpeg_vaapi_tex",
+            "ffmpeg_vaapi",
             "obs_x264",
         ],
     ),
@@ -89,7 +95,7 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
     crate::sender::jpeg_properties(props);
     props.add_list(ENCODER, "Encoder");
     props
-        .add_int(BITRATE, "Bitrate (Mbps)", 5, 1_000, 1)
+        .add_int(BITRATE, "Bitrate (Mbps)", 4, 1_000, 1)
         .long_description(
             "Encoder target, or the ceiling with adaptive bitrate. Try 16 Mbps for HEVC on a busy network.",
         );
@@ -251,10 +257,11 @@ fn encoder_settings(id: &str, codec: Codec, bitrate_kbps: i64, keyframe_seconds:
         // Silicon on macOS 13+, else OBS falls back to ABR.
         s.set_bool(c"bframes", false);
     } else if id.contains("nvenc") {
-        s.set_string(c"preset", "p2");
+        s.set_string(c"preset", "p3");
         s.set_string(c"tune", "ull");
         s.set_string(c"multipass", "disabled");
         s.set_bool(c"lookahead", false);
+        s.set_bool(c"psycho_aq", true);
     } else if id.contains("amf") {
         s.set_string(c"preset", "speed");
         let header = if codec == Codec::Hevc {
