@@ -233,6 +233,51 @@ impl OwnedFrame {
         }
     }
 
+    /// Copies `frame` like [`copy_from`](Self::copy_from), unpremultiplying
+    /// RGB channels by alpha for packed 8-bit `BGRA`/`RGBA` frames (such as
+    /// premultiplied GPU render targets like `obs_view`) so straight-alpha
+    /// receivers do not darken semi-transparent edges. Other formats are copied
+    /// unchanged.
+    pub fn copy_from_unpremultiplied(&mut self, frame: &FrameRef<'_>) {
+        let format = frame.format();
+        if !matches!(format, PixelFormat::Bgra | PixelFormat::Rgba) {
+            self.copy_from(frame);
+            return;
+        }
+        // Fixed-point reciprocals: `recip[a] = ceil(255 * 2^16 / a)`.
+        // Matches exact rounded `(c * 255 + a / 2) / a` across all 65,536 `(c, a)` pairs.
+        const RECIP: [u32; 256] = {
+            let mut table = [0u32; 256];
+            let mut a = 1usize;
+            while a < 256 {
+                table[a] = (255u32 << 16).div_ceil(a as u32);
+                a += 1;
+            }
+            table
+        };
+        let Some((dst, dst_linesize)) = self.packed_mut(format, frame.width(), frame.height())
+        else {
+            return;
+        };
+        let (src, row_bytes, rows) = frame.plane(0);
+        for y in 0..rows {
+            let src_row = src.row(y, row_bytes).as_chunks::<4>().0;
+            let dst_row = dst[y * dst_linesize..][..row_bytes].as_chunks_mut::<4>().0;
+            for (d, &[c0, c1, c2, a]) in dst_row.iter_mut().zip(src_row) {
+                *d = match a {
+                    255 => [c0, c1, c2, 255],
+                    0 => [0, 0, 0, 0],
+                    a => {
+                        let r = RECIP[usize::from(a)];
+                        let unpre =
+                            |c: u8| (((u32::from(c) * r + (1 << 15)) >> 16).min(255)) as u8;
+                        [unpre(c0), unpre(c1), unpre(c2), a]
+                    }
+                };
+            }
+        }
+    }
+
     /// Shapes this frame as `width`×`height` of the one-plane packed
     /// `format` and returns its pixels, rows `linesize` apart, for the caller
     /// to fill in place of [`copy_from`](Self::copy_from), keeping the

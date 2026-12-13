@@ -507,6 +507,23 @@ pub fn push_video(sender: &Sender, frame: &VideoFrame<'_>) {
     }
 }
 
+/// Copies `frame` into `owned` while unpremultiplying BGRA/RGBA alpha, then
+/// swaps `owned` into `sender` without a second copy.
+pub fn push_unpremultiplied_video(
+    sender: &Sender,
+    frame: &VideoFrame<'_>,
+    owned: &mut OwnedFrame,
+) {
+    if let Some(frame_ref) = bridge::frame_ref(frame) {
+        owned.copy_from_unpremultiplied(&frame_ref);
+        sender.push_owned_video(
+            owned,
+            frame.timestamp(),
+            &bridge::color_info(frame.color()),
+        );
+    }
+}
+
 /// Faster Frame Capture's sink: each frame is read back (NV12 converted on
 /// the GPU, or the canvas as packed BGRX) straight into `frame`, which the
 /// sender then takes without copying it again, stamped with the colour the

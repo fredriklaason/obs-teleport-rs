@@ -7,6 +7,7 @@ use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use engine::media::OwnedFrame;
 use engine::proto::Codec;
 use obs::{
     AudioFrame, DataRef, Properties, RawVideoTap, SourceHandle, SourceRef, VideoFormat, View,
@@ -131,8 +132,14 @@ impl AnySourceFilter {
             .filter(|f| bridge::pixel_format(*f).is_some())
             .unwrap_or(VideoFormat::I420);
         let sender = self.sender.slot().clone();
+        let owned = Mutex::new(OwnedFrame::new());
         showing.tap = RawVideoTap::new(video, Some(format), move |frame| {
-            sender.with(|s| sender::push_video(s, frame));
+            if transparent {
+                let mut owned = owned.lock().unwrap_or_else(PoisonError::into_inner);
+                sender.with(|s| sender::push_unpremultiplied_video(s, frame, &mut owned));
+            } else {
+                sender.with(|s| sender::push_video(s, frame));
+            }
         });
         released
     }
@@ -173,7 +180,7 @@ impl ViewFilter for AnySourceFilter {
             props
                 .add_bool(TRANSPARENCY, "Keep Transparency")
                 .long_description(
-                    "Keep transparent backgrounds on overlays. This uses more CPU and bandwidth, and soft edges may look darker.",
+                    "Keep transparent backgrounds on overlays. This uses more CPU and bandwidth.",
                 );
         });
         sender::advanced_properties(props, |_| {});

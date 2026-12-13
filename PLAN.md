@@ -69,8 +69,8 @@ Base commit: `2296b0d` (`main`)
 
 - [x] **3.1 Full-packet cubic/Hermite audio drift resampling** (`crates/engine/src/audio_timeline.rs`)
   - Replaced mid-packet linear interpolation in `stretch()` with full-packet 4-point Catmull-Rom cubic Hermite interpolation (preserving exact endpoints, constants, and linear ramps; >50 dB SNR at 4 kHz and >25 dB at 10 kHz; reduces ±1-sample pitch step on 1024 frames from 1.56% to 0.098%). Verified with 10,000 simulated streams (`--simulate 10000 --seed 42`).
-- [ ] **3.2 Unpremultiply BGRA alpha on `AnySourceFilter` ("Keep Transparency")** (`crates/media/src/jpeg.rs`, `crates/plugin/src/any_source.rs`)
-  - Unpremultiply RGB by alpha before encoding BGRA from `obs_view` so semi-transparent edges no longer darken on the receiver.
+- [x] **3.2 Unpremultiply BGRA alpha on `AnySourceFilter` ("Keep Transparency")** (`crates/media/src/frame.rs`, `crates/plugin/src/sender.rs`, `crates/plugin/src/any_source.rs`)
+  - Added division-free fixed-point `OwnedFrame::copy_from_unpremultiplied` (verified bit-exact against integer rounding across all 65,536 `(c, a)` pairs) and wired `AnySourceFilter` "Keep Transparency" to unpremultiply `obs_view`'s premultiplied BGRA in a single pass via `push_owned_video`, eliminating dark halos on soft semi-transparent edges.
 - [ ] **3.3 Screen-tuned chroma AC & DC static Huffman tables** (`crates/media/src/jpeg/planar.c`)
   - Measure and install screen/gameplay-tuned static Huffman tables for chroma AC and luma/chroma DC (keeping 100% baseline JPEG compatibility and single-pass encode). Benchmark bitrate & PSNR across the 22-image / harness test suite.
 - [ ] **3.4 Broader CBR filler stripping & smoother adaptive bitrate / JPEG governor** (`crates/engine/src/sender/filler.rs`, `crates/engine/src/sender/bitrate.rs`, `crates/engine/src/governor.rs`)
