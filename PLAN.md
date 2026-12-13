@@ -33,7 +33,7 @@ Base commit: `2296b0d` (`main`)
   - Wrap `run(&shared)` in a restart loop (honoring `queue.stop`, matching Decision D7) so a single panic doesn't permanently freeze video for the source's lifetime.
 - [x] **1.5 Eliminate detached connect/probe threads in `race()` and `Attempt::start()`** (`crates/engine/src/receiver.rs`)
   - Replace up to 32 detached `teleport-connect` / `teleport-try` threads per attempt with non-blocking `socket2` sockets polled on the existing thread (`poll` / `WSAPoll`), eliminating detached threads that can outlive `Receiver::drop` / plugin unload and reducing thread churn during periodic Wi-Fi→wired checks.
-- [ ] **1.6 Remove real-time OBS thread lock contention on `Sender::push_video` / `push_audio`** (`crates/engine/src/sender.rs`)
+- [x] **1.6 Remove real-time OBS thread lock contention on `Sender::push_video` / `push_audio`** (`crates/engine/src/sender.rs`)
   - Track active video receiver count and audio track mask with atomics for zero-lock fast-path early return, and switch `conns` from `Mutex<Vec<Arc<Conn>>>` to `RwLock<Vec<Arc<Conn>>>` so real-time audio/video pushes don't block each other or UI snapshots.
 - [ ] **1.7 `MainReadback` dynamic unsupported-format fallback & `CONVERTER` cleanup** (`crates/obs/src/readback.rs`, `crates/plugin/src/program.rs`, `crates/plugin/src/lib.rs`)
   - Signal fallback to `RawCanvasOutput` if OBS switches to a non-8-bit/HDR canvas while `MainReadback` is running; clean up cached `CONVERTER` on `obs_module_unload`; also subscribe to main `video_reset` where appropriate.

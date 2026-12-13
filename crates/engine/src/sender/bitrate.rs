@@ -1,6 +1,6 @@
 //! Feedback for a live, dynamically adjustable OBS encoder. The transport
 //! still sees complete access units. Never shed individual reference frames.
-use super::{Kind, Sender, clock, lock};
+use super::{Kind, Sender, clock, lock, read_lock};
 use std::sync::atomic::Ordering;
 
 const MS: u64 = 1_000_000;
@@ -56,7 +56,7 @@ impl Bitrate {
             return None;
         }
         let since = std::mem::replace(&mut self.last_check, now);
-        let pressure = lock(&sender.shared.conns)
+        let pressure = read_lock(&sender.shared.conns)
             .iter()
             .filter(|c| c.video && now.saturating_sub(c.heard_ns.load(Ordering::Relaxed)) < LIVE_NS)
             .map(|c| {

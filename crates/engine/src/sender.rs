@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,9 @@ use crate::clock;
 use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor, Load};
 use crate::tcpinfo::{self, TcpLog};
-use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock};
+use crate::util::{
+    Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock, read_lock, write_lock,
+};
 
 /// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -109,8 +111,13 @@ pub struct Sender {
 struct Shared {
     config: SenderConfig,
     stop: AtomicBool,
-    /// Receivers that completed the handshake.
-    conns: Mutex<Vec<Arc<Conn>>>,
+    /// Receivers that completed the handshake. Read-mostly so OBS's real-time
+    /// audio/video threads never block each other or UI snapshots.
+    conns: RwLock<Vec<Arc<Conn>>>,
+    /// Cached counts/masks updated under `conns.write()` for lock-free early
+    /// return on OBS's real-time threads.
+    video_receivers: AtomicUsize,
+    audio_tracks_wanted: AtomicU8,
     /// Every accepted socket until its connection thread ends, so `Drop` can
     /// shut down sockets still in the handshake. A socket that is still
     /// handshaking carries its deadline; the accept loop shuts it down when
@@ -215,7 +222,9 @@ impl Sender {
             on_receivers: Box::new(on_receivers),
             notify: Mutex::new(()),
             stop: AtomicBool::new(false),
-            conns: Mutex::new(Vec::new()),
+            conns: RwLock::new(Vec::new()),
+            video_receivers: AtomicUsize::new(0),
+            audio_tracks_wanted: AtomicU8::new(0),
             // Announces the configured audio tracks up front, so a receiver
             // knows which tracks exist before any audio arrives.
             stream: Mutex::new(Some(stream_info)),
@@ -263,12 +272,15 @@ impl Sender {
 
     /// Receivers that completed the handshake.
     pub fn receiver_count(&self) -> usize {
-        lock(&self.shared.conns).len()
+        read_lock(&self.shared.conns).len()
     }
 
     /// Connected receivers, for the Tools dialog.
     pub fn receivers(&self) -> Vec<ReceiverInfo> {
-        lock(&self.shared.conns).iter().map(|c| c.info()).collect()
+        read_lock(&self.shared.conns)
+            .iter()
+            .map(|c| c.info())
+            .collect()
     }
 
     /// Frames dropped because encoders or receivers could not keep up.
@@ -315,7 +327,7 @@ impl Sender {
         let shared = &self.shared;
         if !shared.config.has_video
             || shared.config.codec != Codec::Jpeg
-            || !lock(&shared.conns).iter().any(|c| c.video)
+            || shared.video_receivers.load(Ordering::Relaxed) == 0
         {
             return;
         }
@@ -426,7 +438,7 @@ impl Sender {
         let shared = &self.shared;
         if track >= proto::MAX_AUDIO_TRACKS
             || shared.config.audio_tracks & (1 << track) == 0
-            || !lock(&shared.conns).iter().any(|c| c.wants(track))
+            || shared.audio_tracks_wanted.load(Ordering::Relaxed) & (1 << track) == 0
         {
             return;
         }
@@ -447,7 +459,13 @@ impl Drop for Sender {
         self.jobs.take();
         // `serve` registers under these locks only while `stop` is unset, so
         // nothing registers after these drains.
-        for conn in lock(&self.shared.conns).drain(..) {
+        let drained: Vec<_> = {
+            let mut conns = write_lock(&self.shared.conns);
+            let drained = conns.drain(..).collect();
+            self.shared.refresh_audience(&conns);
+            drained
+        };
+        for conn in drained {
             conn.close();
         }
         for (_, (socket, _)) in lock(&self.shared.sockets).drain() {
@@ -465,13 +483,21 @@ impl Drop for Sender {
 }
 
 impl Shared {
+    /// Updates lock-free audience hints from `conns`. Caller holds `conns` write lock.
+    fn refresh_audience(&self, conns: &[Arc<Conn>]) {
+        let video = conns.iter().filter(|c| c.video).count();
+        let tracks = conns.iter().fold(0u8, |mask, c| mask | c.tracks);
+        self.video_receivers.store(video, Ordering::Release);
+        self.audio_tracks_wanted.store(tracks, Ordering::Release);
+    }
+
     /// Reports the current counts. Serialized and read inside the lock, so
     /// the last report always carries the final counts even when connects
     /// and disconnects race.
     fn receivers_changed(&self) {
         let _serial = lock(&self.notify);
         let receivers = {
-            let conns = lock(&self.conns);
+            let conns = read_lock(&self.conns);
             Receivers {
                 all: conns.len(),
                 video: conns.iter().filter(|c| c.video).count(),
@@ -514,7 +540,7 @@ impl Shared {
     /// The busiest video receiver, including links too full to raise quality.
     fn network_load(&self, now: u64) -> Load {
         let interval = self.frame_interval_ns();
-        let conns = lock(&self.conns);
+        let conns = read_lock(&self.conns);
         // Ask every receiver, not just until one is busy: asking resets
         // each one's "since last asked".
         conns
@@ -548,7 +574,7 @@ impl Shared {
         let mut bytes = Vec::new();
         if proto::encode(&Message::StreamInfo(info.clone()), &mut bytes).is_ok() {
             let bytes = Arc::new(bytes);
-            for conn in lock(&self.conns).iter() {
+            for conn in read_lock(&self.conns).iter() {
                 conn.push(Item::control(bytes.clone()), self.context());
             }
         }
@@ -573,7 +599,7 @@ impl Shared {
     }
 
     fn broadcast_to(&self, item: Item, to: impl Fn(&Conn) -> bool) {
-        for conn in lock(&self.conns).iter().filter(|c| to(c)) {
+        for conn in read_lock(&self.conns).iter().filter(|c| to(c)) {
             conn.push(item.clone(), self.context());
         }
     }
@@ -581,7 +607,7 @@ impl Shared {
     /// Whether any video receiver takes frames in parts, and any takes
     /// them whole.
     fn audience(&self) -> (bool, bool) {
-        let conns = lock(&self.conns);
+        let conns = read_lock(&self.conns);
         let mut video = conns.iter().filter(|c| c.video);
         (video.clone().any(|c| c.parts), video.any(|c| !c.parts))
     }
@@ -1025,7 +1051,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             }
         }
         shared.send_gop(&conn);
-        let mut conns = lock(&shared.conns);
+        let mut conns = write_lock(&shared.conns);
         if shared.stop.load(Ordering::Acquire) {
             drop(conns);
             conn.close();
@@ -1033,6 +1059,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             return;
         }
         conns.push(conn.clone());
+        shared.refresh_audience(&conns);
     }
     shared.receivers_changed();
     log::info!(
@@ -1075,7 +1102,11 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         }
     }
 
-    lock(&shared.conns).retain(|c| !Arc::ptr_eq(c, &conn));
+    {
+        let mut conns = write_lock(&shared.conns);
+        conns.retain(|c| !Arc::ptr_eq(c, &conn));
+        shared.refresh_audience(&conns);
+    }
     shared.receivers_changed();
     conn.close();
     let _ = writer_thread.join();
