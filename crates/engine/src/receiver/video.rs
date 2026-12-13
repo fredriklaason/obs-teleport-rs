@@ -181,13 +181,18 @@ pub(super) fn stream_decode_worker(shared: &Shared, jobs: &Rx<Job>) {
                 let started = Instant::now();
                 let mut out = false;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    o.decoder.decode(&job.data, &mut |decoded| {
+                    let mut on_frame = |decoded: &FrameRef<'_>| {
                         if job.catch_up {
                             return;
                         }
                         picture.copy_from(decoded);
                         out = true;
-                    })
+                    };
+                    if job.keyframe {
+                        o.decoder.decode_keyframe(&job.data, &mut on_frame)
+                    } else {
+                        o.decoder.decode(&job.data, &mut on_frame)
+                    }
                 }));
                 decode_ns = started.elapsed().as_nanos() as u64;
                 match result {

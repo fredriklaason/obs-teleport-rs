@@ -161,3 +161,47 @@ fn decoding_resumes_at_the_next_keyframe_after_garbage() {
         assert!(luma.abs_diff(expected) <= 3, "{lumas:?}");
     }
 }
+
+#[test]
+fn mid_stream_corrupt_keyframe_preserves_hardware_and_reopen_recovers() {
+    if skip() {
+        return;
+    }
+    let pkts = packets("h264.packets");
+    let mut decoder = VideoDecoder::new(VideoCodec::H264, &[], true).unwrap();
+    let mut count = 0;
+    decoder
+        .decode_keyframe(&pkts[0].1, &mut |_| count += 1)
+        .unwrap();
+    assert_eq!(count, 1);
+    let was_hw = decoder.is_hardware();
+
+    // Corrupt keyframe after valid frames: fails, but must not permanently
+    // downgrade a working hardware decoder to software.
+    assert!(
+        decoder
+            .decode_keyframe(&[0, 0, 0, 1, 0x65, 0xff, 0x00], &mut |_| {})
+            .is_err()
+    );
+    if was_hw {
+        assert!(decoder.has_hardware());
+    }
+
+    // Next valid keyframe still decodes cleanly (and on hardware if available).
+    let mut recovered = 0;
+    decoder
+        .decode_keyframe(&pkts[5].1, &mut |_| recovered += 1)
+        .unwrap();
+    assert_eq!(recovered, 1);
+    assert_eq!(decoder.is_hardware(), was_hw);
+
+    // Explicit software reopen works mid-stream as well.
+    decoder.reopen(false).unwrap();
+    assert!(!decoder.has_hardware());
+    let mut sw_frames = 0;
+    decoder
+        .decode_keyframe(&pkts[0].1, &mut |_| sw_frames += 1)
+        .unwrap();
+    assert_eq!(sw_frames, 1);
+    assert!(!decoder.is_hardware());
+}
