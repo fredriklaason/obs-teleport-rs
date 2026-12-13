@@ -20,7 +20,7 @@
 //!   appends a row per minute to `soak.csv` (see `soak.rs`). With `--fast`
 //!   it pushes video as fast as the harness can while using at most
 //!   `--cpu` percent of the machine (default 50).
-//! - `--chaos` streams each scenario (default `game-1080p60`, plus
+//! - `--chaos` (alias `--xqc`) streams each scenario (default `game-1080p60`, plus
 //!   `h264-game-1080p60` where VideoToolbox exists) for the duration while
 //!   seeded faults fire (see `chaos.rs`).
 //! - `--sync` checks that an audio-only receiver stamps audio within 1 ms
@@ -215,7 +215,7 @@ fn parse() -> Result<Args, String> {
                 }
                 args.cpu = Some(cpu);
             }
-            "--chaos" => args.chaos = Some(live::parse_duration(&value()?)?),
+            "--chaos" | "--xqc" => args.chaos = Some(live::parse_duration(&value()?)?),
             "--sync" => args.sync = Some(live::parse_duration(&value()?)?),
             "--rate" => args.rate = true,
             "--simulate" | "--replay" | "--minimize" => {
