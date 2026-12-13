@@ -4,11 +4,15 @@ use super::{Kind, Sender, clock, lock, read_lock};
 use std::sync::atomic::Ordering;
 
 const MS: u64 = 1_000_000;
-const MIN_KBPS: u32 = 8_000;
+const MIN_KBPS: u32 = 4_000;
 const START_KBPS: u32 = 16_000;
 /// A large backlog must drain before the 500 ms sender queue overflows.
 /// Halving a high target several times can take longer than a GOP.
 const DRAIN_KBPS: u32 = 12_000;
+/// Intermediate drain step before dropping all the way to [`MIN_KBPS`], so a
+/// transient backlog on a fast link does not collapse straight to poor-Wi-Fi
+/// rates while a genuinely slow Wi-Fi link can still drain down to 4 Mbit/s.
+const LOW_DRAIN_KBPS: u32 = 8_000;
 /// Roughly one poll per picture at 60 fps, including bursty callbacks.
 const CHECK_NS: u64 = 15 * MS;
 /// Three missed ping intervals indicate a path we should stop following.
@@ -80,6 +84,8 @@ impl Bitrate {
                 self.clear_since = None;
                 self.current = if self.current > DRAIN_KBPS {
                     DRAIN_KBPS
+                } else if self.current > LOW_DRAIN_KBPS {
+                    LOW_DRAIN_KBPS
                 } else {
                     MIN_KBPS.min(self.current)
                 };
@@ -166,12 +172,13 @@ mod tests {
         );
         assert_eq!(rate.step(4300 * MS, pressure(0, report, true)), None);
         assert_eq!(rate.step(4800 * MS, pressure(0, report, false)), None);
-        assert_eq!(rate.step(5100 * MS, pressure(0, report, true)), Some(8_000));
-        assert_eq!(rate.step(6100 * MS, pressure(0, report, true)), None);
-        assert_eq!(rate.step(7000 * MS, Pressure::Clear), None);
-        assert_eq!(rate.step(8900 * MS, Pressure::Hold), None);
-        assert_eq!(rate.step(9000 * MS, Pressure::Clear), None);
-        assert_eq!(rate.step(11000 * MS, Pressure::Clear), Some(10_666));
+        assert_eq!(rate.step(5100 * MS, pressure(0, report, true)), Some(6_250));
+        assert_eq!(rate.step(6100 * MS, pressure(0, report, true)), Some(4_000));
+        assert_eq!(rate.step(7100 * MS, pressure(0, report, true)), None);
+        assert_eq!(rate.step(8000 * MS, Pressure::Clear), None);
+        assert_eq!(rate.step(9900 * MS, Pressure::Hold), None);
+        assert_eq!(rate.step(10000 * MS, Pressure::Clear), None);
+        assert_eq!(rate.step(12000 * MS, Pressure::Clear), Some(5_333));
     }
 
     #[test]
@@ -189,11 +196,15 @@ mod tests {
             rate.step(16_030 * MS, pressure(90 * MS, None, false)),
             Some(8_000)
         );
-        assert_eq!(rate.step(16_050 * MS, pressure(90 * MS, None, false)), None);
+        assert_eq!(
+            rate.step(16_050 * MS, pressure(90 * MS, None, false)),
+            Some(4_000)
+        );
+        assert_eq!(rate.step(16_070 * MS, pressure(90 * MS, None, false)), None);
         assert_eq!(rate.step(16_500 * MS, pressure(0, None, false)), None);
         assert_eq!(
             rate.step(18_500 * MS, pressure(0, None, false)),
-            Some(10_666)
+            Some(5_333)
         );
     }
 
@@ -213,8 +224,8 @@ mod tests {
 
     #[test]
     fn low_ceiling_is_respected_even_during_congestion() {
-        let mut rate = Bitrate::new(5_000);
-        assert_eq!(rate.kbps(), 5_000);
+        let mut rate = Bitrate::new(3_000);
+        assert_eq!(rate.kbps(), 3_000);
         assert_eq!(rate.step(0, Pressure::Reduce), None);
         assert_eq!(rate.step(1000 * MS, Pressure::Clear), None);
         assert_eq!(rate.step(4000 * MS, Pressure::Clear), None);
