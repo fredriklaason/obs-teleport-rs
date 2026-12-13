@@ -136,6 +136,73 @@ pub(crate) fn prologue(receiver: &proto::Hello, sender: &proto::Hello) -> Vec<u8
     bytes
 }
 
+/// Whether a non-blocking `connect` error means the handshake is still in progress.
+pub(crate) fn connect_in_progress(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EINPROGRESS)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAEINPROGRESS, WSAEWOULDBLOCK};
+        matches!(err.raw_os_error(), Some(WSAEWOULDBLOCK | WSAEINPROGRESS))
+    }
+}
+
+/// Polls non-blocking sockets waiting for TCP connect completion (writable or
+/// error/hangup) up to `timeout`. Writes `true` into `ready[i]` for every
+/// socket that completed.
+pub(crate) fn poll_connect(sockets: &[&socket2::Socket], timeout: Duration, ready: &mut [bool]) {
+    debug_assert_eq!(sockets.len(), ready.len());
+    ready.fill(false);
+    if sockets.is_empty() {
+        return;
+    }
+    let timeout_ms = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut fds: Vec<libc::pollfd> = sockets
+            .iter()
+            .map(|s| libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is valid for `fds.len()` entries for the duration of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if n > 0 {
+            for (fd, slot) in fds.iter().zip(ready.iter_mut()) {
+                *slot = fd.revents != 0;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{POLLWRNORM, WSAPOLLFD, WSAPoll};
+        let mut fds: Vec<WSAPOLLFD> = sockets
+            .iter()
+            .map(|s| WSAPOLLFD {
+                fd: s.as_raw_socket() as usize,
+                events: POLLWRNORM as i16,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is valid for `fds.len()` entries for the duration of the call.
+        let n = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+        if n > 0 {
+            for (fd, slot) in fds.iter().zip(ready.iter_mut()) {
+                *slot = fd.revents != 0;
+            }
+        }
+    }
+}
+
 /// Runs a worker loop until it returns, starting it again after a panic
 /// (docs/DESIGN.md D7): the panic costs the item it was on, not the source
 /// or sender. Whatever state the worker keeps (a codec, a reused frame)

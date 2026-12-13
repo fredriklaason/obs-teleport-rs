@@ -1004,31 +1004,43 @@ struct Raced {
     failed: Vec<(SocketAddr, io::ErrorKind)>,
 }
 
-/// Connects to every candidate at once and
+/// Connects to every candidate at once with non-blocking sockets and
 /// keeps the best that answers within [`RACE_GRACE`] of the first: wired
 /// before Wi-Fi, faster before slower, then quicker to answer. A sender seen
 /// over Wi-Fi and over a direct cable is received over the cable, at once
 /// and with nothing to set up. Returns early, with nothing, on `stop`.
 fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> Raced {
     let started = Instant::now();
-    let (tx, rx) = bounded(candidates.len().max(1));
-    for &addr in candidates {
-        let tx = tx.clone();
-        // Each attempt ends within CONNECT_TIMEOUT; one still running when
-        // the race is decided finishes alone and its socket is dropped.
-        let spawned = spawn("teleport-connect", move || {
-            let _ = tx.send((addr, connect(addr, bind), started.elapsed()));
-        });
-        if let Err(e) = spawned {
-            log::warn!("cannot try {addr}: {e}");
-        }
-    }
-    drop(tx);
-
     let mut paths = Vec::new();
     let mut failed = Vec::new();
-    let mut decide_at = started + CONNECT_TIMEOUT + RACE_GRACE;
-    loop {
+    let mut pending: Vec<(SocketAddr, socket2::Socket)> = Vec::new();
+    let mut decide_at = started + CONNECT_TIMEOUT;
+
+    let mut record_ready = |addr: SocketAddr, stream: TcpStream, decide_at: &mut Instant| {
+        let link = stream
+            .local_addr()
+            .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
+        if paths.is_empty() {
+            *decide_at = (*decide_at).min(Instant::now() + RACE_GRACE);
+        }
+        paths.push(Path {
+            stream,
+            addr,
+            link,
+            took: started.elapsed(),
+        });
+    };
+
+    for &addr in candidates {
+        match start_connect(addr, bind) {
+            Ok(Connecting::Ready(stream)) => record_ready(addr, stream, &mut decide_at),
+            Ok(Connecting::Pending(socket)) => pending.push((addr, socket)),
+            Err(e) => failed.push((addr, e.kind())),
+        }
+    }
+
+    let mut ready = Vec::new();
+    while !pending.is_empty() {
         if stop.load(Ordering::Acquire) {
             return Raced {
                 best: None,
@@ -1039,31 +1051,29 @@ fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> R
         if now >= decide_at {
             break;
         }
-        match rx.recv_timeout((decide_at - now).min(Duration::from_millis(50))) {
-            Ok((addr, Ok(stream), took)) => {
-                let link = stream
-                    .local_addr()
-                    .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
-                if paths.is_empty() {
-                    decide_at = decide_at.min(Instant::now() + RACE_GRACE);
+        let wait = (decide_at - now).min(Duration::from_millis(50));
+        let refs: Vec<&socket2::Socket> = pending.iter().map(|(_, s)| s).collect();
+        ready.resize(refs.len(), false);
+        crate::util::poll_connect(&refs, wait, &mut ready);
+        let mut i = 0;
+        let mut r = 0;
+        while i < pending.len() {
+            let is_ready = ready[r];
+            r += 1;
+            if is_ready {
+                let (addr, socket) = pending.swap_remove(i);
+                match finish_connect(socket) {
+                    Ok(stream) => record_ready(addr, stream, &mut decide_at),
+                    Err(e) => failed.push((addr, e.kind())),
                 }
-                paths.push(Path {
-                    stream,
-                    addr,
-                    link,
-                    took,
-                });
+            } else {
+                i += 1;
             }
-            Ok((addr, Err(e), _)) => failed.push((addr, e.kind())),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
-    // Attempts still running when the race is decided count as timed out.
-    for &addr in candidates {
-        if !paths.iter().any(|p| p.addr == addr) && !failed.iter().any(|(a, _)| *a == addr) {
-            failed.push((addr, io::ErrorKind::TimedOut));
-        }
+    // Attempts still pending when the race is decided count as timed out.
+    for (addr, _) in pending {
+        failed.push((addr, io::ErrorKind::TimedOut));
     }
     paths.sort_by_key(|p| rank(p.link, p.took));
     if paths.len() > 1 {
@@ -1085,6 +1095,42 @@ fn race(candidates: &[SocketAddr], bind: Option<IpAddr>, stop: &AtomicBool) -> R
         best: (!paths.is_empty()).then(|| paths.swap_remove(0)),
         failed,
     }
+}
+
+enum Connecting {
+    Ready(TcpStream),
+    Pending(socket2::Socket),
+}
+
+/// Starts a non-blocking TCP connect to `addr`, from `bind` if given.
+fn start_connect(addr: SocketAddr, bind: Option<IpAddr>) -> io::Result<Connecting> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    if let Some(ip) = bind {
+        socket.bind(&SocketAddr::new(ip, 0).into())?;
+    }
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {
+            socket.set_nonblocking(false)?;
+            Ok(Connecting::Ready(socket.into()))
+        }
+        Err(e) if crate::util::connect_in_progress(&e) => Ok(Connecting::Pending(socket)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Finishes a non-blocking connect once `poll_connect` marks it ready.
+fn finish_connect(socket: socket2::Socket) -> io::Result<TcpStream> {
+    if let Some(err) = socket.take_error()? {
+        return Err(err);
+    }
+    let _ = socket.peer_addr()?;
+    socket.set_nonblocking(false)?;
+    Ok(socket.into())
 }
 
 /// Sort key of a path: lower is better.
@@ -1144,21 +1190,6 @@ fn blocked_cable(failed: &[(SocketAddr, io::ErrorKind)]) -> Option<SocketAddr> {
             })
         })
         .map(|(addr, _)| *addr)
-}
-
-/// Connects within [`CONNECT_TIMEOUT`], from `bind` if given.
-fn connect(addr: SocketAddr, bind: Option<IpAddr>) -> io::Result<TcpStream> {
-    let Some(ip) = bind else {
-        return TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
-    };
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.bind(&SocketAddr::new(ip, 0).into())?;
-    socket.connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
-    Ok(socket.into())
 }
 
 /// Addresses to try, best first.
@@ -2314,15 +2345,17 @@ impl<R: Read> Read for Resume<R> {
 }
 
 /// The sender's other addresses being tried beside a quiet connection:
-/// each connects and runs the handshake on a thread of its own, and the
-/// first through is taken (any path beats a dead one, so there is no
-/// [`RACE_GRACE`]). Dropping it ends the tries: the sockets that connected
-/// are shut down, so a handshake waiting on one returns at once.
+/// non-blocking connects are polled on one worker thread, and each path that
+/// connects (and beats `better_than`) runs its handshake on a tracked child
+/// thread. The first through is taken (any path beats a dead one, so there is
+/// no [`RACE_GRACE`]). Dropping it cancels polling, shuts down connected
+/// sockets and joins every thread (no detached threads).
 struct Attempt {
     answers: Rx<Answer>,
     cancel: Arc<AtomicBool>,
     /// Each try's socket once connected, by candidate.
     sockets: Arc<Mutex<Vec<Option<TcpStream>>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 /// A path that answered, through its handshake.
@@ -2355,29 +2388,22 @@ impl Attempt {
         let sockets = Arc::new(Mutex::new(
             (0..candidates.len()).map(|_| None).collect::<Vec<_>>(),
         ));
-        for (index, &addr) in candidates.iter().enumerate() {
-            let (tx, cancel, sockets, asks) =
-                (tx.clone(), cancel.clone(), sockets.clone(), asks.clone());
-            // As in `race`, a try holds nothing of the receiver's and ends
-            // within CONNECT_TIMEOUT of being dropped, so it is not joined.
-            // It does not log: it may outlive the receiver by that much.
-            let spawned = spawn("teleport-try", move || {
+        let candidates = candidates.to_vec();
+        let thread = {
+            let (cancel, sockets, asks) = (cancel.clone(), sockets.clone(), asks.clone());
+            spawn("teleport-try", move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(answer) =
-                        try_path(index, addr, bind, better_than, &asks, &cancel, &sockets)
-                    {
-                        let _ = tx.send(answer);
-                    }
+                    run_attempt(&candidates, bind, better_than, &asks, &cancel, &sockets, tx);
                 }));
-            });
-            if let Err(e) = spawned {
-                log::warn!("cannot try {addr}: {e}");
-            }
-        }
+            })
+            .inspect_err(|e| log::warn!("cannot start path probe: {e}"))
+            .ok()
+        };
         Attempt {
             answers,
             cancel,
             sockets,
+            thread,
         }
     }
 
@@ -2399,46 +2425,116 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        for socket in lock(&self.sockets).iter().flatten() {
-            hang_up(socket);
+        {
+            // Setting cancel under the sockets lock guarantees no handshake
+            // worker can register a socket after this loop without seeing it.
+            let sockets = lock(&self.sockets);
+            self.cancel.store(true, Ordering::Release);
+            for socket in sockets.iter().flatten() {
+                hang_up(socket);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
-/// Connects to `addr` and runs the handshake, unless cancelled meanwhile.
-fn try_path(
-    index: usize,
-    addr: SocketAddr,
+/// Polls non-blocking connects for `candidates` and handshakes each path that
+/// connects and satisfies `better_than`, joining all handshake threads before
+/// returning.
+fn run_attempt(
+    candidates: &[SocketAddr],
     bind: Option<IpAddr>,
     better_than: Option<Link>,
     asks: &Asks,
-    cancel: &AtomicBool,
-    sockets: &Mutex<Vec<Option<TcpStream>>>,
-) -> Option<Answer> {
-    let stream = connect(addr, bind).ok()?;
-    let link = stream
-        .local_addr()
-        .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
-    if better_than.is_some_and(|than| medium_rank(link.medium) >= medium_rank(than.medium)) {
-        return None;
-    }
-    {
-        // Under the lock the canceller shuts sockets down with: either this
-        // one is shut down with them, or it sees the cancel.
-        let mut sockets = lock(sockets);
-        if cancel.load(Ordering::Acquire) {
-            return None;
+    cancel: &Arc<AtomicBool>,
+    sockets: &Arc<Mutex<Vec<Option<TcpStream>>>>,
+    tx: Tx<Answer>,
+) {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut pending: Vec<(usize, SocketAddr, socket2::Socket)> = Vec::new();
+    let mut handshakes: Vec<JoinHandle<()>> = Vec::new();
+
+    let mut launch = |index: usize, addr: SocketAddr, stream: TcpStream| {
+        let link = stream
+            .local_addr()
+            .map_or(Link::UNKNOWN, |local| netinfo::link_of(local.ip()));
+        if better_than.is_some_and(|than| medium_rank(link.medium) >= medium_rank(than.medium)) {
+            return;
         }
-        *sockets.get_mut(index)? = Some(stream.try_clone().ok()?);
+        {
+            let mut guard = lock(sockets);
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(clone) = stream.try_clone() else {
+                return;
+            };
+            if let Some(slot) = guard.get_mut(index) {
+                *slot = Some(clone);
+            } else {
+                return;
+            }
+        }
+        let (asks, tx) = (asks.clone(), tx.clone());
+        if let Ok(handle) = spawn("teleport-handshake", move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(conn) = handshake(&asks, stream) {
+                    let _ = tx.send(Answer {
+                        index,
+                        addr,
+                        link,
+                        conn,
+                    });
+                }
+            }));
+        }) {
+            handshakes.push(handle);
+        }
+    };
+
+    for (index, &addr) in candidates.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        match start_connect(addr, bind) {
+            Ok(Connecting::Ready(stream)) => launch(index, addr, stream),
+            Ok(Connecting::Pending(socket)) => pending.push((index, addr, socket)),
+            Err(_) => {}
+        }
     }
-    let conn = handshake(asks, stream).ok()?;
-    Some(Answer {
-        index,
-        addr,
-        link,
-        conn,
-    })
+
+    let mut ready = Vec::new();
+    while !pending.is_empty() && !cancel.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(25));
+        let refs: Vec<&socket2::Socket> = pending.iter().map(|(_, _, s)| s).collect();
+        ready.resize(refs.len(), false);
+        crate::util::poll_connect(&refs, wait, &mut ready);
+        let mut i = 0;
+        let mut r = 0;
+        while i < pending.len() {
+            let is_ready = ready[r];
+            r += 1;
+            if is_ready {
+                let (index, addr, socket) = pending.swap_remove(i);
+                if let Ok(stream) = finish_connect(socket) {
+                    launch(index, addr, stream);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    drop(pending);
+    drop(tx);
+    for handle in handshakes {
+        let _ = handle.join();
+    }
 }
 
 /// One clock estimate per sender id in this process, shared by every
