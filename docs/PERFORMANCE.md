@@ -7,6 +7,61 @@ the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
+## Frame delivery and 4:4:4 JPEG in 1.8.7
+
+On 2026-12-13 we measured the 1.8.7 pipeline on the same Apple M5 Pro
+(18 cores, 1 kept busy, `--seconds 8`) after adding the direct `libjpeg`
+planar strip decoder with header-table reuse, NEON/SSE2 pixel/alpha
+kernels, `write_vectored` batching, lock-free receiver payload buffer
+recycling, and planar 4:4:4 / 4:2:2 JPEG encoding with screen-tuned
+tables.
+
+| Stream | Link | Latency p50 / p95 | Encode / decode | Bitrate | CPU |
+|---|---|---:|---:|---:|---:|
+| 1080p60, JPEG 90 | localhost | 1.1 / 1.3 ms | 0.6 / 0.3 ms | 318 Mbit/s | 3.1 % |
+| 1440p60, JPEG 90 | 940 Mbit/s | 9.7 / 10.8 ms | 0.7 / 0.1 ms | 492 Mbit/s | 7.7 % |
+| 1440p60, JPEG 90 | 2,350 Mbit/s | **4.4 / 4.6 ms** | 0.7 / 0.1 ms | 492 Mbit/s | 6.1 % |
+| 1440p60, JPEG 95 | 2,350 Mbit/s | **6.4 / 6.6 ms** | 0.8 / 0.2 ms | 750 Mbit/s | 8.0 % |
+| 4K60, JPEG 90 | localhost | 2.8 / 3.1 ms | 1.5 / 0.7 ms | 914 Mbit/s | 9.8 % |
+
+All runs delivered 480/480 frames and 375/375 exact audio packets with
+0 missing.
+
+### 4:4:4 vs 4:2:0 at 1440p60 (offline RGB PSNR)
+
+Extending `media::jpeg::planar` (screen-tuned quant and luma AC Huffman
+tables) to 4:4:4 (`I444`) and pairing it with GPU `I444` capture under
+**Faster Frame Capture → Full colour (4:4:4)** keeps bandwidth well
+within 2.5 GbE while dramatically sharpening coloured HUD text and thin
+UI lines compared with 4:2:0 (`NV12`):
+
+| Format & quality | Gameplay pan Mbit/s | Gameplay RGB PSNR | Test card Mbit/s | Test card RGB PSNR |
+|---|---:|---:|---:|---:|
+| 4:2:0 (`NV12`) Q90 | 492 Mbit/s | 34.4 dB | 380 Mbit/s | 21.3 dB |
+| 4:2:0 (`NV12`) Q95 | 750 Mbit/s | 35.6 dB | 578 Mbit/s | 21.4 dB |
+| 4:4:4 (`I444`) Q85 | 497 Mbit/s | 34.9 dB | 401 Mbit/s | 38.2 dB |
+| 4:4:4 (`I444`) Q90 | 641 Mbit/s | **37.0 dB** | 496 Mbit/s | **39.8 dB** |
+
+At 1440p60 Q90, 4:4:4 uses 641 Mbit/s (~27 % of 2.5 GbE) — less than
+4:2:0 Q95 (750 Mbit/s) — while improving true RGB PSNR by +2.6 dB on
+gameplay and +18.5 dB on fine coloured UI/text.
+
+### Reliability verification in 1.8.7
+
+- Virtual time: `cargo harness --replay fixtures/partial-mix.json` and
+  `cargo harness --simulate 50000 --seed 42` passed (50,000/50,000).
+- Live harness: `--sync 20s --link 940` (0 µs skew), `--rate --link 940`
+  (0 dropped frames in adaptive step vs 162 fixed), `--chaos 60s --overlap`
+  (3/3 combined faults, 63 ms p50 recovery), `--chaos 30s` (`game-1080p60`
+  `LinkSlow` 192 ms / `PathDies` 594 ms), and all 8 named reliability
+  profiles (`sleep-wake`, `device-recovery`, `audio-buffer-staircase`,
+  `display-change`, `track-desync`, `multi-receiver`, `path-flapping`,
+  `codec-switch`, plus `failover-under-load`) passed.
+- Headless OBS 33.0.3: `smoke --release` and `smoke --release --chaos 20s`
+  passed (VideoToolbox H.264, 4-track raw mixer chaos at 0.48 ms worst
+  skew, Render Delay camera chaos, and 251 source lifecycles with worst
+  teardown 108.8 ms and zero FD/thread growth).
+
 ## Buffered playback in 1.8.5
 
 On 2026-12-13 we ran five fresh pairs of headless OBS 33.0.3 processes

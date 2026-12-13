@@ -118,7 +118,9 @@ and saved the full frame, crops and difference maps as lossless PNGs.
 These are eight-second averages for video alone. We tested the same
 detailed pan at all three resolutions in 1.8.5. The race is a separate
 1.8.0 test. Leave room for audio, network overhead and busier scenes.
-A direct Ethernet cable between the PCs works too.
+A direct Ethernet cable between the PCs works too. On 2.5 GbE at 1440p60,
+you can also turn on **Full colour (4:4:4)** under **Faster Frame Capture**
+for sharper coloured HUD text (~640 Mbit/s at JPEG 90).
 
 On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 8 Mbps on
 a busy link and try 16 Mbps if playback stays smooth.
