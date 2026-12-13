@@ -329,9 +329,9 @@ impl Source<'_> {
             Source::Nv12(nv12) => nv12.strip(strip.y, strip.rows, chroma),
             Source::Packed422(packed) => packed.strip(strip.y, strip.rows, chroma),
         };
-        // The raw 4:2:0 writer takes full MCU widths. TurboJPEG pads
-        // partial columns itself and handles the other subsamplings.
-        if yuv.subsamp == Subsamp::Sub2x2 && width.is_multiple_of(16) {
+        // The raw planar writer takes full horizontal MCUs (16 px for
+        // 4:2:0/4:2:2, 8 px for 4:4:4). TurboJPEG pads partial columns itself.
+        if planar::Encoder::supports(yuv.subsamp, width) {
             return planar.compress(&yuv, width, strip.rows, quality);
         }
         compressor.set_quality(quality.into())?;

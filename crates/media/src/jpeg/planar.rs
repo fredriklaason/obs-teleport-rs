@@ -1,6 +1,7 @@
-//! Single-pass 4:2:0 compression with screen-oriented JPEG tables.
+//! Single-pass planar YCbCr (4:2:0, 4:2:2, 4:4:4) compression with
+//! screen-oriented JPEG tables, plus direct raw planar strip decoding.
 //! The public libjpeg interface exposes the tables and accepts raw MCU rows.
-//! See planar.c for the compressor and its C-only error boundary.
+//! See planar.c for the C codec wrappers and their C-only error boundaries.
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr::NonNull;
@@ -11,10 +12,12 @@ use crate::strips;
 unsafe extern "C" {
     fn teleport_420_new() -> *mut c_void;
     fn teleport_420_free(encoder: *mut c_void);
-    fn teleport_420_encode(
+    fn teleport_planar_encode(
         encoder: *mut c_void,
         width: u32,
         height: u32,
+        h_samp: c_int,
+        v_samp: c_int,
         planes: *const *const u8,
         strides: *const usize,
         quality: c_int,
@@ -53,6 +56,16 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
+    /// Whether `planar::Encoder` supports this subsampling and width (whole
+    /// horizontal MCUs: 16 px for 4:2:0 / 4:2:2, 8 px for 4:4:4).
+    pub(super) fn supports(subsamp: Subsamp, width: usize) -> bool {
+        match subsamp {
+            Subsamp::Sub2x2 | Subsamp::Sub2x1 => width.is_multiple_of(16),
+            Subsamp::None => width.is_multiple_of(8),
+            _ => false,
+        }
+    }
+
     pub(super) fn compress(
         &mut self,
         yuv: &Yuv<'_>,
@@ -60,7 +73,7 @@ impl Encoder {
         rows: usize,
         quality: u8,
     ) -> Result<(), Error> {
-        let bound = turbojpeg::compressed_buf_len(width, rows, Subsamp::Sub2x2)?;
+        let bound = turbojpeg::compressed_buf_len(width, rows, yuv.subsamp)?;
         self.compress_into(yuv, width, rows, quality, bound)
     }
 
@@ -74,14 +87,22 @@ impl Encoder {
     ) -> Result<(), Error> {
         // libjpeg reads complete horizontal MCUs. The final group of rows
         // is padded by repeating pointers in C, never by reading past a plane.
-        assert_eq!(yuv.subsamp, Subsamp::Sub2x2);
+        let (h_samp, v_samp) = match yuv.subsamp {
+            Subsamp::Sub2x2 => (2usize, 2usize),
+            Subsamp::Sub2x1 => (2, 1),
+            Subsamp::None => (1, 1),
+            other => panic!("unsupported planar subsampling: {other:?}"),
+        };
         let valid = 1..=MAX_DIMENSION as usize;
-        assert!(valid.contains(&width) && width.is_multiple_of(16) && valid.contains(&rows));
+        assert!(
+            valid.contains(&width) && width.is_multiple_of(h_samp * 8) && valid.contains(&rows)
+        );
         assert!(bound > 0 && (1..=100).contains(&quality));
         for (p, (&stride, plane)) in yuv.strides.iter().zip(yuv.planes).enumerate() {
-            let down = if p == 0 { 1 } else { 2 };
-            let last = (rows - 1) / down;
-            let bytes = width / down;
+            let down_x = if p == 0 { 1 } else { h_samp };
+            let down_y = if p == 0 { 1 } else { v_samp };
+            let last = (rows - 1) / down_y;
+            let bytes = width / down_x;
             assert!(
                 stride >= bytes && plane.len() >= bytes && (plane.len() - bytes) / stride >= last
             );
@@ -96,16 +117,18 @@ impl Encoder {
             self.handle = NonNull::new(unsafe { teleport_420_new() }).map(Handle);
         }
         let Some(handle) = &self.handle else {
-            return Err(Error::Codec("could not create a 4:2:0 compressor".into()));
+            return Err(Error::Codec("could not create a planar compressor".into()));
         };
         // SAFETY: the three planes cover every row as checked above. The
         // compressor is used exclusively and borrows inputs and destination
         // only for this call. It fails on reaching the output capacity.
         let len = unsafe {
-            teleport_420_encode(
+            teleport_planar_encode(
                 handle.0.as_ptr(),
                 width as u32,
                 rows as u32,
+                h_samp as c_int,
+                v_samp as c_int,
                 planes.as_ptr(),
                 yuv.strides.as_ptr(),
                 quality.into(),
@@ -115,7 +138,7 @@ impl Encoder {
         };
         if len == 0 || len > bound {
             self.handle = None;
-            return Err(Error::Codec("4:2:0 compression failed".into()));
+            return Err(Error::Codec("planar compression failed".into()));
         }
         // SAFETY: the encoder wrote exactly this prefix of the allocation.
         unsafe { self.bytes.set_len(len) }
@@ -295,6 +318,34 @@ mod tests {
                 assert_ne!(steps(&encoder.bytes), steps(&reference));
             } else {
                 assert!(encoder.bytes == *reference, "quality {quality}");
+            }
+        }
+        // Switching subsampling (4:4:4 and 4:2:2) on the same compressor handle
+        // matches TurboJPEG bit-for-bit at standard qualities (75, 100) and
+        // applies custom tables at 90.
+        let full: Vec<u8> = (0..32 * 24).map(|i| (i * 41 + i / 13) as u8).collect();
+        let half: Vec<u8> = (0..16 * 24).map(|i| (i * 29 + i / 11) as u8).collect();
+        for (subsamp, u, v, c_stride) in [
+            (Subsamp::None, full.as_slice(), full.as_slice(), 32usize),
+            (Subsamp::Sub2x1, half.as_slice(), half.as_slice(), 16usize),
+        ] {
+            let img = Yuv {
+                planes: [&full, u, v],
+                strides: [32, c_stride, c_stride],
+                subsamp,
+            };
+            for quality in [75, 90, 100] {
+                encoder.compress(&img, 32, 24, quality).unwrap();
+                turbo.set_quality(quality.into()).unwrap();
+                super::super::compress_planes(&mut turbo, &mut reference, &img, 32, 24).unwrap();
+                if quality == 90 {
+                    assert_ne!(steps(&encoder.bytes), steps(&reference));
+                } else {
+                    assert!(
+                        encoder.bytes == *reference,
+                        "{subsamp:?} quality {quality}"
+                    );
+                }
             }
         }
     }

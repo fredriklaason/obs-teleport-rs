@@ -55,8 +55,7 @@ struct encoder *teleport_420_new(void)
     enc->jpeg.input_components = 3;
     enc->jpeg.in_color_space = JCS_YCbCr;
     jpeg_set_defaults(&enc->jpeg);
-    /* The raw row arrays below assume 16 Y rows and 8 rows each of Cb
-     * and Cr. Make this explicit independently of the library defaults. */
+    /* Default to 4:2:0; updated per call in teleport_planar_encode. */
     for (int p = 0; p < 3; p++) {
         jpeg_component_info *component = &enc->jpeg.comp_info[p];
         component->h_samp_factor = component->v_samp_factor = p == 0 ? 2 : 1;
@@ -140,36 +139,49 @@ static void set_quality(struct encoder *enc, int quality)
     }
 }
 
-/* Width is a whole number of 16-pixel MCUs. The final row group may
- * be short: repeat each plane's own last row, including for 1080p. */
-size_t teleport_420_encode(struct encoder *enc, unsigned width, unsigned height,
-                           const unsigned char *const planes[3], const size_t strides[3],
-                           int quality, unsigned char *output, size_t capacity)
+/* Width is a whole number of MCUs (16 px for 4:2:0/4:2:2, 8 px for 4:4:4).
+ * The final row group may be short: repeat each plane's own last row. */
+size_t teleport_planar_encode(struct encoder *enc, unsigned width, unsigned height,
+                              int h_samp, int v_samp,
+                              const unsigned char *const planes[3], const size_t strides[3],
+                              int quality, unsigned char *output, size_t capacity)
 {
     struct jpeg_compress_struct *jpeg = &enc->jpeg;
     if (setjmp(enc->bailout))
         return 0; /* Rust discards this compressor on error. */
 
+    if ((h_samp != 1 && h_samp != 2) || (v_samp != 1 && v_samp != 2) ||
+        (h_samp == 1 && v_samp == 2))
+        return 0;
+
     jpeg->image_width = width;
     jpeg->image_height = height;
+    jpeg->comp_info[0].h_samp_factor = h_samp;
+    jpeg->comp_info[0].v_samp_factor = v_samp;
+    jpeg->comp_info[1].h_samp_factor = 1;
+    jpeg->comp_info[1].v_samp_factor = 1;
+    jpeg->comp_info[2].h_samp_factor = 1;
+    jpeg->comp_info[2].v_samp_factor = 1;
     if (enc->quality != quality)
         set_quality(enc, quality);
     enc->dest.next_output_byte = output;
     enc->dest.free_in_buffer = capacity;
     jpeg_start_compress(jpeg, TRUE);
-    for (unsigned y = 0; y < height; y += 16) {
+    unsigned mcu_h = (unsigned)v_samp * 8;
+    for (unsigned y = 0; y < height; y += mcu_h) {
         JSAMPROW rows[3][16];
         JSAMPARRAY group[3] = {rows[0], rows[1], rows[2]};
         for (unsigned p = 0; p < 3; p++) {
-            unsigned down = p == 0 ? 1 : 2;
+            unsigned down = p == 0 ? 1 : (unsigned)v_samp;
+            unsigned comp_rows = mcu_h / down;
             unsigned last = (height - 1) / down;
-            for (unsigned r = 0; r < 16 / down; r++) {
+            for (unsigned r = 0; r < comp_rows; r++) {
                 unsigned row = y / down + r;
                 /* jpeg_write_raw_data reads these rows, its API predates const. */
                 rows[p][r] = (JSAMPROW)(planes[p] + strides[p] * (row < last ? row : last));
             }
         }
-        if (jpeg_write_raw_data(jpeg, group, 16) != 16)
+        if (jpeg_write_raw_data(jpeg, group, mcu_h) != mcu_h)
             return 0;
     }
     jpeg_finish_compress(jpeg);
