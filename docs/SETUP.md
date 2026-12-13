@@ -93,10 +93,19 @@ Video settings appear only on senders that can send video.
 for the main JPEG output. Leave it off to use normal OBS capture.
 In a 1080p60 test on one Mac with an empty canvas, the receiver decoded
 frames about 14 ms sooner with this option on. It needs
-an 8-bit colour format. If the format is unsupported, the plugin uses
-normal capture and logs why. If the log consistently reports more than
-1 ms under “graphics held” or OBS reports lagged frames, raise
-**Read Back After** or turn the option off.
+an 8-bit colour format. If the format is unsupported (including after a
+mid-stream video reset), the plugin falls back to normal capture and logs
+why. If the log consistently reports more than 1 ms under “graphics held”
+or OBS reports lagged frames, raise **Read Back After** or turn the
+option off.
+
+When **Faster Frame Capture** is on, **Full colour (4:4:4)** (off by
+default) captures and sends full chroma resolution instead of 4:2:0,
+keeping small coloured HUD text and thin UI lines noticeably sharper. It
+uses around 640 Mbit/s at 1440p60 JPEG 90 in our detailed pan, so it is
+best suited to 2.5 GbE. If OBS's own output format is already I444,
+Faster Frame Capture preserves 4:4:4 automatically. Changing these
+settings takes effect when you click OK.
 
 ### Receive a stream
 
@@ -273,7 +282,7 @@ cannot guarantee a peak wire rate. See the [local comparison](PERFORMANCE.md).
 If the connection is usually fast but sometimes slows down, try **Lower
 bitrate to avoid drops** on the sending PC. Set Bitrate to the highest
 target you want. Teleport RS starts at up to 16 Mbps and increases the
-target after two clear seconds. It can drop to 8 Mbps or your setting if
+target after two clear seconds. It can drop to 4 Mbps or your setting if
 lower. All video receivers share the encoder, so one slow video receiver
 can lower the quality for everyone. Audio-only receivers do not affect it.
 A sudden slowdown can still cause a freeze before the sender catches up.
@@ -303,6 +312,12 @@ The table shows average video bandwidth for the same detailed pan at
 
 At quality 100, only 1080p60 fit on gigabit Ethernet in this test.
 At 4K60, even 2.5 GbE was too slow for quality 100.
+
+On **2.5 GbE at 1440p60**, if coloured HUD text or thin UI outlines are
+what look soft, turning on **Faster Frame Capture → Full colour (4:4:4)**
+at quality 90 (~640 Mbit/s) preserves much more colour detail than raising
+4:2:0 quality to 100 (1,408 Mbit/s), while staying under a third of the
+link.
 
 [Compare gameplay screenshots](../README.md#picture) or
 [see the timing and picture quality measurements](PERFORMANCE.md#jpeg-quality-in-185).

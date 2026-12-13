@@ -252,7 +252,8 @@ for it with a Hello capability, as `VideoPart` is.
   scope is dropped. The sender's Interface list still hides link-local
   addresses.
 - **Racing paths.** The receiver connects to every address of a sender at
-  once (plus the remembered one), each with the 1 s timeout. Once one
+  once (plus the remembered one) using non-blocking sockets polled with
+  `poll`/`WSAPoll`, each with the 1 s timeout. Once one
   answers, the others get 250 ms more; then the best that answered is kept
   and the rest closed before any Hello. Best is ranked by the local
   interface the socket uses (`engine::netinfo`): wired, unknown, Wi-Fi,
@@ -271,8 +272,10 @@ for it with a Hello capability, as `VideoPart` is.
   in a read with nothing arriving and a ping has gone 250 ms unanswered
   (the sender answers pings ahead of media). A connection that carried
   media in the last second and has had nothing for 200 ms is pinged at
-  once, so this is known by about 500 ms. Each address is tried through
-  the handshake and first pong on a detached thread; the first to answer,
+  once, so this is known by about 500 ms. Candidate connects are polled
+  non-blocking on one worker thread and each connected path runs its
+  handshake and first pong on a tracked thread that is joined on cancel or
+  drop (no detached threads); the first to answer,
   while the connection is still quiet, takes over: the old socket is shut
   down and the next session starts on the new connection, with no race.
   A connection that delivers again first cancels the attempt. To the rest
@@ -359,22 +362,27 @@ output, which gets each frame a tick after OBS rendered it, and reads the
 canvas back itself (`obs::MainReadback`): a main rendered callback stages
 the canvas once per tick into one of three stage surfaces, and a thread
 of its own maps it a set time later, copies it out and leaves the graphics
-context before pushing the copy, stamped with its tick. The callback runs
+context before pushing the copy, stamped with its tick. Repeated GPU map
+stalls automatically raise the readback wait slightly and decay back when
+clean. The callback runs
 inside OBS's render holding the graphics context and
 `draw_callbacks_mutex` and takes the readback's state lock, so nothing
 holds that lock while entering graphics or (un)registering. Before
 staging, the callback scales the canvas to the output size (when the
-output is scaled) with OBS's scale effect for its scale filter, and
-converts it to NV12 with the `NV12_Y` and `NV12_UV` techniques of OBS's
-own `format_conversion.effect` (loaded once per process: compiling it
-holds the graphics context), as libobs does for its raw output; it
-stages an R8 and an R8G8 texture and restores OBS's render state after.
-The frames are what OBS's raw NV12 output would carry for the same tick,
+output is scaled) with OBS's scale effect for its scale filter (caching
+shader parameter handles), and
+converts it to NV12 (`NV12_Y`/`NV12_UV`) or I444 (`Planar_Y`/`Planar_U`/`Planar_V`
+when **Full colour (4:4:4)** is enabled or OBS's output format is I444)
+using OBS's own `format_conversion.effect` (loaded once per process and
+released on plugin unload), as libobs does for its raw output; it
+stages the planar textures and restores OBS's render state after.
+The frames match what OBS's raw output would carry for the same tick,
 stamped with OBS's output colour, and `cargo xtask smoke` checks that
 they decode identically. If the effect cannot be loaded, the canvas is
 read back as BGRX and travels as `PixelFormat::BgrxJfif` (JPEG YCbCr
-4:2:0 with JFIF's BT.601 full-range matrix), only unscaled. With a
-canvas that is not 8-bit the raw output is used, with the reason logged;
+4:2:0 with JFIF's BT.601 full-range matrix), only unscaled. If the canvas
+format is unsupported (initially or after a mid-stream `video_reset`),
+the program sender falls back to the raw output and logs why;
 it logs its timings once a minute (docs/PERFORMANCE.md).
 
 "Teleport RS Audio Track" is a receiving source with no video
@@ -408,9 +416,11 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   below use this one copy. All strips use the same tables. The first
   carries them on the wire, so the stitched frame remains a baseline
   JPEG older receivers can decode.
-- Compress from planar YUV with **explicit strides**. For 4:2:0 at
-  whole MCU widths (multiples of 16), `media::jpeg::planar` feeds the
-  planes to `jpeg_write_raw_data` in groups of 16 luma rows. A short
+- Compress from planar YUV with **explicit strides**. For 4:2:0, 4:2:2
+  and 4:4:4 at whole MCU widths (multiples of 16 for 4:2:0/4:2:2, 8 for
+  4:4:4), `media::jpeg::planar` feeds the
+  planes to `jpeg_write_raw_data` in MCU-row groups (16 luma rows for
+  4:2:0, 8 for 4:2:2 and 4:4:4). A short
   final group repeats the last row of each plane. Each lane reuses its
   compressor and a bounded output buffer. The C wrapper catches libjpeg
   errors within the C call and Rust discards a failed compressor.
@@ -422,11 +432,11 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   for luma AC coefficients, built from run lengths and magnitude sizes
   on textures, test cards, graphics and photos. It covers every baseline
   symbol, changes no pixels and needs no pass over the frame to gather
-  statistics. Other planar layouts use `tj3CompressFromYUVPlanes8`
+  statistics. Odd-width planar layouts fall back to `tj3CompressFromYUVPlanes8`
   and the standard tables.
-  NV12 uses the original luma and splits interleaved chroma per strip.
-  YUY2/UYVY/YVYU are converted to planar in `media::convert`, row by
-  row using `linesize`. BGRA/BGRX/RGBA/BGR3 each
+  NV12 uses the original luma and splits interleaved chroma per strip
+  with NEON/SSE2 SIMD kernels; YUY2/UYVY/YVYU are split per strip in
+  parallel with NEON/SSE2 kernels using `linesize`. BGRA/BGRX/RGBA/BGR3 each
   have their own correct conversion; there is no shared "4 bytes per pixel" path.
   Packed RGB becomes an RGB-colourspace 4:4:4 JPEG, except `BgrxJfif` (the
   canvas read back), which becomes YCbCr 4:2:0 with JFIF's matrix.
@@ -439,25 +449,34 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   for the burst OBS delivers after a stall) and drops new ones beyond that. Contexts are reused instead of upstream's
   `tj3Init`/`tj3Destroy` per frame.
 - Each frame is cut into up to 16 horizontal strips of whole MCU rows that
-  encode at once on a small crew of threads (`media::crew`). The strips are
+  encode at once on a small crew of threads (`media::crew`, using a
+  lock-free completion counter). The strips are
   stitched into one baseline JPEG with a restart marker between them
   (`media::strips`), so any JPEG decoder, including 1.0.0 receivers, reads
   it whole. A receiver cuts such a JPEG at its restart markers and decodes
-  the strips in parallel, straight into the frame's planes. Each standalone
-  strip ends at or before the next restart. Clearing the interval in its
-  private header lets libjpeg-turbo use its fast Huffman decoder. The
+  the strips in parallel, straight into the frame's planes using a direct
+  `libjpeg` raw planar strip decoder (`teleport_planar_decoder`) fed by a
+  two-segment zero-copy `jpeg_source_mgr` (header + strip payload). When
+  strips share the same quantization and Huffman tables, subsequent strips
+  and frames pass a 33-byte `[SOI, SOF, SOS]` mini-header so libjpeg
+  skips reparsing DQT/DHT and rebuilding derived Huffman lookup tables on
+  every strip. Clearing the restart interval in the strip header lets
+  libjpeg-turbo use its fast Huffman decoder. The
   original frame and the bytes on the network keep their restart interval.
-  JPEGs without restart markers decode whole.
+  JPEGs without restart markers or with non-MCU widths decode through
+  TurboJPEG.
 - To a receiver that takes parts (§4), the frame is cut into about four
   strips per crew thread (at most 64) and each strip leaves as soon as it
   and those above it are coded (`Crew::for_each_in_order`), so the first
-  strip is on the wire while the rest are coded. The receiver decodes each
+  strip is on the wire while the rest are coded. Incoming `VideoPart` and
+  audio payload buffers are recycled through a bounded lock-free pool so
+  strip reception avoids thousands of heap allocations per second. The receiver decodes each
   strip as its part arrives, on a few decode threads of `media::jpeg`'s own
   (the crew's threads must never wait on the network), straight into the
   frame's rows, and shows the frame from the thread that decodes its last
   strip. Latency becomes the first strip's encode + wire + the last
-  strip's decode instead of the whole frame's encode + wire + decode: at
-  1440p60 over gigabit, 10.0 ms p50 instead of 11.0. Two frames may decode
+  strip's decode instead of the whole frame's encode + wire + decode.
+  Two frames may decode
   at once; a frame that starts while both do is dropped whole, a part out
   of order or a frame without its last part gives the frame up, and
   frames are never shown out of order.
@@ -468,18 +487,23 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
 
 - **Encoder choice.** The sender picks from available OBS encoder ids in
   preference order, with an override dropdown: VideoToolbox, NVENC HEVC/H.264
-  (texture), AMF, QSV, and x264 as last resort for H.264. Low-latency settings are forced per
+  (texture and legacy `jim_nvenc`/`jim_hevc_nvenc`), AMF, QSV, Linux VA-API
+  (`ffmpeg_vaapi_tex`/`ffmpeg_vaapi`, `obs_vaapi_hevc`/`ffmpeg_hevc_vaapi`),
+  and x264 as last resort for H.264. If a hardware encoder fails to create or
+  initialize, the sender tries the remaining candidates in order before
+  giving up. Low-latency settings are forced per
   encoder id: no B-frames, CBR at the chosen bitrate (default 100 Mbps), the
   Keyframe Interval setting (1, 2 or 4 s; default 2 s), ultra-low-latency tune
-  where offered. The table of settings keys
+  where offered, and NVENC `psycho_aq` with preset `p3`. The table of settings keys
   per encoder id lives in one module (`plugin::encoding`), checked against OBS
   32.0.4 source. Every encoder also gets `repeat_headers`, so each keyframe
   carries its parameter sets. VideoToolbox has no latency setting and does CBR
   only on Apple Silicon with macOS 13+ (OBS falls back to ABR elsewhere).
 - **CBR filler.** Before forming either live or replay packets, the sender
-  recognizes a narrow Annex B suffix emitted by VideoToolbox after an
-  ordinary non-IDR slice. It removes only a complete H.264 type 12 or HEVC
-  type 38 filler unit ending in a stop bit, with every filler byte checked.
+  walks the Annex B NAL stream (handling 3- and 4-byte start codes, IDR
+  keyframes, and AUD/VPS/SPS/PPS/SEI prefixes) and trims trailing complete
+  H.264 type 12 or HEVC type 38 filler units ending in a stop bit, with
+  every filler byte checked.
   The slice stays borrowed. Unknown layouts pass through unchanged. The
   packet timestamp, picture bytes, headers and reference chain are preserved.
 - **Adaptive bitrate.** This program sender option defaults to off. Each new
@@ -491,8 +515,9 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   The first second of reports is ignored during startup. A report expires
   after a second and can trigger a cut only once.
   A median transit rise of 35 ms, sufficiently late arrivals or repeated
-  late drops can halve the target. An increase of 60 ms or 65 ms of queued
-  video triggers a faster reduction to at most 12 Mbps and then 8 Mbps.
+  late drops can halve the target down to 4 Mbps. An increase of 60 ms or
+  65 ms of queued video triggers a faster reduction in steps (`12 -> 8 -> 4`
+  Mbps).
   The configured ceiling always applies. After two clear seconds the target
   rises by one third, repeating until the ceiling. The receiver protocol,
   report cadence, JPEG governor and decoder queues are unchanged.
@@ -504,19 +529,27 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
 - **Keyframes for late joiners.** OBS has no public "force keyframe" call. The
   sender keeps a **GOP cache**: every packet since the last keyframe (≤ 2 s by
   default, ~25 MB at 100 Mbps; dropped above 32 MiB, so at 4 s and above
-  about 65 Mbps a joiner waits for the next keyframe). A new receiver gets the cache first, decodes it without
+  about 65 Mbps a joiner waits for the next keyframe). Cached entries share
+  the live encoded `Arc<Vec<u8>>` and materialize the `catch_up`-flagged wire
+  copy only when a receiver joins late or requests a keyframe. A new receiver
+  gets the cache first, decodes it without
   display and starts at the live frame. `KeyframeRequest` after a decode error is
   answered by resending the cache. Waiting for the next keyframe is the fallback if
   the cache is unavailable.
 - **Decode (as built).** FFmpeg 7 (`avcodec` 61, `avutil` 59, OBS 32) or
-  FFmpeg 8 (62, 60, OBS 33) loaded at runtime: inside OBS from the libraries
-  OBS ships, outside it from OBS.app or Homebrew's `ffmpeg@7`/`ffmpeg@8`. One
+  FFmpeg 8 (62, 60, OBS 33) loaded at runtime: first probing the libraries
+  already loaded in OBS's process (`RTLD_NOLOAD` / `GetModuleHandleExW`) so
+  we bind to OBS's exact FFmpeg, then falling back to disk paths (OBS.app or
+  Homebrew's `ffmpeg@7`/`ffmpeg@8` outside OBS). One
   set of bindings serves both. The build fails if any function, field offset
   or constant the decoder uses differs between the vendored 7.1 and 8.0
   headers; a future major needs the same check. No static build: OBS already carries an LGPL FFmpeg with
   the platform hwaccels, and bundling a second copy would double the
   packaging and licence work. Hardware decode uses VideoToolbox, D3D11VA or
-  VA-API and falls back to software once per stream. A missing or different
+  VA-API; on mid-stream hardware decode errors (for example after GPU reset or
+  sleep/wake) the decoder attempts a hardware reopen before falling back to
+  software (only replacing the decoder if software init succeeds). Decoded
+  frames are presented by reference (`FrameRef`) without an extra copy. A missing or different
   FFmpeg leaves the receiver JPEG-only. The receiver should stop retrying
   unsupported configurations. Software AV1 would require dav1d.
 - **Output to OBS.** `av_hwframe_transfer_data` → NV12 or P010 →
@@ -537,11 +570,13 @@ and output `VIDEO_FORMAT_I40A`/`I42A`/`YUVA` to OBS. Hardware codecs carry no al
 
 As built: no separate message. The alpha JPEG rides in the same `Video`
 message (flag bit 2, colour length, colour, alpha), so the two cannot be
-separated or reordered. Frames whose alpha is all 255 send none. RGBA/BGRA
+separated or reordered. Frames whose alpha is all 255 send none (checked
+with a read-only SIMD scan before allocating an alpha plane). RGBA/BGRA
 sources decode to BGRA; I40A/I42A/YUVA keep their layout. The Any Source
-filter's "Keep Transparency" renders its view as BGRA (OBS clears a mix to
-transparent black), which is premultiplied, so semi-transparent edges come
-out darker on the receiver.
+filter's "Keep Transparency" renders its view as premultiplied BGRA (OBS
+clears a mix to transparent black) and unpremultiplies it with exact
+fixed-point arithmetic before encoding so semi-transparent edges keep
+their true colour on the receiver.
 
 ## 7. Timing, latency and stats (`proto::clock`, `engine`)
 
@@ -623,8 +658,9 @@ out darker on the receiver.
   packet will play: where the samples before it end, plus a window for
   each window OBS mixed past them, read from a tap on OBS's track 1 mix
   that each source holds. It adds or removes up to 8 samples per packet,
-  resampled over 64 samples each in the packet's middle, so it plays at
-  its timestamp within 0.5 ms. One per packet follows a clock 977 ppm
+  resampled across the full packet with 4-point Catmull-Rom cubic Hermite
+  interpolation, so it plays at
+  its timestamp within 0.5 ms without high-frequency pitch distortion. One per packet follows a clock 977 ppm
   off; a delay change under 70 ms, which OBS would smooth away, and one
   window late are caught up at 7.8 ms a second. Two windows late or more,
   it leaves packets out until OBS can place one ahead of the mix.
@@ -732,7 +768,14 @@ out darker on the receiver.
   source's sound later for good when it arrives after its mixing window.
   Everything else keeps its order.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
-  network. They hand off to a channel with `try_send`.
+  network. They hand off to a channel with `try_send`, checking atomic
+  receiver/audio-track masks first so idle paths take no locks. The sender's
+  accept loop uses `poll`/`WSAPoll` instead of sleep polling, and each
+  connection's writer drains already-queued items in `write_vectored`
+  batches (up to one 65,519-byte Noise chunk). On Windows, receivers raise
+  `SO_RCVBUF` to at least 1 MiB to avoid slow initial window ramp; sender
+  `SO_SNDBUF` is left untouched so kernel buffering cannot hide queues from
+  audio priority and frame dropping.
 - The receiver never waits for busy decoders. It keeps reading and drops video
   when the decode queue is full (a codec stream then drops to the next
   keyframe). With a newer frame waiting, JPEG skips decoding a frame over
