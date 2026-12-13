@@ -289,6 +289,15 @@ pub fn encode_audio(
         "audio data length is not channels * frames * 4",
     ))?;
     encode_audio_with(out, &head, len, |out| {
+        #[cfg(target_endian = "little")]
+        for plane in planes {
+            // SAFETY: `f32` is 4 bytes with no padding, and on little-endian
+            // targets its memory layout matches `f32::to_le_bytes()`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), samples * 4) };
+            out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
         for plane in planes {
             for sample in &plane[..samples] {
                 out.extend_from_slice(&sample.to_le_bytes());

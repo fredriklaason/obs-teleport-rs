@@ -201,7 +201,24 @@ pub fn output_audio(
     let Some((ts, step)) = packet else {
         return;
     };
+    let total_samples = channels * frames;
     output.samples.clear();
+    #[cfg(target_endian = "little")]
+    {
+        output.samples.reserve(total_samples);
+        // SAFETY: `data.len() == total_samples * 4` (verified above), `f32`
+        // accepts any bit pattern, byte copy has no alignment requirement, and
+        // little-endian memory layout matches `f32::from_le_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                output.samples.as_mut_ptr().cast::<u8>(),
+                data.len(),
+            );
+            output.samples.set_len(total_samples);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
     output.samples.extend(
         data.as_chunks::<4>()
             .0

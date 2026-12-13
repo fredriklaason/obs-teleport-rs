@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
-use crate::convert::{self, Chroma, Nv12, Scratch, Yuv};
+use crate::convert::{self, Chroma, Nv12, Packed422Frame, Scratch, Yuv};
 use crate::crew::{Crew, Pool};
 use crate::format::{MAX_DIMENSION, PixelFormat};
 use crate::frame::{FrameRef, MAX_PLANES, OwnedFrame, PlaneLayout};
@@ -266,6 +266,8 @@ enum Source<'a> {
     Planes(Yuv<'a>),
     /// NV12, whose chroma each strip splits itself.
     Nv12(Nv12<'a>),
+    /// Packed 4:2:2 (YUY2/UYVY/YVYU), split per strip in parallel.
+    Packed422(Packed422Frame<'a>),
 }
 
 impl Source<'_> {
@@ -274,6 +276,7 @@ impl Source<'_> {
             Source::Packed { subsamp, .. } => *subsamp,
             Source::Planes(yuv) => yuv.subsamp,
             Source::Nv12(_) => Subsamp::Sub2x2,
+            Source::Packed422(_) => Subsamp::Sub2x1,
         }
     }
 
@@ -324,6 +327,7 @@ impl Source<'_> {
             }
             Source::Planes(yuv) => yuv.rows_from(strip.y),
             Source::Nv12(nv12) => nv12.strip(strip.y, strip.rows, chroma),
+            Source::Packed422(packed) => packed.strip(strip.y, strip.rows, chroma),
         };
         // The raw 4:2:0 writer takes full MCU widths. TurboJPEG pads
         // partial columns itself and handles the other subsamplings.
@@ -590,9 +594,19 @@ impl Encoder {
         let (pixels, pitch) = match frame.format() {
             PixelFormat::Rgba | PixelFormat::Bgra => {
                 let (plane, _, _) = frame.plane(0);
+                // Fast read-only opacity scan: opaque frames return immediately
+                // without allocating or writing into `self.alpha`.
+                let first_transparent = (0..height).find(|&y| {
+                    let row = &plane.data[y * plane.linesize..][..width * 4];
+                    row.as_chunks::<4>().0.iter().any(|px| px[3] != 255)
+                });
+                let Some(first_y) = first_transparent else {
+                    return Ok(false);
+                };
                 alpha.clear();
                 alpha.reserve(width * height);
-                for y in 0..height {
+                alpha.resize(first_y * width, 255);
+                for y in first_y..height {
                     let row = &plane.data[y * plane.linesize..][..width * 4];
                     alpha.extend(row.as_chunks::<4>().0.iter().map(|px| px[3]));
                 }
@@ -606,14 +620,15 @@ impl Encoder {
                         linesize: plane.linesize,
                     });
                 }
+                let opaque = (0..height)
+                    .all(|y| plane.data[y * plane.linesize..][..width].iter().all(|&a| a == 255));
+                if opaque {
+                    return Ok(false);
+                }
                 (plane.data, plane.linesize)
             }
             _ => return Ok(false),
         };
-        let opaque = (0..height).all(|y| pixels[y * pitch..][..width].iter().all(|&a| a == 255));
-        if opaque {
-            return Ok(false);
-        }
         let source = Source::Packed {
             data: pixels,
             pitch,
@@ -673,9 +688,9 @@ fn source<'a>(
             Source::Planes(convert::planar(frame, Subsamp::None, scratch))
         }
         PixelFormat::Nv12 => Source::Nv12(convert::nv12(frame, scratch)),
-        PixelFormat::Yuy2 => Source::Planes(convert::packed_422(frame, convert::YUY2, scratch)),
-        PixelFormat::Uyvy => Source::Planes(convert::packed_422(frame, convert::UYVY, scratch)),
-        PixelFormat::Yvyu => Source::Planes(convert::packed_422(frame, convert::YVYU, scratch)),
+        PixelFormat::Yuy2 => Source::Packed422(convert::packed_422(frame, convert::YUY2)),
+        PixelFormat::Uyvy => Source::Packed422(convert::packed_422(frame, convert::UYVY)),
+        PixelFormat::Yvyu => Source::Packed422(convert::packed_422(frame, convert::YVYU)),
     })
 }
 

@@ -21,11 +21,19 @@ struct Batch {
     /// The caller's closure. Valid while an index is unclaimed: the caller
     /// waits for every index to finish before returning.
     work: *const (dyn Fn(usize) + Sync + 'static),
-    /// Indices finished, and the first panic.
-    finished: Mutex<(usize, Option<Box<dyn Any + Send>>)>,
-    all_finished: Condvar,
+    /// Indices finished so far (updated lock-free by workers).
+    finished_count: AtomicUsize,
+    /// True once any worker has stored a panic in `wait_lock`.
+    panicked: AtomicBool,
+    /// Index the caller is currently blocked waiting on in `for_each_in_order`,
+    /// or `usize::MAX` when the caller is not waiting on a specific index.
+    waiting: AtomicUsize,
+    /// Protects `wake` and stores the first panic. Only acquired on panic,
+    /// when waking a blocked caller, or when all indices have finished.
+    wait_lock: Mutex<Option<Box<dyn Any + Send>>>,
+    wake: Condvar,
     /// Which indices have finished, for a caller that takes them in order;
-    /// empty otherwise. Each finish then wakes the caller.
+    /// empty otherwise.
     done: Vec<AtomicBool>,
 }
 
@@ -40,8 +48,11 @@ impl Batch {
             next: AtomicUsize::new(0),
             count,
             work,
-            finished: Mutex::new((0, None)),
-            all_finished: Condvar::new(),
+            finished_count: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            waiting: AtomicUsize::new(usize::MAX),
+            wait_lock: Mutex::new(None),
+            wake: Condvar::new(),
             done: if ordered {
                 (0..count).map(|_| AtomicBool::new(false)).collect()
             } else {
@@ -65,30 +76,38 @@ impl Batch {
         // waiting and the closure is alive.
         let work = unsafe { &*self.work };
         let result = catch_unwind(AssertUnwindSafe(|| work(index)));
-        let mut finished = lock(&self.finished);
-        finished.0 += 1;
         if let Err(panic) = result {
-            finished.1.get_or_insert(panic);
+            lock(&self.wait_lock).get_or_insert(panic);
+            self.panicked.store(true, Ordering::Release);
         }
         if let Some(done) = self.done.get(index) {
-            done.store(true, Ordering::Release);
-            self.all_finished.notify_all();
-        } else if finished.0 == self.count {
-            self.all_finished.notify_all();
+            done.store(true, Ordering::SeqCst);
+        }
+        let prev = self.finished_count.fetch_add(1, Ordering::SeqCst);
+        let all_done = prev + 1 == self.count;
+        if all_done || self.waiting.load(Ordering::SeqCst) == index {
+            let _guard = lock(&self.wait_lock);
+            self.wake.notify_one();
         }
         true
     }
 
     /// Waits until every index has finished, and returns the first panic.
     fn wait(&self) -> Option<Box<dyn Any + Send>> {
-        let mut finished = lock(&self.finished);
-        while finished.0 < self.count {
-            finished = self
-                .all_finished
-                .wait(finished)
-                .unwrap_or_else(PoisonError::into_inner);
+        if self.finished_count.load(Ordering::Acquire) < self.count {
+            let mut guard = lock(&self.wait_lock);
+            while self.finished_count.load(Ordering::Acquire) < self.count {
+                guard = self
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        finished.1.take()
+        if self.panicked.load(Ordering::Acquire) {
+            lock(&self.wait_lock).take()
+        } else {
+            None
+        }
     }
 
     fn claimed(&self) -> bool {
@@ -237,21 +256,21 @@ impl Crew {
         let mut next = 0;
         while next < count {
             if batch.done[next].load(Ordering::Acquire) {
-                if lock(&batch.finished).1.is_some() {
+                if batch.panicked.load(Ordering::Acquire) {
                     break;
                 }
                 ready(next);
                 next += 1;
             } else if !batch.help_one() {
-                let finished = lock(&batch.finished);
-                if !batch.done[next].load(Ordering::Acquire) {
-                    drop(
-                        batch
-                            .all_finished
-                            .wait(finished)
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
+                let mut guard = lock(&batch.wait_lock);
+                batch.waiting.store(next, Ordering::SeqCst);
+                while !batch.done[next].load(Ordering::SeqCst) {
+                    guard = batch
+                        .wake
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
+                batch.waiting.store(usize::MAX, Ordering::Relaxed);
             }
         }
         drop(finish);
@@ -287,7 +306,8 @@ impl Drop for Finish<'_> {
         self.0.help();
         // Kept for the caller to resume; dropped if it is unwinding already.
         if let Some(panic) = self.0.wait() {
-            lock(&self.0.finished).1 = Some(panic);
+            *lock(&self.0.wait_lock) = Some(panic);
+            self.0.panicked.store(true, Ordering::Release);
         }
     }
 }
