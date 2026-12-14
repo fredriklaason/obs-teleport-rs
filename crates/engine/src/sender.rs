@@ -1863,8 +1863,10 @@ struct AudioLagTracker {
 }
 
 impl AudioLagTracker {
-    const WINDOW_NS: u64 = 100_000_000;
+    const WINDOW_NS: u64 = 150_000_000;
     const MIN_SPAN_NS: u64 = 75_000_000;
+    const MIN_BUCKETS: usize = 3;
+    const GAP_RESET_NS: u64 = 500_000_000;
     const BUCKET_NS: u64 = 5_000_000;
     /// Ignore timestamps over 1.5 s behind wall-clock (e.g. a timestamp jump
     /// or non-live test source); OBS caps `MAX_AUDIO_BUFFERING` at 960 ms.
@@ -1890,7 +1892,7 @@ impl AudioLagTracker {
         let buffering_ns = hold_ns.saturating_sub(duration_ns);
 
         if let Some(&(last_now, ..)) = self.buckets.back()
-            && (now < last_now || now - last_now > Self::WINDOW_NS * 2)
+            && (now < last_now || now - last_now > Self::GAP_RESET_NS)
         {
             self.buckets.clear();
         }
@@ -1901,7 +1903,7 @@ impl AudioLagTracker {
             }
             _ => self.buckets.push_back((now, hold_ns, buffering_ns)),
         }
-        while self.buckets.len() > 1
+        while self.buckets.len() > Self::MIN_BUCKETS
             && self
                 .buckets
                 .front()
@@ -1910,7 +1912,8 @@ impl AudioLagTracker {
             self.buckets.pop_front();
         }
         let oldest = self.buckets.front()?.0;
-        if self.buckets.len() < 3 || now.saturating_sub(oldest) < Self::MIN_SPAN_NS {
+        if self.buckets.len() < Self::MIN_BUCKETS || now.saturating_sub(oldest) < Self::MIN_SPAN_NS
+        {
             return None;
         }
         let mut min_hold = u64::MAX;
@@ -2178,10 +2181,10 @@ mod tests {
         assert!(latest.buffering_us <= 2_000, "burst flush: {latest:?}");
 
         // Genuine OBS +106 ms audio-buffering ratchet: every subsequent
-        // packet arrives 106 ms late. Detected within ~120 ms (6 blocks).
+        // packet arrives 106 ms late. Detected within ~180 ms (9 blocks).
         let ratchet_base = t0 + 15 * BLOCK;
         let mut detected_at = None;
-        for k in 0..8u64 {
+        for k in 0..10u64 {
             let ts = ratchet_base + k * BLOCK;
             let now = ts + BLOCK + 106 * MS;
             if let Some(t) = tracker.record(now, ts, FRAMES, RATE) {
@@ -2192,7 +2195,7 @@ mod tests {
             }
         }
         assert!(
-            detected_at.is_some_and(|k| k <= 6),
+            detected_at.is_some_and(|k| k <= 9),
             "ratchet detected at block {detected_at:?}: {latest:?}"
         );
         assert!(
@@ -2202,6 +2205,22 @@ mod tests {
         assert!(
             (105_000..=107_000).contains(&latest.buffering_us),
             "ratchet buffering: {latest:?}"
+        );
+
+        // Slow/coarse callbacks (e.g. 150 ms apart under heavy scheduler load)
+        // must still accumulate MIN_BUCKETS and detect persistent buffering.
+        let mut coarse = AudioLagTracker::default();
+        let mut coarse_latest = AudioTiming::default();
+        for k in 0..4u64 {
+            let now = t0 + k * 150 * MS;
+            let ts = now - BLOCK - 100 * MS;
+            if let Some(t) = coarse.record(now, ts, FRAMES, RATE) {
+                coarse_latest = t;
+            }
+        }
+        assert!(
+            coarse_latest.buffering_us >= 95_000,
+            "coarse callback spacing: {coarse_latest:?}"
         );
 
         // Timestamp jump outlier (>1.5 s old) is ignored.
