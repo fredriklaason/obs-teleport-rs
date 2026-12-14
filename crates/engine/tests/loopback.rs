@@ -35,6 +35,7 @@ enum Event {
         frames: u32,
         data: Vec<u8>,
     },
+    AudioTiming(proto::AudioTiming),
     Clear,
     Status(Status),
 }
@@ -112,6 +113,9 @@ impl FrameSink for Recorder {
             frames: audio.frames,
             data: audio.data.to_vec(),
         });
+    }
+    fn audio_timing(&self, timing: proto::AudioTiming) {
+        self.push(Event::AudioTiming(timing));
     }
     fn clear(&self) {
         self.push(Event::Clear);
@@ -2484,7 +2488,10 @@ fn an_audio_only_receiver_subscribes_before_its_ping_and_never_lists_strips() {
         engine::AudioWanted::Only(2),
         vec![Codec::Jpeg, Codec::Subscribe],
     );
-    assert_eq!(hello.codecs, [Codec::Hevc, Codec::H264, Codec::Jpeg]);
+    assert_eq!(
+        hello.codecs,
+        [Codec::Hevc, Codec::H264, Codec::Jpeg, Codec::AudioTiming]
+    );
     assert_eq!(
         before_ping,
         [Message::Subscribe(proto::Subscribe {
@@ -3391,4 +3398,128 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
     // behind, whose queue backs up, nor the one moved to, where the
     // receiver drops a frame that waited while it changed over.
     assert_eq!(lowest, 90, "the failover lowered the quality to {lowest}");
+}
+
+#[test]
+fn sender_reports_persistent_audio_buffering_only_to_capable_receivers() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = Sender::start(
+        SenderConfig {
+            id: "test-sender-buffered-audio".into(),
+            name: "buffered-audio".into(),
+            port: 0,
+            bind: None,
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            adaptive_quality: false,
+            has_video: true,
+            audio_tracks: 0b1,
+        },
+        &discovery,
+        |_| {},
+    )
+    .unwrap();
+    let sink = Arc::new(Recorder::default());
+    let receiver = Receiver::start(
+        ReceiverConfig {
+            id: "test-receiver-buffered-audio".into(),
+            name: "test-receiver".into(),
+            target: Target::Manual(format!("127.0.0.1:{}", sender.port())),
+            bind: None,
+            pairing: None,
+            video: true,
+            audio: engine::AudioWanted::Track(0),
+            hold: Duration::ZERO,
+        },
+        sink.clone(),
+        discovery.clone(),
+    )
+    .unwrap();
+    wait_connected(&sender, &[&sink]);
+
+    // Also attach a legacy-style raw client that does NOT list Codec::AudioTiming.
+    let mut legacy = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], sender.port()))).unwrap();
+    proto::write_message(
+        &mut legacy,
+        &Message::Hello(Hello {
+            protocol: proto::PROTOCOL_VERSION,
+            plugin_version: "1.8.7".into(),
+            id: "legacy-rx".into(),
+            name: "Legacy".into(),
+            codecs: vec![Codec::Jpeg],
+            auth: proto::announce::Auth::Open,
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        proto::read_message(&mut legacy).unwrap(),
+        Some(Message::Hello(_))
+    ));
+    proto::write_message(&mut legacy, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
+    legacy
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+
+    // Push ~200 ms of audio that is persistently 100 ms buffered behind wall-clock.
+    let block_ns = 1_024_000_000_000u64 / 48_000;
+    let buf = [0.25f32; 1024];
+    for _ in 0..10 {
+        let now = engine::clock::now();
+        let ts = now.saturating_sub(block_ns + 100_000_000);
+        sender.push_audio(0, &[&buf, &buf], 1024, 48_000, ts);
+        std::thread::sleep(Duration::from_millis(21));
+    }
+
+    let events = sink.wait_for("elevated AudioTiming", |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::AudioTiming(t) if t.buffering_us >= 80_000 && t.hold_us >= 100_000
+            )
+        })
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AudioTiming(t) if t.buffering_us >= 80_000))
+    );
+    assert!(
+        sender.audio_timing().buffering_us >= 80_000,
+        "sender exposes buffering: {:?}",
+        sender.audio_timing()
+    );
+
+    // Push a video frame so Receiver::stats() has a snapshot, and confirm
+    // sender_audio_buffering_ms is surfaced in Stats too.
+    push_frame(&sender, 42, engine::clock::now());
+    let deadline = Instant::now() + WAIT;
+    let mut saw_stat = false;
+    while Instant::now() < deadline {
+        if receiver
+            .stats()
+            .and_then(|s| s.sender_audio_buffering_ms)
+            .is_some_and(|ms| ms >= 80)
+        {
+            saw_stat = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_stat, "Stats::sender_audio_buffering_ms not populated");
+
+    // Legacy client must never receive Message::AudioTiming.
+    let mut legacy_audio = 0;
+    loop {
+        match proto::read_message(&mut legacy) {
+            Ok(Some(Message::AudioTiming(t))) => {
+                panic!("sent AudioTiming({t:?}) to legacy client without capability")
+            }
+            Ok(Some(Message::Audio(_))) => legacy_audio += 1,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(legacy_audio > 0, "legacy client still received audio");
+    drop(receiver);
 }

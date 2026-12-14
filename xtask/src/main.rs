@@ -3283,19 +3283,45 @@ unsafe fn run_smoke(
                 } else {
                     tail
                 };
-                let buffered = obslog::since(log_from)
+                let recent_logs = obslog::since(log_from);
+                let buffered = recent_logs
                     .iter()
                     .any(|(_, line)| line.contains("milliseconds of audio buffering"));
+                let video_resynced = recent_logs
+                    .iter()
+                    .any(|(_, line)| line.contains("synced to audio delay"));
+                let tail_av: Vec<f64> = (end.saturating_sub(30)..end)
+                    .filter_map(|i| match (first[i], sound[i]) {
+                        (Some((tick, _)), Some(at)) => Some(ms(tick as i64 - at as i64)),
+                        _ => None,
+                    })
+                    .collect();
+                let tail_av_median = (!tail_av.is_empty()).then(|| {
+                    let mut sorted = tail_av.clone();
+                    sorted.sort_by(f64::total_cmp);
+                    sorted[sorted.len() / 2]
+                });
                 let mode = if unbuffered { "immediate" } else { "buffered" };
                 let event = match fault {
                     Fault::Buffer => "100 ms of added sender buffering",
                     Fault::Stalls => "100 ms audio stalls every 333 ms",
                     Fault::None => unreachable!(),
                 };
+                let av_note = tail_av_median
+                    .map(|m| format!(", tail picture−sound {m:+.1} ms"))
+                    .unwrap_or_default();
                 let report = format!(
-                    "  {mode} playback, {event}: {before}/60 tones heard before, {after}/60 after, receiver added buffering: {buffered}"
+                    "  {mode} playback, {event}: {before}/60 tones heard before, {after}/60 after, receiver added buffering: {buffered}, video resynced: {video_resynced}{av_note}"
                 );
-                if before < 50 || after < 50 || buffered {
+                // In buffered playback, confirmed persistent 100 ms sender
+                // buffering must bring picture back within 35 ms of sound,
+                // while recurring stalls without OBS buffering must NOT move
+                // the video delay.
+                let av_desynced = !unbuffered
+                    && fault == Fault::Buffer
+                    && (!video_resynced || tail_av_median.is_none_or(|m| m.abs() > 35.0));
+                let spurious_resync = fault == Fault::Stalls && video_resynced;
+                if before < 50 || after < 50 || buffered || av_desynced || spurious_resync {
                     recovery_failures.push(format!(
                         "{report}, {shown_count}/{FRAMES} frames shown, {} audio level changes, {lagged} lagged frames, average render {:.1} ms",
                         heard.lock().unwrap().1.len(),

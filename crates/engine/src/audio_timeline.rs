@@ -367,9 +367,36 @@ impl Playout {
         delay: u64,
         clock: AudioClock,
     ) -> Option<(u64, i32)> {
+        self.schedule_with_sender_hold(capture, frames, rate, delay, clock, 0)
+    }
+
+    /// Like [`schedule`](Self::schedule), using `sender_hold_ns` (persistent
+    /// capture-to-send delay reported by the sender, or `0` if unavailable) to
+    /// raise the adaptive lead immediately before packets miss deadlines.
+    pub fn schedule_with_sender_hold(
+        &mut self,
+        capture: u64,
+        frames: u32,
+        rate: u32,
+        delay: u64,
+        clock: AudioClock,
+        sender_hold_ns: u64,
+    ) -> Option<(u64, i32)> {
         if self.delay != Some(delay) {
-            self.reset_connection();
+            let prev = self.delay;
             self.delay = Some(delay);
+            self.misses = None;
+            match (prev, delay) {
+                (Some(old), new) if old > 0 && new > 0 => {
+                    // Buffered picture delay shifted (e.g. A/V re-sync): keep
+                    // any active adaptive lead that still exceeds `new`, and
+                    // release it cleanly once `new` covers it.
+                    if self.lead.current().is_some_and(|lead| lead <= new) {
+                        self.lead.reset();
+                    }
+                }
+                _ => self.lead.reset(),
+            }
         }
         let mut stamp = capture.saturating_add(delay);
         if delay == 0 || self.lead.current().is_some() {
@@ -378,6 +405,24 @@ impl Playout {
                 self.lead.reset();
             } else {
                 stamp = capture.saturating_add(needed);
+            }
+        }
+        // Pre-emptive adaptation: when the sender reports persistent audio
+        // buffering/hold that would land behind OBS's placement margin even
+        // before network transit, move ahead right away instead of waiting
+        // for missed deadlines.
+        if sender_hold_ns > 0 && clock.mixed.is_some() {
+            const MAX_TRANSIT_HEADROOM_NS: u64 = 20_000_000;
+            let effective = stamp.saturating_sub(capture);
+            if sender_hold_ns.saturating_add(PLACE_AHEAD_NS) > effective.saturating_add(clock.lag) {
+                let hint_needed = sender_hold_ns
+                    .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
+                    .saturating_sub(clock.lag);
+                let actual = Lead::needed(clock.now, capture, clock.lag);
+                let target = hint_needed.max(actual.min(hint_needed + MAX_TRANSIT_HEADROOM_NS));
+                self.misses = None;
+                self.lead.reset();
+                stamp = capture.saturating_add(self.lead.update(clock.now, target));
             }
         }
         // OBS can accept a late packet by playing it after the previous
@@ -1204,5 +1249,106 @@ mod tests {
         assert!(out.windows(2).all(|w| w[1] > w[0]));
         stretch(&ramp, 0, &mut out);
         assert_eq!(out, ramp);
+    }
+
+    #[test]
+    fn sender_hold_hint_adapts_immediately_without_dropping_packets() {
+        const MS_U64: u64 = 1_000_000;
+        const BLOCK: u64 = 1_024_000_000_000 / 48_000;
+        let mut playout = Playout::default();
+        let delay = 40 * MS_U64;
+        let t0 = 10_000 * MS_U64;
+
+        // Connect to a sender that already has 106 ms of OBS audio buffering
+        // (hold = 127 ms) and receiver OBS has 42 ms of audio buffering.
+        let capture = t0;
+        let now = capture + 129 * MS_U64;
+        let clock = AudioClock {
+            now,
+            mixed: Some(Mixed {
+                until: now - 42 * MS_U64,
+                window: BLOCK,
+            }),
+            lag: 42 * MS_U64,
+        };
+        let (stamp, _step) = playout
+            .schedule_with_sender_hold(capture, FRAMES, RATE, delay, clock, 127 * MS_U64)
+            .expect("first packet must be accepted, not skipped");
+        assert!(
+            stamp >= clock.mixed.unwrap().until + PLACE_AHEAD_NS,
+            "stamped ahead of mixer"
+        );
+        assert!(playout.adaptive_delay().is_some());
+        assert_eq!(playout.skipped(), 0);
+
+        // When picture delay catches up to cover the adaptive lead, Playout
+        // hands off cleanly with zero skipped packets and clears adaptive_delay.
+        let new_delay = 100 * MS_U64;
+        let capture2 = t0 + BLOCK;
+        let now2 = capture2 + 129 * MS_U64;
+        let clock2 = AudioClock {
+            now: now2,
+            mixed: Some(Mixed {
+                until: now2 - 42 * MS_U64,
+                window: BLOCK,
+            }),
+            lag: 42 * MS_U64,
+        };
+        let (stamp2, _step2) = playout
+            .schedule_with_sender_hold(capture2, FRAMES, RATE, new_delay, clock2, 127 * MS_U64)
+            .expect("handoff to raised picture delay must not drop");
+        assert_eq!(stamp2, capture2 + new_delay);
+        assert_eq!(playout.adaptive_delay(), None);
+
+        // When adaptive lead exceeds a capped picture delay (e.g. 400 ms > 250 ms),
+        // raising picture delay to 250 ms preserves the active 400 ms lead.
+        let mut capped = Playout::default();
+        let capture3 = t0;
+        let now3 = capture3 + 420 * MS_U64;
+        let clock3 = AudioClock {
+            now: now3,
+            mixed: Some(Mixed {
+                until: now3,
+                window: BLOCK,
+            }),
+            lag: 0,
+        };
+        assert!(
+            capped
+                .schedule_with_sender_hold(
+                    capture3,
+                    FRAMES,
+                    RATE,
+                    40 * MS_U64,
+                    clock3,
+                    420 * MS_U64
+                )
+                .is_some()
+        );
+        let before = capped.adaptive_delay().expect("active lead");
+        assert!(before >= 420 * MS_U64);
+        let capture4 = t0 + BLOCK;
+        let now4 = capture4 + 420 * MS_U64;
+        let clock4 = AudioClock {
+            now: now4,
+            mixed: Some(Mixed {
+                until: now4,
+                window: BLOCK,
+            }),
+            lag: 0,
+        };
+        assert!(
+            capped
+                .schedule_with_sender_hold(
+                    capture4,
+                    FRAMES,
+                    RATE,
+                    250 * MS_U64,
+                    clock4,
+                    420 * MS_U64
+                )
+                .is_some()
+        );
+        assert_eq!(capped.adaptive_delay(), Some(before));
     }
 }

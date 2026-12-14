@@ -35,8 +35,8 @@ use proto::announce::{Announce, Auth};
 use proto::pairing::PairingCode;
 use proto::secure::Session;
 use proto::{
-    Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong, ReceiverReport,
-    SenderStats, StreamInfo, Subscribe, Transfer, VideoInfo,
+    AudioTiming, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Pong,
+    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, VideoInfo,
 };
 
 use crate::clock;
@@ -143,6 +143,10 @@ struct Shared {
     frame_interval_ns: AtomicU64,
     dropped: AtomicU64,
     busy: Episode,
+    /// Tracks persistent audio capture-to-send delay and OBS audio buffering.
+    audio_lag: Mutex<AudioLagTracker>,
+    /// Packed `(buffering_us << 32) | hold_us` for lock-free reads.
+    audio_timing: AtomicU64,
 }
 
 struct Job {
@@ -237,6 +241,8 @@ impl Sender {
             frame_interval_ns: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             busy: Episode::new("dropping frames: encoders busy"),
+            audio_lag: Mutex::new(AudioLagTracker::default()),
+            audio_timing: AtomicU64::new(0),
         });
 
         let (jobs_tx, jobs_rx) = bounded::<Job>(FRAMES_IN_FLIGHT);
@@ -290,6 +296,12 @@ impl Sender {
     /// while [`SenderConfig::adaptive_quality`] finds the network busy.
     pub fn quality(&self) -> u8 {
         self.shared.quality.load(Ordering::Relaxed)
+    }
+
+    /// Persistent sender-side audio capture-to-send hold and extra OBS audio
+    /// buffering observed across recent packets.
+    pub fn audio_timing(&self) -> AudioTiming {
+        self.shared.audio_timing()
     }
 
     /// Queues one video frame. Copies it and returns; never blocks.
@@ -435,6 +447,7 @@ impl Sender {
         {
             return;
         }
+        shared.note_audio_lag(clock::now(), timestamp_ns, frames, sample_rate);
         let mut bytes = Vec::new();
         if proto::encode_audio(&mut bytes, timestamp_ns, track, sample_rate, planes, frames).is_ok()
         {
@@ -503,6 +516,45 @@ impl Shared {
 
     fn context(&self) -> &str {
         &self.config.name
+    }
+
+    fn audio_timing(&self) -> AudioTiming {
+        unpack_audio_timing(self.audio_timing.load(Ordering::Relaxed))
+    }
+
+    fn note_audio_lag(&self, now: u64, timestamp_ns: u64, frames: u32, sample_rate: u32) {
+        let update = {
+            let mut tracker = lock(&self.audio_lag);
+            let update = tracker.record(now, timestamp_ns, frames, sample_rate);
+            if let Some(timing) = update {
+                let buffering_ms = timing.buffering_us / 1_000;
+                if buffering_ms >= AudioLagTracker::WARN_THRESHOLD_MS
+                    && (tracker.warned_ms == 0
+                        || buffering_ms >= tracker.warned_ms + AudioLagTracker::WARN_THRESHOLD_MS)
+                {
+                    tracker.warned_ms = buffering_ms;
+                    log::warn!(
+                        "{}: sender OBS audio buffering is ~{buffering_ms} ms; receivers will adapt automatically (restart OBS on this PC to clear)",
+                        self.context()
+                    );
+                } else if tracker.warned_ms > 0 && buffering_ms < 10 {
+                    tracker.warned_ms = 0;
+                    log::info!(
+                        "{}: sender OBS audio buffering cleared (~{buffering_ms} ms)",
+                        self.context()
+                    );
+                }
+            }
+            update
+        };
+        if let Some(timing) = update {
+            self.audio_timing
+                .store(pack_audio_timing(timing), Ordering::Relaxed);
+            let mut bytes = Vec::new();
+            if proto::encode(&Message::AudioTiming(timing), &mut bytes).is_ok() {
+                self.broadcast_to(Item::control(Arc::new(bytes)), |c| c.audio_timing);
+            }
+        }
     }
 
     /// The time between frames, or 60 fps's before it is known.
@@ -1026,6 +1078,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         hello.name.clone(),
         socket.try_clone().ok(),
         takes_parts(&hello),
+        hello.codecs.contains(&Codec::AudioTiming),
         subscribe,
     ));
     conn.answer_ping(first_ping.0, first_ping.1);
@@ -1048,6 +1101,15 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             let mut bytes = Vec::new();
             if proto::encode(&Message::StreamInfo(info.clone()), &mut bytes).is_ok() {
                 conn.push(Item::control(Arc::new(bytes)), context);
+            }
+        }
+        if conn.audio_timing {
+            let timing = shared.audio_timing();
+            if timing.hold_us > 0 || timing.buffering_us > 0 {
+                let mut bytes = Vec::new();
+                if proto::encode(&Message::AudioTiming(timing), &mut bytes).is_ok() {
+                    conn.push(Item::control(Arc::new(bytes)), context);
+                }
             }
         }
         shared.send_gop(&conn);
@@ -1286,6 +1348,8 @@ struct Conn {
     name: String,
     /// Takes JPEG frames in parts.
     parts: bool,
+    /// Takes sender `AudioTiming` telemetry messages.
+    audio_timing: bool,
     /// Takes video, and these audio tracks (bit n is mix n + 1).
     video: bool,
     tracks: u8,
@@ -1371,12 +1435,14 @@ impl Conn {
         name: String,
         socket: Option<TcpStream>,
         parts: bool,
+        audio_timing: bool,
         subscribe: Subscribe,
     ) -> Conn {
         Conn {
             addr,
             name,
             parts,
+            audio_timing,
             video: subscribe.video,
             tracks: subscribe.tracks,
             queue: Mutex::new(Queue::default()),
@@ -1650,6 +1716,14 @@ impl Conn {
                     self.close();
                     return;
                 }
+                if self.audio_timing {
+                    let timing = Message::AudioTiming(shared.audio_timing());
+                    if let Err(e) = proto::write_message(&mut stream, &timing) {
+                        log::info!("{context}: write to {} failed: {e}", self.addr);
+                        self.close();
+                        return;
+                    }
+                }
             }
             batch.clear();
             {
@@ -1761,14 +1835,118 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle
     std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
+fn pack_audio_timing(t: AudioTiming) -> u64 {
+    (u64::from(t.buffering_us) << 32) | u64::from(t.hold_us)
+}
+
+fn unpack_audio_timing(packed: u64) -> AudioTiming {
+    AudioTiming {
+        hold_us: packed as u32,
+        buffering_us: (packed >> 32) as u32,
+    }
+}
+
+/// Tracks persistent sender-side audio hold (`now - timestamp`) and extra OBS
+/// audio buffering (`now - (timestamp + duration)`) over a short wall-clock
+/// window.
+///
+/// Taking the minimum across a 100 ms wall-clock window rejects single stalls,
+/// burst flushes, and periodic stalls (which always include clean packets
+/// between stalls), while detecting a genuine OBS audio-buffering ratchet
+/// within ~100 ms so receivers can adapt before missing deadlines.
+#[derive(Default)]
+struct AudioLagTracker {
+    /// Coalesced buckets of `(now_ns, min_hold_ns, min_buffering_ns)`.
+    buckets: VecDeque<(u64, u64, u64)>,
+    published: AudioTiming,
+    warned_ms: u32,
+}
+
+impl AudioLagTracker {
+    const WINDOW_NS: u64 = 100_000_000;
+    const MIN_SPAN_NS: u64 = 75_000_000;
+    const BUCKET_NS: u64 = 5_000_000;
+    /// Ignore timestamps over 1.5 s behind wall-clock (e.g. a timestamp jump
+    /// or non-live test source); OBS caps `MAX_AUDIO_BUFFERING` at 960 ms.
+    const MAX_PLAUSIBLE_LAG_NS: u64 = 1_500_000_000;
+    const CHANGE_THRESHOLD_US: u32 = 5_000;
+    const WARN_THRESHOLD_MS: u32 = 20;
+
+    fn record(
+        &mut self,
+        now: u64,
+        timestamp_ns: u64,
+        frames: u32,
+        sample_rate: u32,
+    ) -> Option<AudioTiming> {
+        if sample_rate == 0 || frames == 0 || now < timestamp_ns {
+            return None;
+        }
+        let hold_ns = now - timestamp_ns;
+        if hold_ns > Self::MAX_PLAUSIBLE_LAG_NS {
+            return None;
+        }
+        let duration_ns = u64::from(frames) * 1_000_000_000 / u64::from(sample_rate);
+        let buffering_ns = hold_ns.saturating_sub(duration_ns);
+
+        if let Some(&(last_now, ..)) = self.buckets.back()
+            && (now < last_now || now - last_now > Self::WINDOW_NS * 2)
+        {
+            self.buckets.clear();
+        }
+        match self.buckets.back_mut() {
+            Some(last) if now - last.0 < Self::BUCKET_NS => {
+                last.1 = last.1.min(hold_ns);
+                last.2 = last.2.min(buffering_ns);
+            }
+            _ => self.buckets.push_back((now, hold_ns, buffering_ns)),
+        }
+        while self.buckets.len() > 1
+            && self
+                .buckets
+                .front()
+                .is_some_and(|&(first, ..)| now.saturating_sub(first) > Self::WINDOW_NS)
+        {
+            self.buckets.pop_front();
+        }
+        let oldest = self.buckets.front()?.0;
+        if self.buckets.len() < 3 || now.saturating_sub(oldest) < Self::MIN_SPAN_NS {
+            return None;
+        }
+        let mut min_hold = u64::MAX;
+        let mut min_buffering = u64::MAX;
+        for &(_, hold, buffering) in &self.buckets {
+            min_hold = min_hold.min(hold);
+            min_buffering = min_buffering.min(buffering);
+        }
+        let next = AudioTiming {
+            hold_us: u32::try_from(min_hold / 1_000).unwrap_or(u32::MAX),
+            buffering_us: u32::try_from(min_buffering / 1_000).unwrap_or(u32::MAX),
+        };
+        let prev = self.published;
+        let changed = next.hold_us.abs_diff(prev.hold_us) >= Self::CHANGE_THRESHOLD_US
+            || next.buffering_us.abs_diff(prev.buffering_us) >= Self::CHANGE_THRESHOLD_US
+            || (prev.hold_us == 0) != (next.hold_us == 0)
+            || (prev.buffering_us == 0) != (next.buffering_us == 0);
+        if !changed {
+            return None;
+        }
+        self.published = next;
+        Some(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use proto::{ReceiverReport, Subscribe};
+    use proto::{AudioTiming, ReceiverReport, Subscribe};
 
-    use super::{Conn, Item, Kind, Load, governor, link_text, lock};
+    use super::{
+        AudioLagTracker, Conn, Item, Kind, Load, governor, link_text, lock, pack_audio_timing,
+        unpack_audio_timing,
+    };
 
     const INTERVAL: u64 = 16_666_667;
     const MS: u64 = 1_000_000;
@@ -1778,6 +1956,7 @@ mod tests {
             ([127, 0, 0, 1], 1).into(),
             "test".into(),
             None,
+            true,
             true,
             Subscribe {
                 video: true,
@@ -1961,5 +2140,96 @@ mod tests {
         assert_eq!(link_text(0), None);
         assert_eq!(link_text(941_176).as_deref(), Some("link ~941 Mbit/s"));
         assert_eq!(link_text(2_403_000).as_deref(), Some("link ~2.4 Gbit/s"));
+    }
+
+    #[test]
+    fn audio_lag_tracker_detects_persistent_obs_buffering_and_ignores_stalls() {
+        const RATE: u32 = 48_000;
+        const FRAMES: u32 = 1024;
+        const BLOCK: u64 = 1_024_000_000_000 / 48_000; // 21.333 ms
+        let t0 = 10_000 * MS;
+        let mut tracker = AudioLagTracker::default();
+        let mut latest = AudioTiming::default();
+
+        // Unbuffered OBS: each packet pushed right after its 21.3 ms window.
+        for i in 0..10u64 {
+            let ts = t0 + i * BLOCK;
+            let now = ts + BLOCK + MS;
+            if let Some(t) = tracker.record(now, ts, FRAMES, RATE) {
+                latest = t;
+            }
+        }
+        assert!(
+            (21_000..=23_000).contains(&latest.hold_us),
+            "unbuffered hold: {latest:?}"
+        );
+        assert!(latest.buffering_us <= 2_000, "unbuffered: {latest:?}");
+
+        // Periodic 100 ms stall that flushes 5 packets in 1 ms then resumes
+        // clean delivery: must NOT look like persistent OBS audio buffering.
+        let stall_base = t0 + 10 * BLOCK;
+        let flush_at = stall_base + 5 * BLOCK + MS;
+        for k in 0..5u64 {
+            let ts = stall_base + k * BLOCK;
+            if let Some(t) = tracker.record(flush_at + k * 100_000, ts, FRAMES, RATE) {
+                latest = t;
+            }
+        }
+        assert!(latest.buffering_us <= 2_000, "burst flush: {latest:?}");
+
+        // Genuine OBS +106 ms audio-buffering ratchet: every subsequent
+        // packet arrives 106 ms late. Detected within ~120 ms (6 blocks).
+        let ratchet_base = t0 + 15 * BLOCK;
+        let mut detected_at = None;
+        for k in 0..8u64 {
+            let ts = ratchet_base + k * BLOCK;
+            let now = ts + BLOCK + 106 * MS;
+            if let Some(t) = tracker.record(now, ts, FRAMES, RATE) {
+                latest = t;
+                if t.buffering_us >= 100_000 && detected_at.is_none() {
+                    detected_at = Some(k);
+                }
+            }
+        }
+        assert!(
+            detected_at.is_some_and(|k| k <= 6),
+            "ratchet detected at block {detected_at:?}: {latest:?}"
+        );
+        assert!(
+            (126_000..=129_000).contains(&latest.hold_us),
+            "ratchet hold: {latest:?}"
+        );
+        assert!(
+            (105_000..=107_000).contains(&latest.buffering_us),
+            "ratchet buffering: {latest:?}"
+        );
+
+        // Timestamp jump outlier (>1.5 s old) is ignored.
+        assert_eq!(
+            tracker.record(ratchet_base + 20 * BLOCK, t0, FRAMES, RATE),
+            None
+        );
+
+        // Buffering clears back to 0: reported promptly.
+        let clear_base = ratchet_base + 8 * BLOCK;
+        let mut cleared = false;
+        for k in 0..6u64 {
+            let ts = clear_base + k * BLOCK;
+            let now = ts + BLOCK + MS;
+            if let Some(t) = tracker.record(now, ts, FRAMES, RATE) {
+                latest = t;
+                if t.buffering_us <= 2_000 {
+                    cleared = true;
+                }
+            }
+        }
+        assert!(cleared, "should clear back to 0: {latest:?}");
+
+        // Pack/unpack round-trip.
+        let sample = AudioTiming {
+            hold_us: 127_333,
+            buffering_us: 106_000,
+        };
+        assert_eq!(unpack_audio_timing(pack_audio_timing(sample)), sample);
     }
 }

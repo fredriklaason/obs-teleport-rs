@@ -24,8 +24,8 @@ pub use frame::{
     read_message, read_message_with, set_video_catch_up, write_message,
 };
 pub use message::{
-    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, ReceiverReport,
-    SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
+    Audio, AudioTiming, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong,
+    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 /// Version of the wire format described by this crate.

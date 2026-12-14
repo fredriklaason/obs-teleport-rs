@@ -128,11 +128,12 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `Subscribe` | R→S | video wanted, audio tracks wanted; once, before the first `Ping`, only to senders that ask (below) |
 | `SenderStats` | S→R | queue depth, dropped frames, encoder time |
 | `ReceiverReport` | R→S | transit p50/p90 and its floor, round trip and its minimum, frames dropped as behind, link capacity estimate; twice a second, only to senders that ask (below) |
+| `AudioTiming` | S→R | persistent capture-to-send audio hold and extra OBS audio buffering (µs); on connect, on change, and alongside `SenderStats`, only to receivers that ask (`Codec::AudioTiming`, id 9) |
 | `Bye` | both | reason code |
 
 **Negotiation.** The sender lists its one stream codec first in its Hello,
 then capability pseudo-codecs (`JpegStrips`, `Subscribe`, `Reports`,
-`NoVideo`). A receiver that cannot decode the stream codec gets
+`NoVideo`, `AudioTiming`). A receiver that cannot decode the stream codec gets
 `Bye(NoCommonCodec)` (§6, "One codec per sender"). A JPEG encoder runs only
 while some receiver is connected, which keeps upstream's "capture only when
 connected" behaviour.
@@ -664,26 +665,45 @@ their true colour on the receiver.
   off; a delay change under 70 ms, which OBS would smooth away, and one
   window late are caught up at 7.8 ms a second. Two windows late or more,
   it leaves packets out until OBS can place one ahead of the mix.
-- **Late audio** (`engine::audio_timeline::Playout`). OBS on the sender
-  can increase its audio buffering while video continues. Packet timestamps
-  stay continuous, so the receiver can count zero audio gaps even when
-  every packet misses its playback time. OBS can still accept some late
-  packets by appending them to the previous samples while leaving gaps
-  in the mix. The source checks each timestamp against the last mixed
-  window and the receiver clock minus OBS's own audio buffering, even
-  when it hands the packet to OBS. Both playback modes raise the audio
-  delay after three groups of misses spanning at least 200 ms. Each
-  group starts at least 80 ms after the previous one, measured on the
-  receiver clock. The median of their peak delays covers recurring
-  stalls without letting one old backlog set the delay. After a real
-  miss at the picture delay, packets with less than 5 ms to spare
-  count toward recovery too. The adaptive lead already tracks these.
-  A gap of 1,080 ms clears the history, allowing for jitter
-  around stalls that happen once a second. The adaptive lead then
-  tracks delivery as usual. Buffered sound returns to the picture
-  delay when that covers the lead again. The picture,
-  local device sync and other sources keep their timing. Reconnecting
-  resets the lead and preserves OBS's sample position.
+- **Late audio and A/V re-sync** (`engine::audio_timeline::Playout`, `engine::pacer::Timing`).
+  OBS on the sender can increase its audio buffering (a one-way ratchet up to
+  960 ms until OBS restarts) while video continues. Packet timestamps stay
+  continuous, so the receiver can count zero audio gaps even when every packet
+  misses its playback time.
+  - **Proactive sender telemetry (`AudioTiming`).** The sender tracks the
+    minimum capture-to-send hold (`now - timestamp`) and extra OBS buffering
+    (`now - (timestamp + duration)`) over a 100 ms wall-clock window
+    (`AudioLagTracker`), ignoring single stalls and periodic flushes while
+    detecting a genuine OBS buffering ratchet within ~100 ms. To receivers
+    advertising `Codec::AudioTiming` (id 9), the sender pushes `AudioTiming`
+    on connect, immediately on change (≥5 ms), and every second alongside
+    `SenderStats`. When `hold_ns + PLACE_AHEAD_NS` exceeds the receiver's
+    current delay plus local OBS mixer lag, `Playout` raises its adaptive
+    lead immediately without waiting for missed deadlines.
+  - **Reactive fallback.** Against older senders or recurring network/audio
+    stalls, OBS can still accept some late packets by appending them to the
+    previous samples while leaving gaps in the mix. The source checks each
+    timestamp against the last mixed window and the receiver clock minus OBS's
+    own audio buffering, even when it hands the packet to OBS. Both playback
+    modes raise the audio delay after three groups of misses spanning at least
+    200 ms (each group at least 80 ms after the previous one, taking the median
+    peak; a gap of 1,080 ms clears history).
+  - **Persistent A/V re-sync.** In buffered playback (`Basis::Picture`), only
+    when the sender confirms persistent OBS audio buffering (`buffering_us >= 20 ms`)
+    for 2 s (or already reports it during initial settle), `Timing::sync_audio`
+    raises the picture delay (and therefore synced local devices and audio-only
+    track followers) in 5 ms steps up to `MAX_AV_SYNC_DELAY_NS` (250 ms) so
+    picture and sound return to lip-sync without triggering OBS-wide audio
+    buffering on the receiver. Intermittent or recurring stalls without
+    confirmed sender OBS buffering leave video and synced local devices
+    untouched while `Playout` still keeps audio audible. When confirmed sender
+    buffering clears for 4 s, the picture delay steps back down to its base
+    video delay and `Pacer` trims any superseded future frames so playback
+    catches up without stalling. Immediate playback keeps zero video delay.
+    Above the 250 ms cap, audio continues adapting independently while the
+    status table reports both delays and names the sender's OBS audio
+    buffering. Reconnecting resets the lead and preserves OBS's sample
+    position.
 - **Lining up this PC's microphone and camera** (`plugin::lineup`). A
   picture source can be told one microphone and one camera of its OBS,
   picked from lists of capture-device source types only (a source picked

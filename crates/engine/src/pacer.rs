@@ -67,6 +67,19 @@ const STEP_NS: u64 = 5_000_000;
 /// timestamps restarting), and locking it in would hold every frame and
 /// its sound that long for the whole connection.
 const MAX_DELAY_NS: u64 = 1_000_000_000;
+/// Maximum automatic video playback delay when syncing video to persistent
+/// sender audio buffering. Beyond this, audio keeps adapting independently so
+/// a runaway OBS buffering ratchet never queues unbounded frames or over-delays
+/// synced local devices.
+pub const MAX_AV_SYNC_DELAY_NS: u64 = 250_000_000;
+/// Persistent elevated audio delay must hold this long before video delay
+/// raises to re-sync A/V, avoiding video jumps on transient bursts.
+const AV_SYNC_UP_NS: u64 = 2_000_000_000;
+/// Lower audio delay requirement must hold this long before video delay steps
+/// back down toward the connection's base video delay.
+const AV_SYNC_DOWN_NS: u64 = 4_000_000_000;
+/// Minimum difference before changing video delay for A/V sync.
+const AV_SYNC_HYSTERESIS_NS: u64 = 10_000_000;
 /// Interval assumed while OBS has no video.
 pub const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
 /// A slow start can require more than eight queued frames when the path
@@ -130,9 +143,10 @@ pub enum Basis {
 }
 
 /// One connection's delay: unknown while the connection settles, then
-/// fixed for its life, except that an audio track alone follows its
-/// picture source's latest delay. Media arriving before it is known is
-/// dropped.
+/// follows video arrival (`base_delay`) and, if sender audio buffering stays
+/// persistently higher, raises smoothly (up to [`MAX_AV_SYNC_DELAY_NS`]) to
+/// keep picture and sound in sync, stepping back down if buffering clears.
+/// Media arriving before it is known is dropped.
 #[derive(Debug, Default)]
 pub struct Timing {
     /// When the connection's first media arrived.
@@ -141,10 +155,24 @@ pub struct Timing {
     late_max: u64,
     late_second: u64,
     samples: u32,
+    /// Video-only delay picked when the connection settled.
+    base_delay: Option<u64>,
+    /// Active playback delay (`>= base_delay` when synced to persistent audio).
     delay: Option<u64>,
+    /// Audio delay floor observed during initial settle (from sender telemetry),
+    /// so a connection to an already-buffered sender starts in sync.
+    settle_audio_floor: u64,
+    /// Pending upward A/V sync step: `(since_ns, min_target_ns)`.
+    av_up: Option<(u64, u64)>,
+    /// Pending downward A/V sync step: `(since_ns, max_target_ns)`.
+    av_down: Option<(u64, u64)>,
     /// The connection took over from another to the same sender: see
     /// [`Timing::took_over`].
     settled: bool,
+}
+
+fn round_step(ns: u64) -> u64 {
+    ns.div_ceil(STEP_NS) * STEP_NS
 }
 
 impl Timing {
@@ -168,6 +196,68 @@ impl Timing {
     }
 
     pub fn delay(&self) -> Option<u64> {
+        self.delay
+    }
+
+    /// The connection's video-only base delay, before any A/V sync raise.
+    pub fn base_delay(&self) -> Option<u64> {
+        self.base_delay
+    }
+
+    /// Aligns a buffered picture source's delay with a persistent audio delay
+    /// (`audio_needed_ns`, from adaptive playout or sender audio telemetry).
+    ///
+    /// During initial settle, raises the initial picked delay up to
+    /// [`MAX_AV_SYNC_DELAY_NS`] so an already-buffered sender starts in sync.
+    /// Once settled, raises after [`AV_SYNC_UP_NS`] of continuous elevation
+    /// and steps back down toward `base_delay` after [`AV_SYNC_DOWN_NS`].
+    /// Immediate and audio-only sources are left untouched.
+    pub fn sync_audio(&mut self, now: u64, basis: Basis, audio_needed_ns: u64) -> Option<u64> {
+        if basis != Basis::Picture {
+            return self.delay;
+        }
+        let Some(current) = self.delay else {
+            if audio_needed_ns > 0 {
+                self.settle_audio_floor = self
+                    .settle_audio_floor
+                    .max(round_step(audio_needed_ns).min(MAX_AV_SYNC_DELAY_NS));
+            }
+            return None;
+        };
+        let base = self.base_delay.unwrap_or(current);
+        let cap = MAX_AV_SYNC_DELAY_NS.max(base);
+        let wanted = round_step(audio_needed_ns).clamp(base, cap);
+        if wanted >= current.saturating_add(AV_SYNC_HYSTERESIS_NS) {
+            self.av_down = None;
+            match &mut self.av_up {
+                Some((since, min_target)) => {
+                    *min_target = (*min_target).min(wanted);
+                    if now.saturating_sub(*since) >= AV_SYNC_UP_NS {
+                        self.delay = Some(*min_target);
+                        self.av_up = None;
+                    }
+                }
+                None => self.av_up = Some((now, wanted)),
+            }
+        } else {
+            self.av_up = None;
+            let lower = current > base
+                && (wanted == base || wanted.saturating_add(AV_SYNC_HYSTERESIS_NS) <= current);
+            if lower {
+                match &mut self.av_down {
+                    Some((since, max_target)) => {
+                        *max_target = (*max_target).max(wanted);
+                        if now.saturating_sub(*since) >= AV_SYNC_DOWN_NS {
+                            self.delay = Some(*max_target);
+                            self.av_down = None;
+                        }
+                    }
+                    None => self.av_down = Some((now, wanted)),
+                }
+            } else {
+                self.av_down = None;
+            }
+        }
         self.delay
     }
 
@@ -214,7 +304,7 @@ impl Timing {
             return self.delay;
         }
         let elapsed = now.saturating_sub(self.start.unwrap_or(now));
-        self.delay = match basis {
+        let picked = match basis {
             Basis::Immediate => Some(0),
             Basis::Picture if self.settled && self.samples >= MIN_SAMPLES => {
                 Some(pick_delay(self.late_second, interval))
@@ -238,6 +328,15 @@ impl Timing {
             Basis::Follow(None) if elapsed >= GIVE_UP_NS => Some(0),
             Basis::Follow(None) => None,
         };
+        if let Some(base) = picked {
+            self.base_delay = Some(base);
+            let initial = if basis == Basis::Picture && base > 0 && self.settle_audio_floor > base {
+                self.settle_audio_floor.min(MAX_AV_SYNC_DELAY_NS.max(base))
+            } else {
+                base
+            };
+            self.delay = Some(initial);
+        }
         self.delay
     }
 }
@@ -407,6 +506,19 @@ impl Pacer {
         let tick = display_tick(due, ticks, queue.last_tick);
         queue.last_tick = Some(tick);
         let release = release_for(tick, ticks);
+        // If playback delay stepped down, drop superseded older frames
+        // scheduled past this newer frame's release so the queue stays
+        // monotonic and catches up cleanly without stalling.
+        while queue
+            .frames
+            .back()
+            .is_some_and(|back| back.release > release)
+        {
+            let stale = queue.frames.pop_back().expect("checked back");
+            queue.bytes -= stale.frame.allocated_bytes();
+            queue.playback.dropped += 1;
+            queue.recycle(stale.frame);
+        }
         queue.frames.push_back(Frame {
             release,
             timestamp: due,
@@ -930,6 +1042,141 @@ mod tests {
         push(2);
         wait_for(|| !lock(&output.shown).is_empty());
         assert_eq!(*lock(&output.shown), [2]);
+        pacer.stop();
+    }
+
+    #[test]
+    fn timing_syncs_picture_to_persistent_audio_buffering_with_cap_and_recovery() {
+        let mut timing = Timing::default();
+        let t0 = 10_000 * MS;
+        // Normal settle picks 40 ms video delay (20 ms late + 8.3 + 4 + 2 = 34.3 -> 35 ms).
+        for i in 0..70u64 {
+            let cap = t0 + i * T;
+            timing.video(cap + 20 * MS, cap, Basis::Picture, T);
+        }
+        let base = timing.delay().expect("settled");
+        assert_eq!(timing.base_delay(), Some(base));
+        assert_eq!(base, 35 * MS);
+
+        // Brief 1 s spike to 130 ms must NOT move video delay.
+        let mut now = t0 + 2_000 * MS;
+        for _ in 0..50 {
+            assert_eq!(timing.sync_audio(now, Basis::Picture, 130 * MS), Some(base));
+            now += 20 * MS;
+        }
+        // Drops back to base before 2 s elapses.
+        assert_eq!(timing.sync_audio(now, Basis::Picture, base), Some(base));
+
+        // Persistent 130 ms for >= 2 s raises video delay to 130 ms.
+        let start_up = now + 20 * MS;
+        for step in 0..105u64 {
+            now = start_up + step * 20 * MS;
+            timing.sync_audio(now, Basis::Picture, 130 * MS);
+        }
+        assert_eq!(timing.delay(), Some(130 * MS));
+        assert_eq!(timing.base_delay(), Some(base));
+
+        // Runaway 500 ms sender buffering caps video sync at MAX_AV_SYNC_DELAY_NS (250 ms).
+        let start_cap = now + 20 * MS;
+        for step in 0..105u64 {
+            now = start_cap + step * 20 * MS;
+            timing.sync_audio(now, Basis::Picture, 500 * MS);
+        }
+        assert_eq!(timing.delay(), Some(MAX_AV_SYNC_DELAY_NS));
+
+        // Once buffering clears for >= 4 s, video steps back down to base.
+        let start_down = now + 20 * MS;
+        for step in 0..150u64 {
+            now = start_down + step * 20 * MS;
+            // Still elevated at 3 s (< 4 s down hold).
+            assert_eq!(
+                timing.sync_audio(now, Basis::Picture, base),
+                Some(MAX_AV_SYNC_DELAY_NS)
+            );
+        }
+        for step in 150..210u64 {
+            now = start_down + step * 20 * MS;
+            timing.sync_audio(now, Basis::Picture, base);
+        }
+        assert_eq!(timing.delay(), Some(base));
+
+        // Immediate mode never delays video.
+        let mut imm = Timing::default();
+        assert_eq!(imm.video(t0, t0, Basis::Immediate, T), Some(0));
+        assert_eq!(
+            imm.sync_audio(t0 + 5_000 * MS, Basis::Immediate, 150 * MS),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn timing_starts_in_sync_when_sender_already_buffered_during_settle() {
+        let mut timing = Timing::default();
+        let t0 = 10_000 * MS;
+        // Sender telemetry arrives early during settle reporting 112 ms needed.
+        assert_eq!(
+            timing.sync_audio(t0 + 100 * MS, Basis::Picture, 112 * MS),
+            None
+        );
+        for i in 0..70u64 {
+            let cap = t0 + i * T;
+            timing.video(cap + 20 * MS, cap, Basis::Picture, T);
+        }
+        assert_eq!(timing.base_delay(), Some(35 * MS));
+        assert_eq!(timing.delay(), Some(115 * MS));
+    }
+
+    #[test]
+    fn pacer_stays_monotonic_when_delay_steps_down() {
+        use media::{PixelFormat, Plane};
+
+        #[derive(Default)]
+        struct Rec {
+            now: Mutex<u64>,
+            shown: Mutex<Vec<u8>>,
+        }
+        impl Output for Arc<Rec> {
+            fn video(&self, frame: &FrameRef<'_>, _: u64, _: &ColorInfo, _: Transfer) {
+                lock(&self.shown).push(frame.planes()[0].data[0]);
+            }
+            fn clear(&self) {}
+            fn ticks(&self) -> Option<(u64, u64)> {
+                Some((0, T))
+            }
+            fn now(&self) -> u64 {
+                *lock(&self.now)
+            }
+        }
+
+        let rec = Arc::new(Rec {
+            now: Mutex::new(10 * T),
+            shown: Mutex::new(Vec::new()),
+        });
+        let pacer = Pacer::new(rec.clone());
+        let push = |v: u8, due: u64| {
+            let data = [v];
+            let frame = FrameRef::new(
+                PixelFormat::Y800,
+                1,
+                1,
+                &[Plane {
+                    data: &data,
+                    linesize: 1,
+                }],
+            )
+            .unwrap();
+            pacer.video(&frame, due, &color(), Transfer::Sdr);
+        };
+        // Frames 1 and 2 queued at higher delay (20*T, 21*T).
+        push(1, 20 * T);
+        push(2, 21 * T);
+        // Delay steps down: newer frame 3 due at 12*T supersedes 1 and 2.
+        push(3, 12 * T);
+        assert_eq!(pacer.playback().depth, 1);
+        *lock(&rec.now) = 12 * T;
+        pacer.shared.wake.notify_one();
+        wait_for(|| !lock(&rec.shown).is_empty());
+        assert_eq!(*lock(&rec.shown), [3]);
         pacer.stop();
     }
 }

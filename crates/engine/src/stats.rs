@@ -41,6 +41,9 @@ pub struct Stats {
     /// not follow on from the one before (see `AUDIO_GAP_NS`).
     pub audio_packets: u64,
     pub audio_gaps: u64,
+    /// Persistent OBS audio buffering reported by the sender, in milliseconds,
+    /// when elevated (>= 20 ms).
+    pub sender_audio_buffering_ms: Option<u32>,
 }
 
 /// An audio packet that starts more than this before or after the end of
@@ -74,6 +77,9 @@ impl Stats {
         } else {
             format!(" · audio {} gaps", self.audio_gaps)
         };
+        if let Some(ms) = self.sender_audio_buffering_ms {
+            line += &format!(" · sender audio buffer {ms} ms");
+        }
         line
     }
 }
@@ -148,6 +154,7 @@ pub(crate) struct Recorder {
     session: Session,
     period: Period,
     pub(crate) sender: Option<proto::SenderStats>,
+    pub(crate) sender_audio: Option<proto::AudioTiming>,
     pub(crate) rtt_ns: Option<u64>,
     /// The OS's TCP counters as of the last minute line.
     tcp: TcpLog,
@@ -424,6 +431,10 @@ impl Recorder {
             dropped_frames: self.dropped + self.sender.map_or(0, |s| s.dropped_frames),
             audio_packets: self.session.audio_packets,
             audio_gaps: self.session.audio_gaps,
+            sender_audio_buffering_ms: self
+                .sender_audio
+                .filter(|t| t.buffering_us >= 20_000)
+                .map(|t| t.buffering_us / 1_000),
         })
     }
 }

@@ -24,6 +24,8 @@
 //! - `ReceiverReport`: frames u32, transit_p50_us u32, transit_p90_us u32,
 //!   transit_floor_us u32, rtt_us u32, rtt_min_us u32, dropped u32,
 //!   capacity_kbps u32. Sent only to senders that list `Codec::Reports`.
+//! - `AudioTiming`: hold_us u32, buffering_us u32. Sent only to receivers
+//!   that list `Codec::AudioTiming`.
 //! - `Audio`: timestamp_ns u64, track u8 (0..6), sample_rate u32,
 //!   channels u16, frames u32,
 //!   data (rest of payload, exactly channels × frames × 4 bytes).
@@ -37,8 +39,8 @@ use std::io::{self, Read, Write};
 use crate::announce::Auth;
 use crate::limits;
 use crate::message::{
-    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong, ReceiverReport,
-    SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
+    Audio, AudioTiming, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong,
+    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
 };
 
 const HEADER_LEN: usize = 8;
@@ -66,6 +68,7 @@ const TYPE_KEYFRAME_REQUEST: u16 = 9;
 const TYPE_VIDEO_PART: u16 = 10;
 const TYPE_SUBSCRIBE: u16 = 11;
 const TYPE_RECEIVER_REPORT: u16 = 12;
+const TYPE_AUDIO_TIMING: u16 = 13;
 
 /// Payload cap for a message type (see [`limits`]).
 fn max_payload(message_type: u16) -> u32 {
@@ -78,7 +81,8 @@ fn max_payload(message_type: u16) -> u32 {
         | TYPE_SENDER_STATS
         | TYPE_KEYFRAME_REQUEST
         | TYPE_SUBSCRIBE
-        | TYPE_RECEIVER_REPORT => limits::CONTROL,
+        | TYPE_RECEIVER_REPORT
+        | TYPE_AUDIO_TIMING => limits::CONTROL,
         TYPE_VIDEO | TYPE_VIDEO_PART => limits::VIDEO,
         TYPE_AUDIO => limits::AUDIO,
         _ => limits::UNKNOWN,
@@ -415,6 +419,7 @@ pub fn read_message_with<R: Read + ?Sized>(
                 | TYPE_VIDEO_PART
                 | TYPE_SUBSCRIBE
                 | TYPE_RECEIVER_REPORT
+                | TYPE_AUDIO_TIMING
         ) {
             skip(reader, len)?;
             continue;
@@ -737,6 +742,11 @@ fn encode_control(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
             }
             Ok(TYPE_RECEIVER_REPORT)
         }
+        Message::AudioTiming(timing) => {
+            out.extend_from_slice(&timing.hold_us.to_le_bytes());
+            out.extend_from_slice(&timing.buffering_us.to_le_bytes());
+            Ok(TYPE_AUDIO_TIMING)
+        }
         Message::Video(_) | Message::VideoPart(_) | Message::Audio(_) => {
             unreachable!(
                 "encode hands media to encode_video, encode_video_part and encode_audio_with"
@@ -914,6 +924,14 @@ fn decode(message_type: u16, payload: &[u8]) -> Result<Message, &'static str> {
             };
             cur.finish()?;
             Ok(Message::ReceiverReport(report))
+        }
+        TYPE_AUDIO_TIMING => {
+            let timing = AudioTiming {
+                hold_us: cur.u32()?,
+                buffering_us: cur.u32()?,
+            };
+            cur.finish()?;
+            Ok(Message::AudioTiming(timing))
         }
         _ => unreachable!("read_message skips unknown types and reads media itself"),
     }

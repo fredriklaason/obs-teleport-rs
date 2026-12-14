@@ -27,8 +27,8 @@ use proto::clock::{ClockEstimator, ClockPath, Exchange};
 use proto::pairing::PairingCode;
 use proto::secure::{HandshakeError, Session};
 use proto::{
-    Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo, Subscribe,
-    Transfer, Video, VideoPart,
+    AudioTiming, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong, StreamInfo,
+    Subscribe, Transfer, Video, VideoPart,
 };
 use video::{close_decoder, send_unless_stopped, stream_decode_worker, warm_up_decoder};
 
@@ -274,6 +274,9 @@ pub trait FrameSink: Send + Sync + 'static {
         0
     }
     fn audio(&self, audio: &AudioFrame<'_>);
+    /// Persistent audio hold and extra OBS audio buffering reported by the
+    /// sender; zeroed on disconnect/reconnect.
+    fn audio_timing(&self, _timing: AudioTiming) {}
     /// Stop showing anything: no frame was shown for
     /// [`ReceiverConfig::hold`] after the connection ended. Until then the
     /// sink keeps its last frame on screen.
@@ -873,6 +876,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         shared.moved.store(moved, Ordering::Release);
         *lock(&shared.clock_path) = ClockPath::default();
         lock(&shared.stats).reset();
+        shared.sink.audio_timing(AudioTiming::default());
         let mut connected_at = None;
         let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session(
@@ -1301,7 +1305,7 @@ impl Asks {
                     // Every codec a sender may send, so it admits an
                     // audio-only receiver whatever it sends; video is never
                     // decoded.
-                    vec![Codec::Hevc, Codec::H264, Codec::Jpeg]
+                    vec![Codec::Hevc, Codec::H264, Codec::Jpeg, Codec::AudioTiming]
                 },
                 auth: if config.pairing.is_some() {
                     Auth::Paired
@@ -2761,6 +2765,7 @@ fn read_messages(
                     | Codec::Subscribe
                     | Codec::Reports
                     | Codec::NoVideo
+                    | Codec::AudioTiming
                     | Codec::Unknown(_) => {
                         continue;
                     }
@@ -2850,6 +2855,10 @@ fn read_messages(
                 record_pong(shared, pong);
             }
             Message::SenderStats(stats) => lock(&shared.stats).sender = Some(stats),
+            Message::AudioTiming(timing) => {
+                lock(&shared.stats).sender_audio = Some(timing);
+                shared.sink.audio_timing(timing);
+            }
             Message::Bye(bye) => {
                 return Err(io::Error::other(format!("sender left: {:?}", bye.reason)));
             }
@@ -2902,6 +2911,7 @@ fn decodable() -> Vec<Codec> {
         }
     };
     codecs.push(Codec::JpegStrips);
+    codecs.push(Codec::AudioTiming);
     codecs
 }
 

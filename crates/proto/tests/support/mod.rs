@@ -6,9 +6,9 @@
 
 use proto::announce::Auth;
 use proto::{
-    Audio, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping, Pong,
-    ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo, VideoPart,
-    encode,
+    Audio, AudioTiming, Bye, ByeReason, Codec, ColorInfo, Hello, Message, PROTOCOL_VERSION, Ping,
+    Pong, ReceiverReport, SenderStats, StreamInfo, Subscribe, Transfer, Video, VideoInfo,
+    VideoPart, encode,
 };
 
 /// One representative message per type, named after its fixture file.
@@ -63,6 +63,13 @@ pub fn golden_messages() -> Vec<(&'static str, Message)> {
                 rtt_min_us: 230,
                 dropped: 1,
                 capacity_kbps: 2_350_000,
+            }),
+        ),
+        (
+            "audio_timing",
+            Message::AudioTiming(AudioTiming {
+                hold_us: 127_333,
+                buffering_us: 106_000,
             }),
         ),
     ]
