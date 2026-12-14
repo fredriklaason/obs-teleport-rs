@@ -620,11 +620,17 @@ impl FrameSink for Sink {
 
     fn audio_timing(&self, sender_audio: AudioTiming) {
         *lock(&self.sender_audio) = Some(sender_audio);
-        let now = obs::os_gettime_ns();
-        let clock = self.mixer.clock(now);
-        let needed = sender_audio_floor(sender_audio, clock.lag);
-        if needed > 0 {
-            self.timed(|timing, basis, _| timing.sync_audio(now, basis, needed));
+        // Seed the initial settle floor before audio starts flowing; once
+        // settled, `audio()` drives `sync_audio` with both `adaptive_delay`
+        // and `sender_audio_floor` so periodic telemetry never undercuts an
+        // active adaptive lead.
+        if self.delay().is_none() {
+            let now = obs::os_gettime_ns();
+            let clock = self.mixer.clock(now);
+            let needed = sender_audio_floor(sender_audio, clock.lag);
+            if needed > 0 {
+                self.timed(|timing, basis, _| timing.sync_audio(now, basis, needed));
+            }
         }
     }
 
