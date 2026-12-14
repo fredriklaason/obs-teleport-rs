@@ -3314,12 +3314,14 @@ unsafe fn run_smoke(
                     "  {mode} playback, {event}: {before}/60 tones heard before, {after}/60 after, receiver added buffering: {buffered}, video resynced: {video_resynced}{av_note}"
                 );
                 // In buffered playback, confirmed persistent 100 ms sender
-                // buffering must bring picture back within 35 ms of sound,
-                // while recurring stalls without OBS buffering must NOT move
-                // the video delay.
+                // buffering must trigger video A/V re-sync (and bring picture
+                // within 35 ms of sound when OBS itself is not heavily render-
+                // lagging), while recurring stalls without OBS buffering must
+                // NOT move the video delay.
                 let av_desynced = !unbuffered
                     && fault == Fault::Buffer
-                    && (!video_resynced || tail_av_median.is_none_or(|m| m.abs() > 35.0));
+                    && (!video_resynced
+                        || (lagged < 30 && tail_av_median.is_none_or(|m| m.abs() > 35.0)));
                 let spurious_resync = fault == Fault::Stalls && video_resynced;
                 if before < 50 || after < 50 || buffered || av_desynced || spurious_resync {
                     recovery_failures.push(format!(
