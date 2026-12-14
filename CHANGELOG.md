@@ -5,6 +5,21 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.8.8 (2026-12-14)
+
+- When OBS on the sending PC adds audio buffering mid-stream (for example
+  when launching or switching games), the sender now reports it directly so
+  the receiver adapts right away without waiting for dropped audio.
+- With buffered playback, picture delay (and synced local mic/camera) now
+  automatically re-syncs to match persistent sender OBS audio buffering up
+  to 250 ms, keeping gameplay and sound in lip-sync without adding global
+  audio buffering to the streaming PC's OBS.
+- Both sender and receiver status views (and receiver minute logs) now
+  clearly flag elevated sender OBS audio buffering and tell you when
+  restarting OBS on the sender will return to baseline delay.
+- Update both PCs for proactive telemetry and automatic A/V re-sync.
+  Compatible with 1.8.x; you can update either PC first.
+
 ## 1.8.7 (2026-12-13)
 
 - Added **Full colour (4:4:4)** under **Faster Frame Capture** (off by
