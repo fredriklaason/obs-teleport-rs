@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use engine::media::{FrameRef, OwnedFrame};
-use engine::proto::{ColorInfo, Transfer};
+use engine::proto::{AudioTiming, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{
     DataRef, InfoKind, InputSource, Level, Monitoring, Properties, RawAudioTap, SourceRef,
@@ -23,7 +23,7 @@ mod status;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
 use crate::{ADVANCED, bridge};
-use engine::audio_timeline::{AudioClock, Mixed};
+use engine::audio_timeline::{AudioClock, LEAD_CUSHION_NS, LEAD_MARGIN_NS, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -316,6 +316,9 @@ struct Sink {
     timeline: Mutex<bridge::AudioOutput>,
     /// How far OBS's mixer has got.
     mixer: MixerWatch,
+    /// Persistent audio hold and extra OBS buffering reported by the sender;
+    /// `None` until the sender sends `AudioTiming`.
+    sender_audio: Mutex<Option<AudioTiming>>,
     pacer: Option<Pacer>,
     submitted: Arc<AtomicU64>,
     /// Whether OBS shows a frame of ours: the last one is held while the
@@ -436,6 +439,7 @@ impl Sink {
             timing: Mutex::new(Timing::default()),
             timeline: Mutex::default(),
             mixer: MixerWatch::new(),
+            sender_audio: Mutex::default(),
             pacer: video.then(|| {
                 Pacer::new(SourceOutput {
                     source,
@@ -466,6 +470,11 @@ impl Sink {
         lock(&self.timing).delay()
     }
 
+    /// Video-only base delay before any A/V sync raise.
+    fn base_delay(&self) -> Option<u64> {
+        lock(&self.timing).base_delay()
+    }
+
     /// Runs `step` on this connection's timing and returns the delay once
     /// known. The step that picks or changes it, video or audio, logs it
     /// and, for a picture source, shares it with the sender's audio-track
@@ -473,26 +482,52 @@ impl Sink {
     /// picture source picks again).
     fn timed(&self, step: impl FnOnce(&mut Timing, Basis, u64) -> Option<u64>) -> Option<u64> {
         let basis = self.basis();
-        let (changed, delay) = {
+        let (changed, delay, base) = {
             let mut timing = lock(&self.timing);
             let before = timing.delay();
             let delay = step(&mut timing, basis, render_interval());
-            (delay.is_some() && delay != before, delay)
+            (
+                delay.is_some() && delay != before,
+                delay,
+                timing.base_delay(),
+            )
         };
         if changed && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
                 lock(&self.published).1 = Some(delay);
                 self.sync.delay_picked(delay);
             }
-            obs::log!(
-                Level::Info,
-                "'{}' plays {} ms after capture",
-                self.source.name(),
-                delay / 1_000_000
-            );
+            if base.is_some_and(|b| b > 0 && delay > b) {
+                obs::log!(
+                    Level::Info,
+                    "'{}' plays {} ms after capture (synced to audio delay; base video delay {} ms)",
+                    self.source.name(),
+                    delay / 1_000_000,
+                    base.unwrap_or_default() / 1_000_000
+                );
+            } else {
+                obs::log!(
+                    Level::Info,
+                    "'{}' plays {} ms after capture",
+                    self.source.name(),
+                    delay / 1_000_000
+                );
+            }
         }
         delay
     }
+}
+
+/// Minimum audio delay implied by persistent sender OBS audio buffering,
+/// accounting for this OBS's own mixer lag. Zero when sender OBS is unbuffered.
+fn sender_audio_floor(timing: AudioTiming, receiver_lag_ns: u64) -> u64 {
+    if timing.buffering_us < 20_000 {
+        return 0;
+    }
+    let hold_ns = u64::from(timing.hold_us) * 1_000;
+    hold_ns
+        .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
+        .saturating_sub(receiver_lag_ns)
 }
 
 impl FrameSink for Sink {
@@ -556,22 +591,47 @@ impl FrameSink for Sink {
 
     fn audio(&self, audio: &AudioFrame<'_>) {
         let now = obs::os_gettime_ns();
+        let sender_audio = *lock(&self.sender_audio);
+        let clock = self.mixer.clock(now);
         if let Some(delay) =
             self.timed(|timing, basis, interval| timing.audio(now, basis, interval))
         {
-            bridge::output_audio(
+            let sender_hold_ns = sender_audio.map_or(0, |t| u64::from(t.hold_us) * 1_000);
+            let adaptive = bridge::output_audio(
                 self.source,
                 &mut lock(&self.timeline),
-                self.mixer.clock(now),
+                clock,
                 audio,
                 delay,
+                sender_hold_ns,
             );
+            // Only move video (and synced local mic/camera) when the sender
+            // confirms persistent OBS audio buffering — never on transient or
+            // recurring link/CPU stalls.
+            let confirmed_needed = match sender_audio {
+                Some(t) if t.buffering_us >= 20_000 => {
+                    adaptive.unwrap_or(0).max(sender_audio_floor(t, clock.lag))
+                }
+                _ => 0,
+            };
+            self.timed(|timing, basis, _| timing.sync_audio(now, basis, confirmed_needed));
+        }
+    }
+
+    fn audio_timing(&self, sender_audio: AudioTiming) {
+        *lock(&self.sender_audio) = Some(sender_audio);
+        let now = obs::os_gettime_ns();
+        let clock = self.mixer.clock(now);
+        let needed = sender_audio_floor(sender_audio, clock.lag);
+        if needed > 0 {
+            self.timed(|timing, basis, _| timing.sync_audio(now, basis, needed));
         }
     }
 
     fn clear(&self) {
         lock(&self.timing).reset();
         lock(&self.timeline).playout.reset_connection();
+        *lock(&self.sender_audio) = None;
         self.showing.store(false, Ordering::Relaxed);
         if let Some(pacer) = &self.pacer {
             pacer.clear();
@@ -631,7 +691,25 @@ impl<K: Kind> Receiver<K> {
         drop(guard);
 
         let delay = self.sink.delay().map(|d| d / 1_000_000);
-        let mut summary = status::describe(status.as_ref(), audio, stats.as_ref(), delay);
+        let base_delay = self.sink.base_delay().map(|d| d / 1_000_000);
+        let audio_delay = lock(&self.sink.timeline)
+            .playout
+            .adaptive_delay()
+            .map(|d| d / 1_000_000);
+        let sender_buffering = (*lock(&self.sink.sender_audio))
+            .filter(|t| t.buffering_us >= 20_000)
+            .map(|t| t.buffering_us / 1_000);
+        let mut summary = status::describe(
+            status.as_ref(),
+            audio,
+            stats.as_ref(),
+            status::TimingReadout {
+                delay_ms: delay,
+                base_delay_ms: base_delay,
+                audio_delay_ms: audio_delay,
+                sender_audio_buffering_ms: sender_buffering,
+            },
+        );
         if !matches!(status, None | Some(Status::Connected { .. }))
             && self.sink.showing.load(Ordering::Relaxed)
         {

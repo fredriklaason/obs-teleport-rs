@@ -365,6 +365,17 @@ Paired mode. Copy its pairing code into the receiver's Pairing Code field. A
 receiver with a code set refuses unencrypted senders, so clear it for Open
 senders.
 
+**"Sender OBS added ~… ms of audio buffering."** OBS on the sending (gaming) PC
+increases its own audio buffering whenever a local audio source stalls (common
+during game launches/switches with Application Audio Capture or virtual audio
+drivers) and never shrinks it until OBS restarts. Teleport RS detects this
+automatically, keeps sound playing without adding global buffering to the
+streaming PC's OBS, and in buffered mode smoothly re-syncs the picture (and
+synced local mic/camera) up to 250 ms to stay in lip-sync. Restart OBS on the
+sending PC to return to baseline delay, and check the sending PC's OBS log for
+`adding ... milliseconds of audio buffering (source: ...)` to see which source
+triggered it.
+
 **Reporting a problem.** Teleport RS writes one line per minute for each
 connection to the OBS log. It includes latency, frame rate, bitrate, drops, audio
 gaps and how often TCP had to resend, and a summary when the connection

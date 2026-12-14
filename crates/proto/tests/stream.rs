@@ -25,7 +25,7 @@ fn every_message_type_round_trips_in_order_and_ends_with_clean_eof() {
             auth: proto::announce::Auth::Open,
         }),
         Message::StreamInfo(StreamInfo {
-            codec: Codec::Unknown(9),
+            codec: Codec::Unknown(99),
             video: None,
             audio_tracks: 0,
         }),
@@ -347,6 +347,27 @@ fn the_reports_capability_travels_as_codec_id_six() {
         .sum::<usize>();
     let codecs = 8 + 2 + strings;
     assert_eq!(&bytes[codecs..codecs + 4], [3, 1, 5, 6]);
+    assert_eq!(
+        read_message(&mut bytes.as_slice()).unwrap(),
+        Some(Message::Hello(hello))
+    );
+}
+
+/// The audio-timing capability is codec id 9; a sender that predates it reads
+/// `Unknown(9)` and never sends `AudioTiming`.
+#[test]
+fn the_audio_timing_capability_travels_as_codec_id_nine() {
+    let Message::Hello(mut hello) = support::hello() else {
+        unreachable!()
+    };
+    hello.codecs.push(proto::Codec::AudioTiming);
+    let bytes = support::encoded(&Message::Hello(hello.clone()));
+    let strings = [&hello.plugin_version, &hello.id, &hello.name]
+        .iter()
+        .map(|s| 2 + s.len())
+        .sum::<usize>();
+    let codecs = 8 + 2 + strings;
+    assert_eq!(&bytes[codecs..codecs + 4], [3, 1, 5, 9]);
     assert_eq!(
         read_message(&mut bytes.as_slice()).unwrap(),
         Some(Message::Hello(hello))

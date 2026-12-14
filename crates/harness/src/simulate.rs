@@ -1,7 +1,7 @@
 //! Virtual OBS clock. A trace contains inputs only, so it can be run on
 //! another build without depending on the generator or the host scheduler.
 use crate::chaos::Rng;
-use engine::audio_timeline::{AudioClock, Mixed, Playout};
+use engine::audio_timeline::{AudioClock, LEAD_CUSHION_NS, LEAD_MARGIN_NS, Mixed, Playout};
 use engine::pacer::{Basis, Timing, display_tick};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -278,12 +278,37 @@ impl Trace {
                 }),
                 lag,
             };
-            let Some((out, step)) = playout.schedule(stamp, frames, self.rate, delay, clock) else {
+            let Some((out, step)) = playout.schedule_with_sender_hold(
+                stamp,
+                frames,
+                self.rate,
+                delay,
+                clock,
+                if buffer > 0 {
+                    buffer + age.saturating_sub(3 * MS)
+                } else {
+                    age.saturating_sub(3 * MS)
+                },
+            ) else {
                 if capture >= settled {
                     return Err("dropped settled packet".into());
                 }
                 continue;
             };
+            let confirmed_needed = if buffer >= 20 * MS {
+                let sender_floor = (buffer + age.saturating_sub(3 * MS))
+                    .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
+                    .saturating_sub(lag);
+                playout.adaptive_delay().unwrap_or(0).max(sender_floor)
+            } else {
+                0
+            };
+            let basis = if immediate {
+                Basis::Immediate
+            } else {
+                Basis::Picture
+            };
+            picture.sync_audio(now, basis, confirmed_needed);
             if out < stamp + delay || step.unsigned_abs() > 8 {
                 return Err("invalid sample correction".into());
             }

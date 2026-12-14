@@ -146,14 +146,16 @@ pub struct AudioOutput {
 
 /// Splits `audio`'s interleaved-per-plane little-endian f32 bytes into
 /// channels and hands them to OBS with the timestamp and sample count
-/// chosen together by the source's playout.
+/// chosen together by the source's playout. Returns the active adaptive
+/// audio delay (`None` when audio follows the picture delay).
 pub fn output_audio(
     source: SourceRef,
     output: &mut AudioOutput,
     clock: AudioClock,
     audio: &AudioFrame<'_>,
     delay: u64,
-) {
+    sender_hold_ns: u64,
+) -> Option<u64> {
     let (data, rate) = (audio.data, audio.sample_rate);
     let (channels, frames) = (usize::from(audio.channels), audio.frames as usize);
     // libobs divides by the rate; accept only real-world rates.
@@ -162,12 +164,19 @@ pub fn output_audio(
         || frames == 0
         || data.len() != channels * frames * 4
     {
-        return;
+        return output.playout.adaptive_delay();
     }
     let playout = &mut output.playout;
     let before = playout.adaptive_delay();
     let skipped = playout.skipped();
-    let packet = playout.schedule(audio.timestamp_ns, audio.frames, rate, delay, clock);
+    let packet = playout.schedule_with_sender_hold(
+        audio.timestamp_ns,
+        audio.frames,
+        rate,
+        delay,
+        clock,
+        sender_hold_ns,
+    );
     let after = playout.adaptive_delay();
     if before != after {
         if delay == 0 {
@@ -199,7 +208,7 @@ pub fn output_audio(
         }
     }
     let Some((ts, step)) = packet else {
-        return;
+        return after;
     };
     let total_samples = channels * frames;
     output.samples.clear();
@@ -239,4 +248,5 @@ pub fn output_audio(
         };
     }
     source.output_audio(&planes[..channels], rate, ts);
+    after
 }

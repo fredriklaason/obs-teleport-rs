@@ -6,13 +6,22 @@ use engine::proto::Codec;
 use engine::{AudioWanted, Stats, Status};
 use obs::InfoTable;
 
+/// Playback timing snapshot shown in the receiver summary.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TimingReadout {
+    pub delay_ms: Option<u64>,
+    pub base_delay_ms: Option<u64>,
+    pub audio_delay_ms: Option<u64>,
+    pub sender_audio_buffering_ms: Option<u32>,
+}
+
 /// The current connection. `audio` pairs the requested track with the
 /// sender's available tracks. It can be absent during a receiver swap.
 pub(super) fn describe(
     status: Option<&Status>,
     audio: Option<(AudioWanted, u8)>,
     stats: Option<&Stats>,
-    delay_ms: Option<u64>,
+    timing: TimingReadout,
 ) -> InfoTable {
     let mut table = InfoTable::default();
     match status {
@@ -79,10 +88,20 @@ pub(super) fn describe(
                 }
             }
             let latency = stats.map(|s| format!("{:.1} ms latency", s.latency_p50_ms));
-            let delay = delay_ms.map(|ms| match ms {
-                0 => "Immediate playback".into(),
-                ms => format!("{ms} ms playback delay"),
-            });
+            let delay = match (timing.delay_ms, timing.base_delay_ms, timing.audio_delay_ms) {
+                (Some(0), _, Some(audio_ms)) if audio_ms > 0 => {
+                    Some(format!("Immediate video, {audio_ms} ms audio"))
+                }
+                (Some(0), _, _) => Some("Immediate playback".into()),
+                (Some(ms), _, Some(audio_ms)) if audio_ms > ms => {
+                    Some(format!("{ms} ms picture, {audio_ms} ms audio"))
+                }
+                (Some(ms), Some(base), _) if base > 0 && ms > base => {
+                    Some(format!("{ms} ms playback delay (synced to sender audio)"))
+                }
+                (Some(ms), _, _) => Some(format!("{ms} ms playback delay")),
+                (None, _, _) => None,
+            };
             table.row(
                 "Timing",
                 &[
@@ -90,6 +109,17 @@ pub(super) fn describe(
                     delay.as_deref().unwrap_or_default(),
                 ],
             );
+            if let Some(buf_ms) = timing
+                .sender_audio_buffering_ms
+                .or_else(|| stats.and_then(|s| s.sender_audio_buffering_ms))
+            {
+                table.row(
+                    "Audio buffer",
+                    &[&format!(
+                        "Sender OBS added ~{buf_ms} ms of audio buffering. Restart OBS on the sender to lower delay."
+                    )],
+                );
+            }
 
             if let Some(lost) = failed_over {
                 table.row("Route", &[&failover_text(*lost, *link)]);
@@ -222,9 +252,12 @@ fn moved_up_text(from: Link, now: Link) -> String {
 fn codec_name(codec: &Codec) -> &'static str {
     match codec {
         // A sender names only stream codecs; the capability is JPEG anyway.
-        Codec::Jpeg | Codec::JpegStrips | Codec::Subscribe | Codec::Reports | Codec::NoVideo => {
-            "JPEG"
-        }
+        Codec::Jpeg
+        | Codec::JpegStrips
+        | Codec::Subscribe
+        | Codec::Reports
+        | Codec::NoVideo
+        | Codec::AudioTiming => "JPEG",
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",
@@ -258,7 +291,13 @@ mod tests {
             medium: Medium::Wired,
             mbps: Some(2500),
         };
-        let text = describe(Some(&connected(wired, None)), None, None, None).finish();
+        let text = describe(
+            Some(&connected(wired, None)),
+            None,
+            None,
+            TimingReadout::default(),
+        )
+        .finish();
         for part in [
             "Studio",
             "[fe80::1%7]:7000",
@@ -272,7 +311,10 @@ mod tests {
             Some(&connected(Link::UNKNOWN, None)),
             Some((AudioWanted::Only(0), 1)),
             None,
-            Some(40),
+            TimingReadout {
+                delay_ms: Some(40),
+                ..TimingReadout::default()
+            },
         )
         .finish();
         assert!(audio.contains("Track 1") && audio.contains("40 ms playback delay"));
@@ -298,13 +340,18 @@ mod tests {
             dropped_frames: 0,
             audio_packets: 500,
             audio_gaps: 0,
+            sender_audio_buffering_ms: None,
         };
         let status = connected(Link::UNKNOWN, None);
         let text = describe(
             Some(&status),
             Some((AudioWanted::Track(4), 1)),
             Some(&stats),
-            Some(40),
+            TimingReadout {
+                delay_ms: Some(40),
+                base_delay_ms: Some(40),
+                ..TimingReadout::default()
+            },
         )
         .finish();
         for part in [
@@ -345,7 +392,13 @@ mod tests {
         if let Status::Connected { sender, .. } = &mut status {
             *sender = "A & <B>".into();
         }
-        let text = describe(Some(&status), Some((AudioWanted::Only(1), 1)), None, None).finish();
+        let text = describe(
+            Some(&status),
+            Some((AudioWanted::Only(1), 1)),
+            None,
+            TimingReadout::default(),
+        )
+        .finish();
         assert!(text.contains("A &amp; &lt;B&gt;"));
         assert!(text.contains("Track 2 unavailable"));
     }
@@ -364,7 +417,7 @@ mod tests {
         if let Status::Connected { failed_over, .. } = &mut status {
             *failed_over = Some(wired);
         }
-        let text = describe(Some(&status), None, None, None).finish();
+        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
         assert!(text.contains("Lost the wired path; now on Wi-Fi 866 Mbit/s."));
         assert_eq!(
             failover_text(Link::UNKNOWN, Link::UNKNOWN),
@@ -374,7 +427,7 @@ mod tests {
         if let Status::Connected { moved_from, .. } = &mut status {
             *moved_from = Some(wifi);
         }
-        let text = describe(Some(&status), None, None, None).finish();
+        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
         assert!(text.contains("Moved from Wi-Fi to wired 1 Gbit/s."));
     }
 
@@ -388,7 +441,7 @@ mod tests {
             Some(&connected(wifi, Some("169.254.3.9:7000".parse().unwrap()))),
             None,
             None,
-            None,
+            TimingReadout::default(),
         )
         .finish();
         assert!(
@@ -397,5 +450,44 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn sender_audio_buffering_and_av_resync_are_shown_in_status() {
+        let status = connected(Link::UNKNOWN, None);
+        let synced = describe(
+            Some(&status),
+            Some((AudioWanted::Track(0), 1)),
+            None,
+            TimingReadout {
+                delay_ms: Some(135),
+                base_delay_ms: Some(40),
+                audio_delay_ms: None,
+                sender_audio_buffering_ms: Some(106),
+            },
+        )
+        .finish();
+        assert!(
+            synced.contains("135 ms playback delay (synced to sender audio)"),
+            "{synced}"
+        );
+        assert!(
+            synced.contains("Sender OBS added ~106 ms of audio buffering"),
+            "{synced}"
+        );
+
+        let capped = describe(
+            Some(&status),
+            Some((AudioWanted::Track(0), 1)),
+            None,
+            TimingReadout {
+                delay_ms: Some(250),
+                base_delay_ms: Some(40),
+                audio_delay_ms: Some(380),
+                sender_audio_buffering_ms: Some(350),
+            },
+        )
+        .finish();
+        assert!(capped.contains("250 ms picture, 380 ms audio"), "{capped}");
     }
 }

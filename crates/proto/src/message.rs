@@ -27,6 +27,11 @@ pub enum Codec {
     /// `Hello`, it sends no video (an audio filter), so a receiver need not
     /// wait for any. Receivers before it read it as `Unknown` and ignore it.
     NoVideo,
+    /// Not a stream codec but a receiver capability: listed in a receiver's
+    /// `Hello`, it takes [`AudioTiming`] messages carrying the sender's
+    /// persistent audio buffering. Senders before it read it as `Unknown`
+    /// and ignore it.
+    AudioTiming,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -41,6 +46,7 @@ impl Codec {
             5 => Codec::Subscribe,
             6 => Codec::Reports,
             8 => Codec::NoVideo,
+            9 => Codec::AudioTiming,
             other => Codec::Unknown(other),
         }
     }
@@ -54,6 +60,7 @@ impl Codec {
             Codec::Subscribe => 5,
             Codec::Reports => 6,
             Codec::NoVideo => 8,
+            Codec::AudioTiming => 9,
             Codec::Unknown(id) => id,
         }
     }
@@ -69,6 +76,7 @@ impl Codec {
             | Codec::Subscribe
             | Codec::Reports
             | Codec::NoVideo
+            | Codec::AudioTiming
             | Codec::Unknown(_) => None,
         }
     }
@@ -295,6 +303,19 @@ pub struct ReceiverReport {
     pub capacity_kbps: u32,
 }
 
+/// Persistent audio buffering observed on the sender, sent on connect,
+/// on change, and alongside [`SenderStats`] to receivers that list
+/// [`Codec::AudioTiming`]. Times are in microseconds and saturate at `u32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioTiming {
+    /// Persistent capture-to-send delay of audio packets on the sender
+    /// (the packet's own sample duration plus any OBS audio buffering).
+    pub hold_us: u32,
+    /// Persistent OBS audio buffering beyond the packet's own sample
+    /// duration (`0` on an unbuffered OBS mixer).
+    pub buffering_us: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Hello(Hello),
@@ -311,4 +332,5 @@ pub enum Message {
     KeyframeRequest,
     Subscribe(Subscribe),
     ReceiverReport(ReceiverReport),
+    AudioTiming(AudioTiming),
 }

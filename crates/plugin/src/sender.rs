@@ -326,6 +326,15 @@ impl Slot {
                 )],
             );
         }
+        let buffering_ms = sender.audio_timing().buffering_us / 1_000;
+        if buffering_ms >= 20 {
+            table.row(
+                "Audio buffer",
+                &[&format!(
+                    "This OBS added ~{buffering_ms} ms of audio buffering. Restart OBS on this PC to reset."
+                )],
+            );
+        }
     }
 
     /// (receiver address, audio tracks sent to it) for every receiver that
