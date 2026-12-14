@@ -3461,14 +3461,21 @@ fn sender_reports_persistent_audio_buffering_only_to_capable_receivers() {
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
 
-    // Push ~200 ms of audio that is persistently 100 ms buffered behind wall-clock.
+    // Push audio that is persistently 100 ms buffered behind wall-clock until
+    // the sender's sliding window publishes the elevated buffering (bounded so
+    // slow CI VMs with coarse sleep granularity still populate >= 3 buckets).
     let block_ns = 1_024_000_000_000u64 / 48_000;
     let buf = [0.25f32; 1024];
-    for _ in 0..10 {
+    let push_deadline = Instant::now() + Duration::from_secs(3);
+    let mut pushed = 0usize;
+    while Instant::now() < push_deadline
+        && (pushed < 10 || sender.audio_timing().buffering_us < 80_000)
+    {
         let now = engine::clock::now();
         let ts = now.saturating_sub(block_ns + 100_000_000);
         sender.push_audio(0, &[&buf, &buf], 1024, 48_000, ts);
-        std::thread::sleep(Duration::from_millis(21));
+        pushed += 1;
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     let events = sink.wait_for("elevated AudioTiming", |events| {
