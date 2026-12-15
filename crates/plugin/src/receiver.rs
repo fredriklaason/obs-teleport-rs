@@ -943,6 +943,7 @@ impl<K: Kind> InputSource for Receiver<K> {
 
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
+        crate::version_header(props);
         let readout = self.readout();
         props.add_group(c"connection-settings", "Connection", |props| {
             let current = self.sink.source.settings().view().string(STREAM);

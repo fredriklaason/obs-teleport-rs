@@ -677,6 +677,7 @@ impl Filter for SenderFilter {
     fn properties(&self, props: &mut Properties<Self>) {
         // Not `defer_update`: OBS's Filters dialog never applies a deferred
         // filter's settings, only saves them for the next start.
+        crate::version_header(props);
         stream_properties(props, self, |s| s.sender.receivers_text(), None);
         if self.kind.has_video() {
             props.add_group(c"video-settings", "Video", jpeg_properties);

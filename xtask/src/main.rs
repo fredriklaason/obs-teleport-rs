@@ -594,6 +594,7 @@ struct VideoInfo {
 struct Api {
     create_private: CreatePrivate,
     source_properties: Unary,
+    properties_first: Unary,
     properties_get: PropertiesGet,
     property_visible: PropertyVisible,
     property_modified: PropertyCallback,
@@ -716,6 +717,7 @@ unsafe fn run_smoke(
         Api {
             create_private: func(&lib, b"obs_source_create_private")?,
             source_properties: func(&lib, b"obs_source_properties")?,
+            properties_first: func(&lib, b"obs_properties_first")?,
             properties_get: func(&lib, b"obs_properties_get")?,
             property_visible: func(&lib, b"obs_property_visible")?,
             property_modified: func(&lib, b"obs_property_modified")?,
@@ -869,6 +871,17 @@ unsafe fn run_smoke(
         unsafe {
             let get = |key: &CStr| (api.properties_get)(props, key.as_ptr());
             let visible = |key: &CStr| !get(key).is_null() && (api.property_visible)(get(key));
+            let header = (api.properties_first)(props);
+            if header.is_null() || !(api.property_visible)(header) {
+                return Err(format!("{id:?}: missing visible version header"));
+            }
+            let label = (api.property_description)(header);
+            let expected = concat!("Teleport RS v", env!("CARGO_PKG_VERSION"));
+            if label.is_null() || CStr::from_ptr(label).to_bytes() != expected.as_bytes() {
+                return Err(format!(
+                    "{id:?}: expected first property to read {expected:?}"
+                ));
+            }
             let code = get(c"pairing-code");
             const OBS_TEXT_PASSWORD: c_int = 1;
             if code.is_null() || (api.text_type)(code) != OBS_TEXT_PASSWORD {
