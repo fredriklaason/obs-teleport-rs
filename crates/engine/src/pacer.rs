@@ -22,7 +22,8 @@
 //! capture by exactly the delay, and the picture by the delay to within half
 //! a frame interval early or half an interval and 3 ms late: a picture can
 //! only change at a tick. [`Timing`] picks the delay once per connection,
-//! from how late frames arrive while it settles.
+//! from how late frames and sound arrive while it settles, and moves it
+//! only when that changed for good: a move is itself a disturbance.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -31,6 +32,8 @@ use std::time::Duration;
 
 use media::{FrameRef, OwnedFrame};
 use proto::{ColorInfo, Transfer};
+
+use crate::audio_timeline::{LEAD_CUSHION_NS, LEAD_MARGIN_NS};
 
 /// How long a connection streams before its delay is picked: the clock
 /// estimate settles and a hardware decoder catches up within it.
@@ -59,9 +62,92 @@ const READY_LEAD_NS: u64 = 8_000_000;
 const STICK_NS: u64 = 3_000_000;
 /// Headroom above the latest frame seen while settling.
 const MARGIN_NS: u64 = 2_000_000;
-/// Delays are whole multiples of this, so connections over the same path
-/// land on the same delay.
-const STEP_NS: u64 = 5_000_000;
+/// Delays are whole milliseconds. Multiples of 5 ms put connections over
+/// the same path on the same delay, but cost up to 5 ms on every one, and
+/// rounding the sound's need up that far put the audio lead's cushion on
+/// top. The microphone and camera lined up with a source follow its delay
+/// whatever it is.
+const STEP_NS: u64 = 1_000_000;
+/// Audio packets needed before their lateness counts toward the delay.
+const MIN_AUDIO_SAMPLES: u32 = 5;
+/// The latest audio packet sets the sound's need unless it came this much
+/// later than the second latest: then it was held up once, and the second
+/// latest does. The audio lead steps up when the latest packet of a
+/// second, plus its cushion, wants 1 ms more, so the second latest alone
+/// left it stepping on some connections.
+const AUDIO_OUTLIER_NS: u64 = 10_000_000;
+/// Room for sound over the fastest packet sampled while the connection
+/// settles. Half a second of packets says little about how late sound can
+/// come later: on the same link, a packet that waits behind a frame's bytes
+/// or a busier moment comes 10 ms later than the rest, and with only the
+/// latest packet sampled and 5 ms over it, such packets missed OBS's mix
+/// (one 21.3 ms window of silence each) where 1.8.8, picking from the
+/// picture alone, had room. On a busy link the latest packet sampled is
+/// that late already, and this costs nothing.
+const AUDIO_JITTER_NS: u64 = 10_000_000;
+/// Frames sampled while the connection settles that are kept to pick the
+/// delay from.
+const MAX_SETTLE_SAMPLES: usize = 512;
+/// Sound that keeps arriving too late after the delay was picked: the
+/// audio lead ([`Playout`](crate::audio_timeline::Playout)) steps in
+/// again within this long of the last time it let go, or stays in for
+/// [`SOUND_LASTING_NS`]. The delay then rises to cover the lead, as for a
+/// level shift of the picture: one move instead of the sound stepping in
+/// and out (a click, and the sound behind the picture each time).
+const SOUND_AGAIN_NS: u64 = 60_000_000_000;
+const SOUND_LASTING_NS: u64 = 10_000_000_000;
+/// Once the delay is known, frames are judged over spans this long: the
+/// delay the second latest frame of each span would have needed.
+const SPAN_NS: u64 = 500_000_000;
+/// A span is late when it needed more than this beyond the delay: more
+/// than the [`STICK_NS`] a frame may come late and still keep its place
+/// in the sequence of ticks. A frame a little later than that shows a tick
+/// late once, which no one sees; moving the delay is a disturbance (OBS
+/// places the sound afresh, the lined-up microphone and camera move).
+const RAISE_MARGIN_NS: u64 = 5_000_000;
+/// The delay follows a level shift, every frame later by about the same
+/// amount from then on (OBS's raw output taking over from Faster Frame
+/// Capture, about 15 ms), after this many late spans in a row (3 s) whose
+/// needs agree within [`SHIFT_AGREE_NS`] and lie no more than
+/// [`SHIFT_MAX_NS`] above the delay. A stall (a loading screen, a busy
+/// receiver, a link hiccup) is shorter, larger or uneven, and is left to
+/// the pacer: its frames are shown late or replaced.
+const SHIFT_SPANS: usize = 6;
+const SHIFT_AGREE_NS: u64 = 6_000_000;
+const SHIFT_MAX_NS: u64 = 30_000_000;
+/// Any other lateness moves the delay only once every span for this many
+/// in a row (10 s) was late: a link or a sender that got slower and
+/// jumpier for good.
+const LASTING_SPANS: usize = 20;
+/// Rises stop here, as the A/V re-sync does: past it, frames are shown
+/// late or replaced rather than the picture and sound held further back.
+const MAX_RAISE_NS: u64 = MAX_AV_SYNC_DELAY_NS;
+/// A raised delay comes back down after a clean stretch this long, doubled
+/// for each time it came down since the delay last stayed put for
+/// [`FORGET_AFTER_NS`], up to [`LOWER_AFTER_MAX_NS`]: a cause that comes and
+/// goes keeps the delay up rather than moving it each time.
+const LOWER_AFTER_NS: u64 = 60_000_000_000;
+const LOWER_AFTER_MAX_NS: u64 = 480_000_000_000;
+/// A span is clean when it needed at least this much less than the delay.
+/// A clean stretch goes on across late spans in runs shorter than
+/// [`SHIFT_SPANS`] (stalls, which the delay does not follow either), and
+/// the delay comes down to the most its clean spans needed.
+const LOWER_MARGIN_NS: u64 = 10_000_000;
+/// How often the delay came down is forgotten once it stayed put this long
+/// with no span needing more than it would come down to: whatever moved it
+/// before has not come back.
+const FORGET_AFTER_NS: u64 = 1_800_000_000_000;
+/// However conditions change, the delay moves (rises or comes down, for
+/// late frames or sound) at most [`MOVES_BURST`] times at first and once
+/// more per [`MOVE_EVERY_NS`] after that: no more than 3 + n moves in any
+/// n times 20 minutes. A move that has to wait for its turn happens once
+/// the turn comes, if it is still needed. The A/V re-sync to the sender's
+/// audio buffering is not counted: it has its own hysteresis.
+pub const MOVES_BURST: u32 = 3;
+pub const MOVE_EVERY_NS: u64 = 1_200_000_000_000;
+/// A/V re-sync to the sender's audio buffering moves the picture in
+/// steps of this.
+const AV_SYNC_STEP_NS: u64 = 5_000_000;
 /// Longest delay picked. A LAN delivers in tens of milliseconds; a frame
 /// seconds late while the connection settles is a clock step (a sender's
 /// timestamps restarting), and locking it in would hold every frame and
@@ -95,6 +181,20 @@ pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
     let lead = LEAD_NS.min(interval / 2);
     let need = late_max
         .saturating_add(interval / 2 + lead + MARGIN_NS)
+        .min(MAX_DELAY_NS);
+    need.div_ceil(STEP_NS) * STEP_NS
+}
+
+/// The delay that lets sound handed over `fastest` to `latest` after
+/// capture, less how far behind now OBS mixes, reach OBS's mixer in time:
+/// the room the audio [`Lead`](crate::audio_timeline::Lead) would leave, so
+/// it never has to step in later, over the latest packet or
+/// [`AUDIO_JITTER_NS`] over the fastest, whichever is later. In whole
+/// steps, as the picture's.
+pub fn pick_audio_delay(fastest: u64, latest: u64) -> u64 {
+    let need = latest
+        .max(fastest.saturating_add(AUDIO_JITTER_NS))
+        .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
         .min(MAX_DELAY_NS);
     need.div_ceil(STEP_NS) * STEP_NS
 }
@@ -143,22 +243,49 @@ pub enum Basis {
 }
 
 /// One connection's delay: unknown while the connection settles, then
-/// follows video arrival (`base_delay`) and, if sender audio buffering stays
-/// persistently higher, raises smoothly (up to [`MAX_AV_SYNC_DELAY_NS`]) to
-/// keep picture and sound in sync, stepping back down if buffering clears.
-/// Media arriving before it is known is dropped.
+/// covers how late both its frames and its sound arrived (`base_delay`),
+/// follows a lasting change in how late they arrive, and, if sender audio
+/// buffering stays persistently higher, raises smoothly (up to
+/// [`MAX_AV_SYNC_DELAY_NS`]) to keep picture and sound in sync, stepping
+/// back down to `base_delay` if buffering clears. Media arriving before it
+/// is known is dropped.
 #[derive(Debug, Default)]
 pub struct Timing {
     /// When the connection's first media arrived.
     start: Option<u64>,
-    /// The two latest arrivals after capture among the frames sampled.
+    /// The two latest arrivals after capture among the frames sampled, and
+    /// up to [`MAX_SETTLE_SAMPLES`] of them all.
     late_max: u64,
     late_second: u64,
     samples: u32,
-    /// Video-only delay picked when the connection settled.
+    lates: Vec<u64>,
+    /// The same for the sound sampled ([`Timing::audio_arrived`]), less how
+    /// far behind now OBS mixed, and its fastest.
+    audio_max: u64,
+    audio_second: u64,
+    audio_min: Option<u64>,
+    audio_samples: u32,
+    /// What the picture and the sound each needed when the delay was picked.
+    picked_from: Option<(u64, u64)>,
+    /// Delay picked when the connection settled, moved since if frames or
+    /// sound arrived later or earlier for good.
     base_delay: Option<u64>,
     /// Active playback delay (`>= base_delay` when synced to persistent audio).
     delay: Option<u64>,
+    /// Frames arriving too late for `base_delay` since it was picked.
+    late: LateFrames,
+    /// Times `base_delay` rose for late frames or sound, and came back
+    /// down; and of the rises, those for sound.
+    raises: u32,
+    lowers: u32,
+    sound_raises: u32,
+    /// What the sound needed since the delay was picked: a floor to come
+    /// down to, as what it needed at settle is.
+    sound_floor: u64,
+    /// The audio lead in now: since when, and the most it was.
+    lead_in: Option<(u64, u64)>,
+    /// When the audio lead last let go, and the most it was then.
+    lead_out: Option<(u64, u64)>,
     /// Audio delay floor observed during initial settle (from sender telemetry),
     /// so a connection to an already-buffered sender starts in sync.
     settle_audio_floor: u64,
@@ -171,8 +298,180 @@ pub struct Timing {
     settled: bool,
 }
 
-fn round_step(ns: u64) -> u64 {
-    ns.div_ceil(STEP_NS) * STEP_NS
+/// Watches how late frames arrive once the delay is known, over spans of
+/// [`SPAN_NS`]: the delay the second latest frame of each span would have
+/// needed. Decides when the delay moves, and keeps the count of moves
+/// within [`MOVES_BURST`] and [`MOVE_EVERY_NS`].
+#[derive(Debug, Default)]
+struct LateFrames {
+    /// When the span under way began; `None` before its first frame.
+    from: Option<u64>,
+    most: u64,
+    second: u64,
+    /// What each finished span needed, newest last, at most
+    /// [`LASTING_SPANS`].
+    spans: VecDeque<u64>,
+    /// The clean stretch under way.
+    clean: Option<Clean>,
+    /// Times the delay came down since it last stayed put for
+    /// [`FORGET_AFTER_NS`], and when a span last needed more than the floor.
+    lowered: u32,
+    needed_at: Option<u64>,
+    budget: Budget,
+}
+
+/// Spans clean enough for the delay to come down, since `since`: the most
+/// one of them needed, and how many late spans in a row came last.
+#[derive(Debug)]
+struct Clean {
+    since: u64,
+    most: u64,
+    run: usize,
+}
+
+/// How many more times the delay may move: [`MOVES_BURST`], each move
+/// earned back [`MOVE_EVERY_NS`] after the one before it was.
+#[derive(Debug, Default)]
+struct Budget {
+    /// Moves spent and not yet earned back.
+    spent: u32,
+    /// Since when the oldest move not yet earned back has been earning.
+    since: u64,
+    /// When the delay last moved.
+    last: Option<u64>,
+}
+
+impl Budget {
+    fn can_move(&mut self, now: u64) -> bool {
+        if self.spent > 0 {
+            let earned = now.saturating_sub(self.since) / MOVE_EVERY_NS;
+            let earned = earned.min(u64::from(self.spent));
+            self.spent -= earned as u32;
+            self.since += earned * MOVE_EVERY_NS;
+        }
+        self.spent < MOVES_BURST
+    }
+
+    fn spend(&mut self, now: u64) {
+        if self.spent == 0 {
+            self.since = now;
+        }
+        self.spent += 1;
+        self.last = Some(now);
+    }
+}
+
+/// What [`LateFrames`] makes of a span.
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    Raise(u64),
+    Lower(u64),
+}
+
+impl LateFrames {
+    /// A frame `late` after capture arrived at `now`, with the delay at
+    /// `base` and never to go under `floor` (what the picture and sound
+    /// needed when it was picked, or the sound since).
+    ///
+    /// Rises on a level shift ([`SHIFT_SPANS`]) to the most those spans
+    /// needed, or after [`LASTING_SPANS`] late spans to the second most, at
+    /// most [`MAX_RAISE_NS`]. Comes down, not below `floor`, after a clean
+    /// stretch of [`LOWER_AFTER_NS`] (doubled per recent lowering, see
+    /// [`LOWER_MARGIN_NS`]), to the most its clean spans needed. Either
+    /// only within the [`Budget`].
+    fn add(&mut self, now: u64, late: u64, base: u64, floor: u64, interval: u64) -> Option<Move> {
+        let from = *self.from.get_or_insert(now);
+        let mut moved = None;
+        if now.saturating_sub(from) >= SPAN_NS {
+            // A span with fewer than two frames has no second latest:
+            // nothing kept arriving.
+            let needed = if self.second > 0 {
+                pick_delay(self.second, interval)
+            } else {
+                0
+            };
+            self.spans.push_back(needed);
+            if self.spans.len() > LASTING_SPANS {
+                self.spans.pop_front();
+            }
+            if needed > floor + RAISE_MARGIN_NS {
+                self.needed_at = Some(now);
+            }
+            if self
+                .budget
+                .last
+                .max(self.needed_at)
+                .is_some_and(|last| now.saturating_sub(last) >= FORGET_AFTER_NS)
+            {
+                self.lowered = 0;
+            }
+            let late_for = |n: &u64| *n > base + RAISE_MARGIN_NS;
+            let recent = self.spans.iter().rev().take(SHIFT_SPANS);
+            let (least, most) = recent
+                .clone()
+                .fold((u64::MAX, 0), |(l, m), &n| (l.min(n), m.max(n)));
+            let shift = self.spans.len() >= SHIFT_SPANS
+                && recent.clone().all(late_for)
+                && most - least <= SHIFT_AGREE_NS
+                && least - base <= SHIFT_MAX_NS;
+            let lasting = self.spans.len() == LASTING_SPANS && self.spans.iter().all(late_for);
+            if shift || lasting {
+                self.clean = None;
+                let to = if shift {
+                    most
+                } else {
+                    let mut needs: Vec<u64> = self.spans.iter().copied().collect();
+                    needs.sort_unstable();
+                    needs[needs.len() - 2]
+                };
+                let to = to.min(MAX_RAISE_NS.max(base));
+                if to > base && self.budget.can_move(now) {
+                    self.budget.spend(now);
+                    self.spans.clear();
+                    moved = Some(Move::Raise(to));
+                }
+            } else if base <= floor {
+                self.clean = None;
+            } else if needed + LOWER_MARGIN_NS <= base {
+                let clean = self.clean.get_or_insert(Clean {
+                    since: from,
+                    most: 0,
+                    run: 0,
+                });
+                clean.most = clean.most.max(needed);
+                clean.run = 0;
+                let wait = LOWER_AFTER_NS
+                    .saturating_mul(1 << self.lowered.min(16))
+                    .min(LOWER_AFTER_MAX_NS);
+                if now.saturating_sub(clean.since) >= wait && self.budget.can_move(now) {
+                    moved = Some(Move::Lower(clean.most.max(floor)));
+                    self.clean = None;
+                    self.spans.clear();
+                    self.lowered += 1;
+                    self.budget.spend(now);
+                }
+            } else if let Some(clean) = &mut self.clean {
+                clean.run += 1;
+                if clean.run >= SHIFT_SPANS {
+                    self.clean = None;
+                }
+            }
+            self.from = Some(now);
+            self.most = 0;
+            self.second = 0;
+        }
+        if late > self.most {
+            self.second = self.most;
+            self.most = late;
+        } else {
+            self.second = self.second.max(late);
+        }
+        moved
+    }
+}
+
+fn round_av_step(ns: u64) -> u64 {
+    ns.div_ceil(AV_SYNC_STEP_NS) * AV_SYNC_STEP_NS
 }
 
 impl Timing {
@@ -199,7 +498,9 @@ impl Timing {
         self.delay
     }
 
-    /// The connection's video-only base delay, before any A/V sync raise.
+    /// The connection's delay for its picture and sound (moved since if
+    /// frames or sound arrived later or earlier for good), before any A/V
+    /// sync raise.
     pub fn base_delay(&self) -> Option<u64> {
         self.base_delay
     }
@@ -220,13 +521,13 @@ impl Timing {
             if audio_needed_ns > 0 {
                 self.settle_audio_floor = self
                     .settle_audio_floor
-                    .max(round_step(audio_needed_ns).min(MAX_AV_SYNC_DELAY_NS));
+                    .max(round_av_step(audio_needed_ns).min(MAX_AV_SYNC_DELAY_NS));
             }
             return None;
         };
         let base = self.base_delay.unwrap_or(current);
         let cap = MAX_AV_SYNC_DELAY_NS.max(base);
-        let wanted = round_step(audio_needed_ns).clamp(base, cap);
+        let wanted = round_av_step(audio_needed_ns).clamp(base, cap);
         if wanted >= current.saturating_add(AV_SYNC_HYSTERESIS_NS) {
             self.av_down = None;
             match &mut self.av_up {
@@ -263,26 +564,194 @@ impl Timing {
 
     /// A frame captured at `capture` reached the source at `now`. Returns
     /// the delay once it is known.
+    ///
+    /// Once it is, a picture source's delay follows a level shift in how
+    /// late frames arrive (OBS's raw output taking over from Faster Frame
+    /// Capture) within about 3 s, and other lasting lateness (a link or a
+    /// sender that got slower) within about 10 s; a stall moves nothing.
+    /// After a clean minute or more it comes back down, never below what the
+    /// picture and sound needed. See [`SHIFT_SPANS`], [`LASTING_SPANS`],
+    /// [`LOWER_AFTER_NS`] and [`MOVES_BURST`].
     pub fn video(&mut self, now: u64, capture: u64, basis: Basis, interval: u64) -> Option<u64> {
-        if self.delay.is_none() {
-            let start = *self.start.get_or_insert(now);
-            let from = if self.settled {
-                TOOK_OVER_SAMPLE_FROM_NS
-            } else {
-                SAMPLE_FROM_NS
-            };
-            if now.saturating_sub(start) >= from {
-                let late = now.saturating_sub(capture);
-                if late > self.late_max {
-                    self.late_second = self.late_max;
-                    self.late_max = late;
+        let late = now.saturating_sub(capture);
+        match (self.delay, self.base_delay) {
+            (None, _) => {
+                let start = *self.start.get_or_insert(now);
+                let from = if self.settled {
+                    TOOK_OVER_SAMPLE_FROM_NS
                 } else {
-                    self.late_second = self.late_second.max(late);
+                    SAMPLE_FROM_NS
+                };
+                if now.saturating_sub(start) >= from {
+                    if late > self.late_max {
+                        self.late_second = self.late_max;
+                        self.late_max = late;
+                    } else {
+                        self.late_second = self.late_second.max(late);
+                    }
+                    self.samples += 1;
+                    if self.lates.len() < MAX_SETTLE_SAMPLES {
+                        self.lates.push(late);
+                    }
                 }
-                self.samples += 1;
             }
+            (Some(delay), Some(base)) if basis == Basis::Picture && base > 0 => {
+                match self.late.add(now, late, base, self.floor(base), interval) {
+                    Some(Move::Raise(to)) => self.raise(to),
+                    // An A/V re-sync above the old delay steps down on its own.
+                    Some(Move::Lower(to)) => {
+                        self.base_delay = Some(to);
+                        if delay == base {
+                            self.delay = Some(to);
+                        }
+                        self.lowers += 1;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
         }
         self.decide(now, basis, interval)
+    }
+
+    /// Sound captured at `capture` reached the source at `now`, with OBS's
+    /// mixer `mixer_lag` behind now. While the connection settles, a
+    /// picture source picks a delay that covers it too, so its sound plays
+    /// with the picture from the start instead of the audio lead stepping
+    /// in seconds later. Call it only for a sender that reports its audio
+    /// timing (`AudioTiming`) and no audio buffering in its OBS, before
+    /// [`Timing::audio`]. Its share of the delay is capped at
+    /// [`MAX_AV_SYNC_DELAY_NS`], as the A/V re-sync's is.
+    pub fn audio_arrived(&mut self, now: u64, capture: u64, mixer_lag: u64) {
+        if self.delay.is_some() {
+            return;
+        }
+        let start = *self.start.get_or_insert(now);
+        let from = if self.settled {
+            TOOK_OVER_SAMPLE_FROM_NS
+        } else {
+            SAMPLE_FROM_NS
+        };
+        if now.saturating_sub(start) < from {
+            return;
+        }
+        let late = now.saturating_sub(capture).saturating_sub(mixer_lag);
+        self.audio_min = Some(self.audio_min.map_or(late, |min| min.min(late)));
+        if late > self.audio_max {
+            self.audio_second = self.audio_max;
+            self.audio_max = late;
+        } else {
+            self.audio_second = self.audio_second.max(late);
+        }
+        self.audio_samples += 1;
+    }
+
+    /// What the picture and the sound each needed when the delay was
+    /// picked; the sound's is zero without enough of it sampled.
+    pub fn picked_from(&self) -> Option<(u64, u64)> {
+        self.picked_from
+    }
+
+    /// How many times the delay rose because frames or sound kept arriving
+    /// too late.
+    pub fn raises(&self) -> u32 {
+        self.raises
+    }
+
+    /// How many of those rises were for sound ([`Timing::audio_lead`]).
+    pub fn sound_raises(&self) -> u32 {
+        self.sound_raises
+    }
+
+    /// The least the delay comes back down to: what the picture and the
+    /// sound needed when it was picked, and the sound since.
+    fn floor(&self, base: u64) -> u64 {
+        self.picked_from
+            .map_or(base, |(picture, sound)| picture.max(sound))
+            .max(self.sound_floor)
+    }
+
+    fn raise(&mut self, to: u64) {
+        let delay = self.delay.unwrap_or(to);
+        self.base_delay = Some(to);
+        self.delay = Some(delay.max(to));
+        self.raises += 1;
+    }
+
+    /// The audio lead a buffered picture source's sound played with at
+    /// `now`: `Some` while [`Playout`](crate::audio_timeline::Playout) plays
+    /// its sound later than the delay, because it kept arriving too late
+    /// for it. Call it after each packet, for a sender that reports its
+    /// audio timing and no audio buffering in its OBS (that is the A/V
+    /// re-sync's).
+    ///
+    /// The lead stepping in once is left to it: a stall. Stepping in again
+    /// within [`SOUND_AGAIN_NS`] of letting go, or staying in for
+    /// [`SOUND_LASTING_NS`], raises the delay to the most it was, as a
+    /// level shift of the picture does, within the same count of moves;
+    /// the delay then never comes back down below it.
+    pub fn audio_lead(&mut self, now: u64, basis: Basis, lead: Option<u64>) {
+        let (Some(base), Basis::Picture) = (self.base_delay, basis) else {
+            return;
+        };
+        if base == 0 {
+            return;
+        }
+        let lead = lead.filter(|&lead| lead > base);
+        let wanted = match (lead, self.lead_in) {
+            (Some(lead), None) => {
+                self.lead_in = Some((now, lead));
+                let again = self
+                    .lead_out
+                    .filter(|&(out, _)| now.saturating_sub(out) <= SOUND_AGAIN_NS);
+                again.map(|(_, most)| most.max(lead))
+            }
+            (Some(lead), Some((since, most))) => {
+                let most = most.max(lead);
+                self.lead_in = Some((since, most));
+                (now.saturating_sub(since) >= SOUND_LASTING_NS).then_some(most)
+            }
+            (None, Some((_, most))) => {
+                self.lead_in = None;
+                self.lead_out = Some((now, most));
+                None
+            }
+            (None, None) => None,
+        };
+        let Some(wanted) = wanted else {
+            return;
+        };
+        let to = (wanted.div_ceil(STEP_NS) * STEP_NS).min(MAX_RAISE_NS.max(base));
+        if to > base && self.late.budget.can_move(now) {
+            self.late.budget.spend(now);
+            self.sound_floor = to;
+            self.raise(to);
+            self.sound_raises += 1;
+            self.lead_in = None;
+            self.lead_out = None;
+        }
+    }
+
+    /// How late the frames sampled while settling came, for the delay: the
+    /// second latest (one frame held up once, a thread scheduled late, would
+    /// otherwise set the delay for good), and half as much again as it lies
+    /// above the median. Half a second of frames undersamples a jumpy
+    /// link's tail; its spans would later need more than the second latest
+    /// and move the delay. A steady link's frames lie close to their median,
+    /// and this adds next to nothing.
+    fn settle_late(&self) -> u64 {
+        let mut lates = self.lates.clone();
+        let mid = lates.len() / 2;
+        let median = match lates.is_empty() {
+            true => self.late_second,
+            false => *lates.select_nth_unstable(mid).1,
+        };
+        self.late_second + self.late_second.saturating_sub(median) / 2
+    }
+
+    /// How many times a raised delay came back down.
+    pub fn lowers(&self) -> u32 {
+        self.lowers
     }
 
     /// Audio reached the source at `now`. Returns the delay once it is known.
@@ -307,16 +776,14 @@ impl Timing {
         let picked = match basis {
             Basis::Immediate => Some(0),
             Basis::Picture if self.settled && self.samples >= MIN_SAMPLES => {
-                Some(pick_delay(self.late_second, interval))
+                Some(pick_delay(self.settle_late(), interval))
             }
             // The picture source's delay so far; it picks again on its own
             // move, and the track follows.
             Basis::Follow(Some(delay)) if self.settled => Some(delay),
             _ if elapsed < SETTLE_NS => None,
-            // The second latest: one frame held up once (a thread
-            // scheduled late) would otherwise set the delay for good.
             Basis::Picture if self.samples >= MIN_SAMPLES => {
-                Some(pick_delay(self.late_second, interval))
+                Some(pick_delay(self.settle_late(), interval))
             }
             Basis::Picture if elapsed >= GIVE_UP_NS && self.samples > 0 => {
                 Some(pick_delay(self.late_max, interval))
@@ -328,7 +795,25 @@ impl Timing {
             Basis::Follow(None) if elapsed >= GIVE_UP_NS => Some(0),
             Basis::Follow(None) => None,
         };
-        if let Some(base) = picked {
+        if let Some(picture) = picked {
+            // The sound's need, only for a picture that has one: a sender
+            // with no frames to measure plays at once.
+            let sound = if basis == Basis::Picture
+                && picture > 0
+                && self.audio_samples >= MIN_AUDIO_SAMPLES
+            {
+                let late = if self.audio_max - self.audio_second > AUDIO_OUTLIER_NS {
+                    self.audio_second
+                } else {
+                    self.audio_max
+                };
+                let fastest = self.audio_min.unwrap_or(late);
+                pick_audio_delay(fastest, late).min(MAX_AV_SYNC_DELAY_NS)
+            } else {
+                0
+            };
+            self.picked_from = Some((picture, sound));
+            let base = picture.max(sound);
             self.base_delay = Some(base);
             let initial = if basis == Basis::Picture && base > 0 && self.settle_audio_floor > base {
                 self.settle_audio_floor.min(MAX_AV_SYNC_DELAY_NS.max(base))
@@ -622,12 +1107,17 @@ mod tests {
 
     #[test]
     fn a_delay_covers_the_latest_frame_half_a_tick_and_the_lead_in_whole_steps() {
-        // 6.6 + 8.3 + 4 + 2 = 20.9 → 25.
-        assert_eq!(pick_delay(6_600_000, T), 25 * MS);
-        // 4 + 8.3 + 4 + 2 = 18.3 → 20.
-        assert_eq!(pick_delay(4 * MS, T), 20 * MS);
-        // Nearby arrivals land on the same delay.
-        assert_eq!(pick_delay(3 * MS, T), pick_delay(5_600_000, T));
+        // 6.6 + 8.3 + 4 + 2 = 20.9 → 21.
+        assert_eq!(pick_delay(6_600_000, T), 21 * MS);
+        // 4 + 8.3 + 4 + 2 = 18.3 → 19.
+        assert_eq!(pick_delay(4 * MS, T), 19 * MS);
+        // Sound: the latest packet, 27, + the lead's 3 ms margin and 2 ms
+        // cushion...
+        assert_eq!(pick_audio_delay(15 * MS, 27 * MS), 32 * MS);
+        assert_eq!(pick_audio_delay(15 * MS, 27 * MS + 1), 33 * MS);
+        // ...or 10 ms over the fastest, when that is later.
+        assert_eq!(pick_audio_delay(24 * MS, 26 * MS), 39 * MS);
+        assert_eq!(pick_audio_delay(27 * MS, 27 * MS), 42 * MS);
     }
 
     #[test]
@@ -652,7 +1142,7 @@ mod tests {
         // another millisecond for OBS to copy the frame, it should make
         // its tick, without moving that tick or its sound any later.
         assert!(release + 7 * MS < tick);
-        assert_eq!(pick_delay(4 * MS, T), 20 * MS);
+        assert_eq!(pick_delay(4 * MS, T), 19 * MS);
         for fps in [24, 30, 60, 120, 144, 240] {
             let interval = 1_000 * MS / fps;
             let at = release_for(tick, Some((tick - interval, interval)));
@@ -1049,7 +1539,7 @@ mod tests {
     fn timing_syncs_picture_to_persistent_audio_buffering_with_cap_and_recovery() {
         let mut timing = Timing::default();
         let t0 = 10_000 * MS;
-        // Normal settle picks 40 ms video delay (20 ms late + 8.3 + 4 + 2 = 34.3 -> 35 ms).
+        // Normal settle picks 35 ms video delay (20 ms late + 8.3 + 4 + 2 = 34.3 -> 35 ms).
         for i in 0..70u64 {
             let cap = t0 + i * T;
             timing.video(cap + 20 * MS, cap, Basis::Picture, T);
@@ -1126,6 +1616,308 @@ mod tests {
         assert_eq!(timing.delay(), Some(115 * MS));
     }
 
+    /// Feeds a connection 60 fps frames `late(i)` after capture and, when
+    /// `sound` is given, 1024-sample packets that late with OBS mixing 1 ms
+    /// behind, from `t0` until `until`. Returns the time reached.
+    fn stream(
+        timing: &mut Timing,
+        t0: u64,
+        until: u64,
+        late: impl Fn(u64) -> u64,
+        sound: Option<u64>,
+    ) -> u64 {
+        const PACKET: u64 = 21_333_333;
+        let (mut frame, mut packet) = (0u64, 0u64);
+        loop {
+            let video_at = t0 + frame * T;
+            let audio_at = sound.map_or(u64::MAX, |_| t0 + packet * PACKET);
+            if video_at.min(audio_at) >= until {
+                return until;
+            }
+            if sound.is_none() || video_at <= audio_at {
+                timing.video(video_at + late(frame), video_at, Basis::Picture, T);
+                frame += 1;
+            } else {
+                let late = sound.unwrap_or_default();
+                timing.audio_arrived(audio_at + late, audio_at, MS);
+                timing.audio(audio_at + late, Basis::Picture, T);
+                packet += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn the_delay_covers_the_sound_as_well_as_the_picture() {
+        let t0 = 10_000 * MS;
+        // Frames arrive 6 ms after capture, sound 28 ms, OBS mixes 1 ms behind.
+        let mut timing = Timing::default();
+        stream(
+            &mut timing,
+            t0,
+            t0 + 2 * SETTLE_NS,
+            |_| 6 * MS,
+            Some(28 * MS),
+        );
+        let picture = pick_delay(6 * MS, T);
+        let sound = pick_audio_delay(27 * MS, 27 * MS);
+        assert_eq!(sound, 42 * MS);
+        assert!(sound > picture);
+        assert_eq!(timing.picked_from(), Some((picture, sound)));
+        assert_eq!(timing.base_delay(), Some(sound));
+        assert_eq!(timing.delay(), Some(sound));
+
+        // Sound that is earlier than the picture leaves the picture's delay.
+        let mut early = Timing::default();
+        stream(
+            &mut early,
+            t0,
+            t0 + 2 * SETTLE_NS,
+            |_| 20 * MS,
+            Some(10 * MS),
+        );
+        assert_eq!(early.delay(), Some(pick_delay(20 * MS, T)));
+
+        // The latest packet counts, unless it was held up far longer than
+        // the rest.
+        let mut late_once = Timing::default();
+        late_once.video(t0, t0, Basis::Picture, T);
+        let at = t0 + SAMPLE_FROM_NS + MS;
+        late_once.audio_arrived(at + 20 * MS, at, MS);
+        late_once.audio_arrived(at + 35 * MS, at, MS);
+        let mut far_once = Timing::default();
+        far_once.video(t0, t0, Basis::Picture, T);
+        far_once.audio_arrived(at + 20 * MS, at, MS);
+        far_once.audio_arrived(at + 60 * MS, at, MS);
+        for timing in [&mut late_once, &mut far_once] {
+            stream(
+                timing,
+                t0 + SAMPLE_FROM_NS + 2 * MS,
+                t0 + 2 * SETTLE_NS,
+                |_| 6 * MS,
+                Some(28 * MS),
+            );
+        }
+        assert_eq!(late_once.delay(), Some(pick_audio_delay(19 * MS, 34 * MS)));
+        assert_eq!(far_once.delay(), Some(pick_audio_delay(19 * MS, 27 * MS)));
+        assert!(late_once.delay() > far_once.delay());
+
+        // Sound held up far longer (an OBS whose buffering the sender has
+        // not reported yet) waits no longer than the A/V re-sync would.
+        let mut held = Timing::default();
+        stream(
+            &mut held,
+            t0,
+            t0 + 2 * SETTLE_NS,
+            |_| 6 * MS,
+            Some(900 * MS),
+        );
+        assert_eq!(held.delay(), Some(MAX_AV_SYNC_DELAY_NS));
+
+        // Without the sender's audio timing nothing is sampled: today's pick.
+        let mut old_sender = Timing::default();
+        stream(&mut old_sender, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        assert_eq!(old_sender.delay(), Some(picture));
+        assert_eq!(old_sender.picked_from(), Some((picture, 0)));
+    }
+
+    #[test]
+    fn sound_counts_only_from_the_sampling_window_and_with_enough_packets() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        // Very late sound before sampling starts is left out.
+        timing.video(t0 + 6 * MS, t0, Basis::Picture, T);
+        for i in 0..5 {
+            timing.audio_arrived(t0 + i * MS, t0 - 200 * MS, 0);
+        }
+        // Four packets in the window are too few to count.
+        for i in 0..4 {
+            let at = t0 + SAMPLE_FROM_NS + i * 21 * MS;
+            timing.audio_arrived(at + 40 * MS, at, 0);
+        }
+        stream(
+            &mut timing,
+            t0 + SAMPLE_FROM_NS,
+            t0 + 2 * SETTLE_NS,
+            |_| 6 * MS,
+            None,
+        );
+        assert_eq!(timing.delay(), Some(pick_delay(6 * MS, T)));
+
+        // A connection that took over counts sound from its first frames too.
+        let mut moved = Timing::default();
+        moved.took_over();
+        stream(
+            &mut moved,
+            t0,
+            t0 + SETTLE_NS / 2,
+            |_| 6 * MS,
+            Some(28 * MS),
+        );
+        assert_eq!(moved.delay(), Some(pick_audio_delay(27 * MS, 27 * MS)));
+    }
+
+    #[test]
+    fn a_level_shift_raises_the_delay_once_within_three_seconds_and_a_recovery_brings_it_back() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let mut now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        let first = pick_delay(6 * MS, T);
+        assert_eq!(timing.delay(), Some(first));
+
+        // Every frame now arrives 15 ms later: OBS's raw output took over
+        // from Faster Frame Capture. Two seconds of it are not enough...
+        let later = |_| 21 * MS;
+        now = stream(&mut timing, now, now + 4 * SPAN_NS, later, None);
+        assert_eq!(timing.delay(), Some(first));
+        assert_eq!(timing.raises(), 0);
+        // ...but within about three, the delay covers it, in one move.
+        now = stream(&mut timing, now, now + 3 * SPAN_NS, later, None);
+        let raised = pick_delay(21 * MS, T);
+        assert!(raised > first + RAISE_MARGIN_NS);
+        assert_eq!(timing.delay(), Some(raised));
+        assert_eq!(timing.base_delay(), Some(raised));
+        assert_eq!(timing.raises(), 1);
+
+        // It stays there while they do.
+        now = stream(&mut timing, now, now + 600 * SETTLE_NS, later, None);
+        assert_eq!(timing.delay(), Some(raised));
+        assert_eq!((timing.raises(), timing.lowers()), (1, 0));
+
+        // On time again: not straight away...
+        now = stream(&mut timing, now, now + LOWER_AFTER_NS / 2, |_| 6 * MS, None);
+        assert_eq!(timing.delay(), Some(raised));
+        // ...but after a minute of it, back to the delay picked at settle.
+        stream(&mut timing, now, now + LOWER_AFTER_NS, |_| 6 * MS, None);
+        assert_eq!(timing.delay(), Some(first));
+        assert_eq!(timing.base_delay(), Some(first));
+        assert_eq!((timing.raises(), timing.lowers()), (1, 1));
+    }
+
+    #[test]
+    fn a_level_shift_that_comes_and_goes_moves_the_delay_a_bounded_number_of_times() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let mut now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        let first = pick_delay(6 * MS, T);
+        let raised = pick_delay(21 * MS, T);
+        // Late for 4 s, then on time for 66 s, over and over for three
+        // hours: steady enough to look like a level shift each time.
+        let mut moves: Vec<(u64, u64)> = Vec::new();
+        let mut last = timing.delay();
+        for _ in 0..3 * 3600 / 70 {
+            for (secs, late) in [(4, 21 * MS), (66, 6 * MS)] {
+                for _ in 0..secs {
+                    now = stream(&mut timing, now, now + SETTLE_NS, |_| late, None);
+                    if timing.delay() != last {
+                        last = timing.delay();
+                        moves.push(((now - t0) / SETTLE_NS, last.unwrap_or(0) / MS));
+                    }
+                }
+            }
+        }
+        // Up once, down after a minute, up again; then a minute is no
+        // longer enough to come down (two are needed), and the delay stays
+        // up until it has stayed put for half an hour.
+        // up for as long as whatever moves it keeps coming back.
+        assert_eq!(
+            &moves,
+            &[(6, raised / MS), (67, first / MS), (75, raised / MS)]
+        );
+        assert_eq!((timing.raises(), timing.lowers()), (2, 1));
+    }
+
+    #[test]
+    fn the_delay_moves_at_most_three_times_and_once_more_per_twenty_minutes() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let mut now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        // A link that gets slower in steps of 9 ms every 10 s, five times,
+        // and stays that way.
+        let mut moves = Vec::new();
+        let mut last = timing.delay();
+        let mut late = 6 * MS;
+        for second in 0..3 * 3600 {
+            if second % 10 == 0 && second <= 50 {
+                late += 9 * MS;
+            }
+            now = stream(&mut timing, now, now + SETTLE_NS, |_| late, None);
+            if timing.delay() != last {
+                last = timing.delay();
+                moves.push(second);
+            }
+        }
+        // Three moves within half a minute; the fourth waits for the first
+        // to be earned back, and covers the frames from then on.
+        assert_eq!(moves.len(), 4, "{moves:?}");
+        assert!(moves[2] < 40, "{moves:?}");
+        assert!((1_200..1_210).contains(&moves[3]), "{moves:?}");
+        assert_eq!(timing.delay(), Some(pick_delay(late, T)));
+    }
+
+    #[test]
+    fn the_delay_never_rises_past_what_the_audio_resync_could_reach() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        // Far later for good: too large for a level shift, so only after
+        // ten seconds of it.
+        let now = stream(&mut timing, now, now + 9 * SETTLE_NS, |_| 600 * MS, None);
+        assert_eq!(timing.raises(), 0);
+        stream(&mut timing, now, now + 2 * SETTLE_NS, |_| 600 * MS, None);
+        assert_eq!(timing.delay(), Some(MAX_RAISE_NS));
+        assert_eq!(timing.raises(), 1);
+    }
+
+    #[test]
+    fn a_stall_or_a_late_frame_now_and_then_does_not_raise_the_delay() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        let first = timing.delay();
+        // A 300 ms stall, its frames delivered in a burst after it, every
+        // 1.5 s, straddling span boundaries; and one frame 40 ms late in
+        // every span.
+        let period = 3 * SPAN_NS / T;
+        let stalled = |i: u64| {
+            let at = (i % period) * T;
+            let (from, to) = (SPAN_NS - 150 * MS, SPAN_NS + 150 * MS);
+            if (from..to).contains(&at) {
+                to - at + 6 * MS
+            } else if i % 30 == 7 {
+                40 * MS
+            } else {
+                6 * MS
+            }
+        };
+        stream(&mut timing, now, now + 20 * SETTLE_NS, stalled, None);
+        assert_eq!(timing.delay(), first);
+        assert_eq!(timing.raises(), 0);
+    }
+
+    #[test]
+    fn a_raised_delay_is_the_floor_audio_resync_steps_back_down_to() {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let mut now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, |_| 6 * MS, None);
+        // The sender's OBS buffers audio: the picture follows it up.
+        for _ in 0..3 {
+            now += SETTLE_NS;
+            timing.sync_audio(now, Basis::Picture, 100 * MS);
+        }
+        assert_eq!(timing.delay(), Some(100 * MS));
+        // Frames arrive later meanwhile: the floor rises, the delay stays.
+        now = stream(&mut timing, now, now + 8 * SPAN_NS, |_| 21 * MS, None);
+        let raised = pick_delay(21 * MS, T);
+        assert_eq!(timing.base_delay(), Some(raised));
+        assert_eq!(timing.delay(), Some(100 * MS));
+        // The buffering clears: back down to the raised floor, not below.
+        for _ in 0..6 {
+            now += SETTLE_NS;
+            timing.sync_audio(now, Basis::Picture, 0);
+        }
+        assert_eq!(timing.delay(), Some(raised));
+    }
+
     #[test]
     fn pacer_stays_monotonic_when_delay_steps_down() {
         use media::{PixelFormat, Plane};
@@ -1178,5 +1970,219 @@ mod tests {
         wait_for(|| !lock(&rec.shown).is_empty());
         assert_eq!(*lock(&rec.shown), [3]);
         pacer.stop();
+    }
+
+    /// Drives one connection for `secs` of 60 fps frames `late(t)` after
+    /// capture (t in ns since start; 12 ms while it settles), with sound
+    /// 28 ms late at settle, and returns every change of the delay as
+    /// (seconds, ms), the delay picked at settle first.
+    fn session(secs: u64, late: impl FnMut(u64) -> u64) -> (Timing, Vec<(u64, u64)>) {
+        session_from(secs, |_| 12 * MS, Some(28 * MS), late)
+    }
+
+    fn session_from(
+        secs: u64,
+        settle: impl Fn(u64) -> u64,
+        sound: Option<u64>,
+        mut late: impl FnMut(u64) -> u64,
+    ) -> (Timing, Vec<(u64, u64)>) {
+        let t0 = 10_000 * MS;
+        let mut timing = Timing::default();
+        let now = stream(&mut timing, t0, t0 + 2 * SETTLE_NS, settle, sound);
+        let mut changes = vec![((now - t0) / SETTLE_NS, timing.delay().unwrap() / MS)];
+        let mut last = timing.delay();
+        let mut i = 0u64;
+        loop {
+            let cap = now + i * T;
+            if cap - t0 >= secs * SETTLE_NS {
+                break;
+            }
+            timing.video(cap + late(cap - t0), cap, Basis::Picture, T);
+            if timing.delay() != last {
+                last = timing.delay();
+                changes.push(((cap - t0) / SETTLE_NS, last.unwrap() / MS));
+            }
+            i += 1;
+        }
+        (timing, changes)
+    }
+
+    /// Exponential jitter with `mean_ms`, from a fixed seed.
+    fn jitter(seed: u64, mean_ms: f64) -> impl FnMut() -> u64 {
+        let mut state = 0x2545_f491_4f6c_dd1d ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = (state >> 11) as f64 / (1u64 << 53) as f64;
+            (-(1.0 - u).ln() * mean_ms * 1e6) as u64
+        }
+    }
+
+    /// A game's loading screen every 3 minutes starves the sender for 3 s:
+    /// frames arrive 80 ms after capture meanwhile, 12 ms otherwise. A
+    /// stall: its frames are shown late, as 1.8.8 does, and the delay
+    /// stays where it was picked for all three hours.
+    #[test]
+    fn loading_screens_every_three_minutes_for_three_hours_leave_the_delay() {
+        let loading = |t: u64| {
+            let s = t / SETTLE_NS;
+            if s >= 60 && s % 180 < 3 {
+                80 * MS
+            } else {
+                12 * MS
+            }
+        };
+        let (timing, changes) = session(3 * 3600, loading);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!((timing.raises(), timing.lowers()), (0, 0));
+    }
+
+    /// The receiver's CPU busy for 2 s every 4 minutes: frames reach the
+    /// source 40 ms late meanwhile.
+    #[test]
+    fn a_busy_receiver_every_four_minutes_leaves_the_delay() {
+        let busy = |t: u64| {
+            let s = t / SETTLE_NS;
+            if s >= 60 && s % 240 < 2 {
+                40 * MS
+            } else {
+                12 * MS
+            }
+        };
+        let (timing, changes) = session(3 * 3600, busy);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!((timing.raises(), timing.lowers()), (0, 0));
+    }
+
+    /// A jumpy link (Wi-Fi): frames 12 ms late plus a random tail
+    /// (exponential, 3 ms mean) from just after settle on, the same for the
+    /// rest of the hour. Frames needed more than at settle, so one move is
+    /// right; the old rules crept up a millisecond or few at a time, four
+    /// times in two minutes, each move placing the sound afresh and moving
+    /// the lined-up microphone.
+    #[test]
+    fn jitter_that_starts_after_settle_moves_the_delay_once_at_most() {
+        let mut tail = jitter(0, 3.0);
+        let (timing, changes) = session(3600, |_| 12 * MS + tail());
+        assert!(timing.raises() <= 1, "{changes:?}");
+        assert_eq!(timing.lowers(), 0, "{changes:?}");
+    }
+
+    /// The same jumpy link while the connection settles too, from a sender
+    /// that does not report its audio timing (no sound share to hide the
+    /// picture's pick): the delay picked covers it, and nothing moves it in
+    /// an hour, whatever the draw. Picking from the second latest frame
+    /// alone moved it in two of these hours with a 5 ms tail (and in one of
+    /// 20 with a 4 ms one).
+    #[test]
+    fn a_link_as_jumpy_at_settle_as_after_never_moves_the_delay() {
+        for seed in 1..=10 {
+            for mean in [1.0, 3.0, 5.0] {
+                let mut tail = jitter(seed, mean);
+                // `stream` takes an `Fn`.
+                let settle_tail = std::cell::RefCell::new(jitter(seed + 100, mean));
+                let (_, changes) = session_from(
+                    3600,
+                    |_| 12 * MS + (settle_tail.borrow_mut())(),
+                    None,
+                    |_| 12 * MS + tail(),
+                );
+                assert_eq!(changes.len(), 1, "seed {seed}, {mean} ms: {changes:?}");
+            }
+        }
+    }
+
+    /// The link slows for a minute (frames 30-36 ms late), then recovers:
+    /// up within about 3 s, back down a minute after it recovers.
+    #[test]
+    fn a_link_slow_for_a_minute_moves_the_delay_up_and_back_once() {
+        let slow = |t: u64| {
+            let s = t / SETTLE_NS;
+            if (600..660).contains(&s) {
+                30 * MS + (t / T % 7) * MS
+            } else {
+                12 * MS
+            }
+        };
+        let (timing, changes) = session(3600, slow);
+        let settle = changes[0].1;
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert!((602..=604).contains(&changes[1].0), "{changes:?}");
+        assert_eq!(changes[1].1, pick_delay(36 * MS, T) / MS);
+        assert!((720..=722).contains(&changes[2].0), "{changes:?}");
+        assert_eq!(changes[2].1, settle);
+        assert_eq!((timing.raises(), timing.lowers()), (1, 1));
+    }
+
+    /// The link gets much slower and jumpier for good 10 minutes in: frames
+    /// 60 ms late plus a 3 ms tail. Too large for a level shift, so the
+    /// delay follows after 10 s, once, to what nearly every span needs.
+    #[test]
+    fn a_link_that_degrades_for_good_is_covered_after_ten_seconds() {
+        let mut tail = jitter(7, 3.0);
+        let degraded = |t: u64| {
+            if t >= 600 * SETTLE_NS {
+                60 * MS + tail()
+            } else {
+                12 * MS
+            }
+        };
+        let (timing, changes) = session(3600, degraded);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert!((610..=612).contains(&changes[1].0), "{changes:?}");
+        assert_eq!((timing.raises(), timing.lowers()), (1, 0));
+        // Second latest of 30 frames with a 3 ms tail: about 69 ms late.
+        assert!(changes[1].1 >= pick_delay(69 * MS, T) / MS, "{changes:?}");
+    }
+
+    /// Three hours of what a stream meets: a 1 ms tail on every frame,
+    /// loading screens every 3 minutes (80 ms for 3 s), the receiver busy
+    /// every 4 (40 ms for 2 s), a 300 ms link hiccup every 37 s, the link
+    /// slow for a minute at 50 minutes, and the sender's capture falling
+    /// back to OBS's raw output at 2 h 30 s (every frame 20 ms later; the
+    /// sound's share of the delay covers less than that).
+    #[test]
+    fn three_hours_of_mixed_disturbances_move_the_delay_three_times() {
+        let mut tail = jitter(11, 1.0);
+        let mixed = |t: u64| {
+            let s = t / SETTLE_NS;
+            let ms_in = |period: u64| (t / MS) % (period * 1000);
+            let mut late = 12 * MS + tail();
+            if s >= 7230 {
+                late += 20 * MS;
+            }
+            if (3000..3060).contains(&s) {
+                late += 18 * MS + (t / T % 7) * MS;
+            }
+            if s >= 60 && s % 180 < 3 {
+                late = late.max(80 * MS);
+            }
+            if s >= 60 && s % 240 < 2 {
+                late = late.max(40 * MS);
+            }
+            // Frames held up by the hiccup arrive together at its end.
+            let hiccup = ms_in(37);
+            if hiccup < 300 {
+                late = late.max((300 - hiccup) * MS + 12 * MS);
+            }
+            late
+        };
+        let (timing, changes) = session(3 * 3600, mixed);
+        let settle = changes[0].1;
+        // Up and back for the slow minute, up for the raw output.
+        assert_eq!(changes.len(), 4, "{changes:?}");
+        assert!((3002..=3004).contains(&changes[1].0), "{changes:?}");
+        assert!((7232..=7234).contains(&changes[3].0), "{changes:?}");
+        assert_eq!(changes[2].1, settle, "{changes:?}");
+        // Above the delay picked at settle, before the raw output took over:
+        // the slow minute and the minute after it, no more.
+        let above: u64 = changes
+            .windows(2)
+            .filter(|pair| pair[0].1 > settle && pair[1].0 < 7200)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .sum();
+        assert!(above <= 125, "{above} s above {settle} ms: {changes:?}");
+        assert_eq!(timing.raises() + timing.lowers(), 3);
     }
 }

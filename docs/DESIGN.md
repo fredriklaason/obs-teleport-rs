@@ -670,9 +670,79 @@ their true colour on the receiver.
   follows this target, with late packets handled as described below.
   The Timing row shows the target picked once per connection. Sampling
   starts 500 ms in. After 1 s and at least 10 samples, take the second
-  largest capture-to-arrival time, add half a frame interval, the
+  largest capture-to-arrival time plus half its distance above the
+  median (half a second of a jumpy link undersamples its tail, so its
+  spans later needed more and moved the target; a steady link's frames
+  lie close to their median, and this adds next to nothing: about 1 ms
+  with a 1 ms random tail, 2-3 ms with a 3 ms one), add half a frame interval, the
   handoff budget (4 ms or half an interval, whichever is smaller) and
-  2 ms of margin. Round up to a multiple of 5 ms and cap at 1 s. A
+  2 ms of margin. Round up to a whole millisecond and cap at 1 s.
+  (Multiples of 5 ms put connections over one path on one target, but
+  cost up to 5 ms each; the lined-up microphone and camera follow the
+  target whatever it is.)
+  The sound must meet the same target, so for a sender that reports its
+  audio timing (`AudioTiming`, §4), the source also samples its audio
+  packets over the same window: the largest capture-to-arrival time
+  (the second largest if the largest is over 10 ms beyond it, a packet
+  held up once) or the smallest plus 10 ms, whichever is larger, less how
+  far behind now OBS mixes (from the track 1 tap), plus the audio lead's
+  margin and cushion (5 ms), rounded the same way. Half a second of
+  packets says little about how late sound comes later: with only the
+  latest packet and 5 ms over it, one packet in four arriving 10 ms later
+  than usual for 1.5 s every 10 s, starting after settle, cost 34 silent
+  mixing windows a minute at 2 of 10 mixer phases, where 1.8.8's 45 ms
+  (picked from the picture alone, with OBS's raw output) cost none. On a
+  busy link the latest packet is that late already, and the 10 ms costs
+  nothing. The
+  target is the larger of the two, with at least 5 packets sampled and
+  the sound's share capped at 250 ms; a sender that reports audio
+  buffering in its OBS is left to the A/V re-sync below.
+  Otherwise the sound arrives too late for a target picked from the
+  picture alone (the sender's OBS hands audio over in 1,024-sample
+  blocks, 21.3 ms, and on a busy link it waits behind JPEG bytes), and
+  the adaptive lead had to step in a few seconds into the connection, a
+  sample-level click, with sound up to 8 ms behind the picture until
+  then. Against an older sender the target comes from the picture alone,
+  as before.
+  Once picked, the target moves only when conditions change for good:
+  each move is itself a disturbance (OBS places the sound afresh, with
+  picture and sound apart for a few seconds; the picture repeats or skips
+  a frame; the lined-up microphone and camera move). Over spans of
+  500 ms, the source works out the target the second latest frame of each
+  span would have needed; a span is late when that is more than 5 ms over
+  the target (more than the 3 ms a frame may come late and keep its place
+  in the sequence of ticks). The target rises on a level shift, six late
+  spans in a row (3 s) whose needs agree within 6 ms and lie no more than
+  30 ms above it: OBS's raw output taking over from Faster Frame Capture
+  (about 15-20 ms later, for the rest of the session). It rises in one
+  move, to the most those spans needed. Other lateness moves it only after
+  20 late spans in a row (10 s), to the second most they needed: a link
+  or a sender that got slower and jumpier for good. Never higher than
+  250 ms, the A/V re-sync's cap. The sound follows, as for an A/V
+  re-sync. A stall (a loading screen, a busy receiver, a link hiccup) is
+  shorter, larger or uneven, and moves nothing; its frames are shown late
+  or replaced, as in 1.8.8. A raised target comes back down after a minute
+  in which the spans needed at least 10 ms less, to the most they needed,
+  never below what the picture and sound needed at settle. Late spans in
+  runs shorter than six (stalls) do not break that minute and do not count
+  toward what it comes down to. Each time it comes down, the next clean
+  stretch it needs doubles (1, 2, 4, then 8 minutes at most), so a cause
+  that comes and goes keeps the target up; once it has stayed put for
+  30 minutes with no span late for the settle pick, it forgets how often
+  it came down. However conditions change, the target moves at
+  most 3 times at first and once more per 20 minutes after that (no more
+  than 3 + n moves in any n times 20 minutes); a move that must wait for
+  its turn happens once the turn comes, if it is still needed. Sound that
+  keeps arriving too late moves it too, within the same count: the audio
+  lead (below) stepping in again within a minute of letting go, or staying
+  in for 10 s, raises the target to the most the lead was, once, and the
+  target never comes back down below it. One stall's lead is left to
+  `Playout`; sound that turned jumpier for good after settle costs the
+  windows of two bursts instead of every burst. A
+  simulated three hours of loading screens every 3 minutes, a busy
+  receiver every 4, a link hiccup every 37 s, a slow minute and the raw
+  output taking over moves it three times (up and back for the slow
+  minute, up for the raw output). A
   connection that took over from a quiet one (§5) picks it from 10 frames
   from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
   the one the receiver already had, and the first frame or two of any
@@ -683,7 +753,9 @@ their true colour on the receiver.
   It keeps up to 240 frames or 192 MiB per source, allowing a single larger
   frame. At capacity it rejects arrivals to preserve the next release.
   Audio-track sources follow the picture target of the same sender
-  when it changes. A sender that lists `NoVideo` (§4) has no picture
+  when it changes. A picture source set to play no sound ("None (video
+  only)") counts their sound toward its target instead, so they meet it
+  rather than leaving it to the audio lead. A sender that lists `NoVideo` (§4) has no picture
   to wait for.
   OBS's own buffering anchored on the first frame and grew by a
   frame interval at each late one, so it differed per connection.
@@ -740,8 +812,9 @@ their true colour on the receiver.
     buffering on the receiver. Intermittent or recurring stalls without
     confirmed sender OBS buffering leave video and synced local devices
     untouched while `Playout` still keeps audio audible. When confirmed sender
-    buffering clears for 4 s, the picture delay steps back down to its base
-    video delay and `Pacer` trims any superseded future frames so playback
+    buffering clears for 4 s, the picture delay steps back down to the
+    connection's target (what picture and sound needed at settle, and any
+    move since) and `Pacer` trims any superseded future frames so playback
     catches up without stalling. Immediate playback keeps zero video delay.
     Above the 250 ms cap, audio continues adapting independently while the
     status table reports both delays and names the sender's OBS audio
