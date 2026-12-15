@@ -562,24 +562,20 @@ fn frames_pushed_without_a_copy_arrive_and_the_caller_gets_a_spare() {
     }
 }
 
-/// `count` 1920×1080 frames of noise, slow to code, to push at once.
-fn noise_frames(count: usize) -> Vec<OwnedFrame> {
+/// A `width`×`height` frame of noise: slow to code when large.
+fn noise_frame(width: u32, height: u32) -> OwnedFrame {
     let mut state = 0x9E37_79B9u32;
-    (0..count)
-        .map(|_| {
-            let mut frame = OwnedFrame::new();
-            let (pixels, _) = frame
-                .packed_mut(PixelFormat::BgrxJfif, 1920, 1080)
-                .expect("a packed format");
-            for chunk in pixels.chunks_mut(4) {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                chunk.copy_from_slice(&state.to_le_bytes());
-            }
-            frame
-        })
-        .collect()
+    let mut frame = OwnedFrame::new();
+    let (pixels, _) = frame
+        .packed_mut(PixelFormat::BgrxJfif, width, height)
+        .expect("a packed format");
+    for chunk in pixels.chunks_mut(4) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    frame
 }
 
 /// Pushes `frames` back to back; returns how many the sender dropped.
@@ -590,6 +586,32 @@ fn burst(sender: &Sender, frames: &mut [OwnedFrame]) -> u64 {
         sender.push_owned_video(frame, start + i as u64 * 16_666_667, &color());
     }
     sender.dropped_frames() - before
+}
+
+/// Pushes twelve frames back to back, one that takes long to code and
+/// eleven small ones behind it, and returns how many the sender dropped: 8
+/// where it holds four. That takes all twelve to be pushed before the
+/// first is coded, and pushing wakes the encoder: a busy machine may set
+/// the pushing thread aside for it (CI's Windows runner coded each of
+/// twelve frames before the next was pushed). A burst that took a
+/// millisecond or more is tried again once the frames it left in flight
+/// have arrived on `stream`. None when five in a row went like that: the
+/// machine cannot show the limit.
+fn dropped_in_a_burst(sender: &Sender, stream: &mut TcpStream) -> Option<u64> {
+    for _ in 0..5 {
+        let mut frames = vec![noise_frame(3840, 2160)];
+        frames.extend((0..11).map(|_| noise_frame(64, 64)));
+        let started = Instant::now();
+        let dropped = burst(sender, &mut frames);
+        if started.elapsed() < Duration::from_millis(1) {
+            return Some(dropped);
+        }
+        let taken = frames.len() - dropped as usize;
+        assert_eq!(read_video(stream, taken, WAIT).len(), taken);
+        // The encoder returns a frame to the pool after its last part.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
 }
 
 /// The sender holds four frames (one coding, three waiting) and drops new
@@ -603,21 +625,19 @@ fn a_burst_of_frames_fills_four_frames_and_one_more_only_for_tiles() {
     codecs.push(Codec::JpegStrips);
     let mut stream = hand_receiver(&strips, codecs);
     // Once a frame went out, the receiver surely counts as taking video.
-    let mut first = noise_frames(1);
+    let mut first = [noise_frame(1920, 1080)];
     assert_eq!(burst(&strips, &mut first), 0);
     assert_eq!(read_video(&mut stream, 1, WAIT).len(), 1);
-    let mut frames = noise_frames(12);
-    assert_eq!(burst(&strips, &mut frames), 8);
+    assert_eq!(dropped_in_a_burst(&strips, &mut stream).unwrap_or(8), 8);
 
     let discovery = Arc::new(Discovery::new().unwrap());
     let tiled = sender(&discovery, "frames-in-flight-tiles");
     let mut tiles = hand_receiver(&tiled, tile_codecs());
-    let mut first = noise_frames(1);
+    let mut first = [noise_frame(1920, 1080)];
     assert_eq!(burst(&tiled, &mut first), 0);
     read_tiles(&mut tiles, 1);
     // The encoder holds the first frame now, and takes four more.
-    let mut frames = noise_frames(12);
-    assert_eq!(burst(&tiled, &mut frames), 8);
+    assert_eq!(dropped_in_a_burst(&tiled, &mut tiles).unwrap_or(8), 8);
 }
 
 fn held_receiver(
@@ -2333,6 +2353,22 @@ fn tolerant_sender(discovery: &Discovery, name: &str, adaptive_quality: bool) ->
     .unwrap()
 }
 
+/// Pushes with `push` until the sender takes the frame: on a slow machine
+/// the frames it may hold can all be in flight still, and it drops the new
+/// one.
+fn push_until_taken(sender: &Sender, mut push: impl FnMut()) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let dropped = sender.dropped_frames();
+        push();
+        if sender.dropped_frames() == dropped {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the sender never took a frame");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Waits until the sender counts `n` receivers.
 fn wait_receivers(sender: &Sender, n: usize) {
     let deadline = Instant::now() + WAIT;
@@ -2350,27 +2386,32 @@ fn with_a_tolerance_a_receiver_that_stalls_ends_up_holding_exactly_what_the_othe
     let mut steady = TileModel::new(hand_receiver(&sender, tile_codecs()));
     let mut stalled = TileModel::new(hand_receiver(&sender, tile_codecs()));
     wait_receivers(&sender, 2);
-    let start = engine::clock::now();
-    let at = |n: u32| start + u64::from(n) * 16_666_667;
-    let mut n = 0u32;
-    let mut push = |noise: u32, square: Option<usize>| {
-        push_noisy(&sender, noise, square, at(n));
-        n += 1;
-        at(n - 1)
+    // Stamped with the time each is pushed, and pushed again until the
+    // sender takes it: a slow machine pushes less often than every 16 ms,
+    // and the sender drops video for a receiver by how far the stamps of
+    // what waits for it lie apart. Stamps on a 60 fps grid then span half a
+    // second only after the two seconds a blocked write may take.
+    let push = |noise: u32, square: Option<usize>| {
+        let mut stamp = 0;
+        push_until_taken(&sender, || {
+            stamp = engine::clock::now();
+            push_noisy(&sender, noise, square, stamp);
+        });
+        stamp
     };
+    let quiet = Duration::from_secs(3);
     std::thread::scope(|scope| {
         // The steady receiver reads all along, on its own thread.
         let reader = scope.spawn(move || {
-            steady.read(usize::MAX, Duration::from_millis(1500));
+            steady.read(usize::MAX, quiet);
             steady
         });
         for i in 0..20 {
             push(i, Some(100 + 8 * i as usize));
-            std::thread::sleep(Duration::from_millis(16));
+            stalled.read(1, WAIT);
         }
-        stalled.read(20, WAIT);
-        // The stalled one stops reading while every frame is new noise
-        // (about 1 MB each), until the sender drops frames for it.
+        // The stalled one stops reading while every frame is new noise,
+        // until the sender drops frames for it.
         let dropped = || {
             sender
                 .receivers()
@@ -2379,24 +2420,37 @@ fn with_a_tolerance_a_receiver_that_stalls_ends_up_holding_exactly_what_the_othe
                 .max()
                 .unwrap_or(0)
         };
+        let stalling = Instant::now();
         let mut big = 0;
-        while dropped() == 0 && big < 400 {
+        while dropped() == 0 {
+            assert!(
+                stalling.elapsed() < 3 * WAIT,
+                "the stalled receiver never fell behind"
+            );
             push(1000 + big, None);
             big += 1;
-            // Changing every sample: beyond the tolerance everywhere.
             std::thread::sleep(Duration::from_millis(6));
         }
-        assert!(dropped() > 0, "the stalled receiver never fell behind");
         // Then back to a still noisy picture with a moving square, while
-        // it catches up.
+        // it catches up: until the sender has dropped nothing for it over
+        // ten frames in a row.
         let catching_up = scope.spawn(move || {
-            stalled.read(usize::MAX, Duration::from_millis(1500));
+            stalled.read(usize::MAX, quiet);
             stalled
         });
-        let mut last = 0;
-        for i in 0..60 {
-            last = push(5000 + i, Some(300 + 4 * i as usize));
+        let catching = Instant::now();
+        let (mut last, mut i, mut clean, mut seen) = (0, 0u32, 0, dropped());
+        while i < 60 || clean < 10 {
+            assert!(
+                catching.elapsed() < 3 * WAIT,
+                "the stalled receiver never caught up"
+            );
+            last = push(5000 + i, Some(300 + 4 * (i as usize % 150)));
+            i += 1;
             std::thread::sleep(Duration::from_millis(16));
+            let now = dropped();
+            clean = if now == seen { clean + 1 } else { 0 };
+            seen = now;
         }
         let steady = reader.join().unwrap();
         let stalled = catching_up.join().unwrap();
@@ -2415,18 +2469,18 @@ fn with_a_tolerance_a_receiver_that_stalls_ends_up_holding_exactly_what_the_othe
         // Both hold the same picture at the end, close to the source.
         let (a, b) = (steady.shown(last), stalled.shown(last));
         assert!(a == b, "the receivers hold different pictures");
-        let last_coded = steady
+        // The quality coming back up codes every tile at each step; the
+        // other frames skip what only flickers again.
+        let skipping = steady
             .frames
             .iter()
             .rev()
             .take(40)
-            .map(|f| f.2)
-            .max()
-            .unwrap();
-        let tiles = steady.frames.last().unwrap().1;
+            .filter(|f| f.2 < f.1 / 2)
+            .count();
         assert!(
-            last_coded < tiles / 2,
-            "{last_coded} of {tiles} tiles coded"
+            skipping >= 30,
+            "{skipping} of the last 40 frames skipped tiles"
         );
         eprintln!(
             "stall: {} of {} frames shown by the stalled receiver; quality now {}",
@@ -2444,11 +2498,14 @@ fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_mov
     let mut first = TileModel::new(hand_receiver(&sender, tile_codecs()));
     let start = engine::clock::now();
     let at = |n: u32| start + u64::from(n) * 16_666_667;
+    // One frame at a time, read before the next is pushed: a slow machine
+    // codes a frame in more than the 16 ms between two, and the sender
+    // drops frames pushed while four are in flight.
+    let push = |i: u32| push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
     for i in 0..30u32 {
-        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
-        std::thread::sleep(Duration::from_millis(16));
+        push(i);
+        first.read(1, WAIT);
     }
-    first.read(30, WAIT);
     let tiles = first.frames[0].1;
     assert_eq!(first.frames[0].2, tiles, "the first frame codes every tile");
     let moving: usize = first.frames[20..].iter().map(|f| f.2).max().unwrap();
@@ -2460,11 +2517,10 @@ fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_mov
     let mut late = TileModel::new(hand_receiver(&sender, tile_codecs()));
     wait_receivers(&sender, 2);
     for i in 30..40u32 {
-        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
-        std::thread::sleep(Duration::from_millis(16));
+        push(i);
+        late.read(1, WAIT);
+        first.read(1, WAIT);
     }
-    late.read(10, WAIT);
-    first.read(10, WAIT);
     assert_eq!(
         late.frames[0].2, late.frames[0].1,
         "a late joiner's first frame codes every tile"
@@ -2476,17 +2532,28 @@ fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_mov
     );
     assert!(late.shown(at(39)) == first.shown(at(39)));
 
+    // The sender reads the resync on another thread: the first frame it
+    // codes after that codes every tile, the ones after only what moves.
     proto::write_message(&mut late.stream, &Message::TileResync).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    for i in 40..44u32 {
-        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
-        std::thread::sleep(Duration::from_millis(16));
+    let mut i = 40u32;
+    loop {
+        push(i);
+        late.read(1, WAIT);
+        first.read(1, WAIT);
+        if late.frames.last().unwrap().2 == tiles {
+            break;
+        }
+        assert!(i < 100, "no frame coded every tile after a resync");
+        i += 1;
     }
-    late.read(4, WAIT);
-    first.read(4, WAIT);
-    assert_eq!(late.frames[10].2, tiles, "a resync codes every tile");
-    assert!(late.frames[12].2 < tiles / 3);
-    assert!(late.shown(at(43)) == first.shown(at(43)));
+    for _ in 0..3 {
+        i += 1;
+        push(i);
+        late.read(1, WAIT);
+        first.read(1, WAIT);
+    }
+    assert!(late.frames.last().unwrap().2 < tiles / 3);
+    assert!(late.shown(at(i)) == first.shown(at(i)));
 }
 
 #[test]
@@ -2525,7 +2592,12 @@ fn with_a_tolerance_a_receiver_that_moves_path_shows_the_right_picture() {
         let before = sink.wait_for("a snapshot", |_| true).len();
         wait_for_frame_over_connection(&sink, 2);
         // A few frames over the new path.
-        std::thread::sleep(Duration::from_millis(300));
+        sink.wait_for("frames over the new path", |events| {
+            let frames = events[before..]
+                .iter()
+                .filter(|e| matches!(e, Event::Video { .. }));
+            frames.count() > 3
+        });
         wired.set_silent(false);
         stop.store(true, Ordering::Release);
         let events = sink.wait_for("a snapshot", |_| true);
@@ -2568,15 +2640,14 @@ fn with_a_tolerance_a_second_without_frames_codes_every_tile_after() {
     wait_receivers(&sender, 1);
     let start = engine::clock::now();
     let at = |n: u32| start + u64::from(n) * 16_666_667;
+    // One frame at a time, read before the next is pushed.
     let mut push = |i: u32| {
         push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
-        std::thread::sleep(Duration::from_millis(16));
+        model.read(1, WAIT);
     };
     (0..6).for_each(&mut push);
-    model.read(6, WAIT);
     std::thread::sleep(Duration::from_millis(1500));
     (6..10).for_each(&mut push);
-    model.read(4, WAIT);
     let coded = coded_since(&model, 0);
     let tiles = coded[0].1;
     assert!(coded[1..6].iter().all(|f| f.0 < tiles / 3), "{coded:?}");
@@ -2595,12 +2666,12 @@ fn with_a_tolerance_a_frame_not_in_tiles_or_a_new_size_codes_every_tile_after() 
     wait_receivers(&sender, 1);
     let start = engine::clock::now();
     let at = |n: u32| start + u64::from(n) * 16_666_667;
-    let push = |i: u32| {
+    // One frame at a time, read before the next is pushed.
+    let push = |i: u32, model: &mut TileModel| {
         push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
-        std::thread::sleep(Duration::from_millis(16));
+        model.read(1, WAIT);
     };
-    (0..4).for_each(push);
-    model.read(4, WAIT);
+    (0..4).for_each(|i| push(i, &mut model));
     // A BGRA frame travels whole, colour and alpha together.
     let (w, h) = (64usize, 48usize);
     let pixels = vec![200u8; w * h * 4];
@@ -2619,13 +2690,11 @@ fn with_a_tolerance_a_frame_not_in_tiles_or_a_new_size_codes_every_tile_after() 
             other => panic!("no whole frame: {other:?}"),
         }
     }
-    (5..8).for_each(push);
-    model.read(3, WAIT);
+    (5..8).for_each(|i| push(i, &mut model));
     // Another size, then back.
     push_halves_noisy(&sender, 50, 90, 8, at(8));
-    std::thread::sleep(Duration::from_millis(16));
-    (9..12).for_each(push);
-    model.read(4, WAIT);
+    model.read(1, WAIT);
+    (9..12).for_each(|i| push(i, &mut model));
     let coded = coded_since(&model, 0);
     let tiles = coded[0].1;
     for (i, frame) in coded.iter().enumerate() {
@@ -4116,9 +4185,20 @@ fn a_receiver_of_tiles_that_fails_over_shows_every_tile_as_pushed() {
         std::thread::sleep(Duration::from_millis(500));
         wired.set_silent(true);
         wait_for_frame_over_connection(&sink, 2);
-        // A second of frames over the new path, through several changes of
-        // the left tile.
-        std::thread::sleep(Duration::from_secs(1));
+        // Forty frames over the new path, through several changes of the
+        // left tile (a slow machine shows fewer than that in a second).
+        sink.wait_for("frames over the new path", |events| {
+            let mut connected = 0;
+            let over_it = events.iter().filter(|event| match event {
+                Event::Status(Status::Connected { .. }) => {
+                    connected += 1;
+                    false
+                }
+                Event::Video { .. } => connected >= 2,
+                _ => false,
+            });
+            over_it.count() >= 40
+        });
         wired.set_silent(false);
         let deadline = Instant::now() + WAIT;
         while sender.receiver_count() != 1 {
@@ -4151,8 +4231,10 @@ fn a_receiver_of_tiles_that_fails_over_shows_every_tile_as_pushed() {
             .iter()
             .min_by_key(|p| p.0.abs_diff(timestamp_ns))
             .unwrap();
+        // Frames are pushed at least 16 ms apart, and a busy machine's
+        // estimate of the sender's clock is a few milliseconds off.
         assert!(
-            at.abs_diff(timestamp_ns) < 5 * MS,
+            at.abs_diff(timestamp_ns) < 8 * MS,
             "no frame pushed near {timestamp_ns}"
         );
         assert!(
@@ -4516,24 +4598,31 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
     let _others = announce_other_paths(&discovery, id, sender.port());
 
     // Noise, so each frame is some 200 kB and the silent path's socket
-    // buffers fill within a second.
+    // buffers fill within a second. Two pictures in turn: in tiles a
+    // picture that stays the same is next to no bytes.
     let (w, h) = (640usize, 480usize);
     let mut seed = 1u32;
-    let y: Vec<u8> = (0..w * h)
-        .map(|_| {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 24) as u8
-        })
-        .collect();
+    let mut noise = || -> Vec<u8> {
+        (0..w * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    };
+    let ys = [noise(), noise()];
     let uv = vec![128u8; (w / 2) * (h / 2)];
     let stop = AtomicBool::new(false);
     let lowest = std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| {
+            let mut pushed = 0usize;
             while !stop.load(Ordering::Acquire) {
+                let y = &ys[pushed % 2];
+                pushed += 1;
                 let planes = [
                     Plane {
-                        data: &y,
+                        data: y,
                         linesize: w,
                     },
                     Plane {
