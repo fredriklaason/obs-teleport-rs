@@ -385,6 +385,7 @@ impl Encoder {
             lanes,
             scratch,
             tiles,
+            pace,
             ..
         } = self;
         let source = source(frame, quality, scratch)?;
@@ -408,13 +409,16 @@ impl Encoder {
             (grid.strip_rows / source.mcu().1 * grid.width.div_ceil(source.mcu().0)) as u16;
         let work = |k: usize| {
             let mut lane = lock(&lanes[k]);
+            let started = Instant::now();
             let result = code_strip(
                 &source, &mut lane, &grid, k, quality, frame, previous, resend, all,
             );
+            lane.took = started.elapsed();
             lane.result = result;
         };
         changed.fill(grid.tiles(), true);
         let mut failure = None;
+        let mut bytes = 0;
         if let Some(out) = legacy.as_deref_mut() {
             out.clear();
         }
@@ -455,6 +459,7 @@ impl Encoder {
                 part.push(0);
             }
             part.extend_from_slice(&lane.tile.body);
+            bytes += part.len();
             let mut legacy_range = None;
             if let Some(out) = legacy.as_deref_mut() {
                 let start = out.len();
@@ -472,14 +477,24 @@ impl Encoder {
                 legacy: legacy_range.and_then(|r| legacy.as_deref().map(|out| &out[r])),
             });
         };
+        // A frame with few tiles to code is small for the time it takes, so
+        // it asks for at least the threads a frame with every tile needs.
+        let wake = pace.helpers();
         match crew() {
-            Some(crew) if grid.strips > 1 => crew.for_each_in_order(grid.strips, &work, &mut ready),
+            Some(crew) if grid.strips > 1 => {
+                crew.for_each_in_order_waking(grid.strips, wake, &work, &mut ready);
+            }
             _ => (0..grid.strips).for_each(|k| {
                 work(k);
                 ready(k);
             }),
         }
-        failure.map_or(Ok(()), Err)
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        let took = lanes.iter().map(|lane| lock(lane).took).sum();
+        pace.coded = Some((took, bytes));
+        Ok(())
     }
 }
 

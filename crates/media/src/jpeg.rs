@@ -31,8 +31,7 @@ use std::fmt;
 #[cfg(test)]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub use tiles::{
     TILE_WIDTH, TileCanceller, TileDecoder, TileDone, TileEmit, TileFrame, TileGrid, TileMask,
     codes_every_tile,
@@ -219,6 +218,42 @@ pub struct Encoder {
     alpha: Vec<u8>,
     /// Memory between frames in tiles.
     tiles: tiles::EncoderTiles,
+    /// How many threads frames in parts need.
+    pace: Pace,
+}
+
+/// Paces strip coding to the link a frame in parts leaves on. Strips leave
+/// in order, so coding them faster than the link carries them only makes
+/// them wait, and each extra thread woken is a core woken from idle: on a
+/// gigabit link at 1440p two threads deliver frames as soon as sixteen do,
+/// for less CPU. Without a link rate every crew thread codes.
+#[derive(Debug, Default)]
+struct Pace {
+    /// The slowest rate the parts must keep up with, bits per second.
+    link_bps: Option<u64>,
+    /// The last frame in parts: thread time its strips took to code, and
+    /// its size.
+    coded: Option<(Duration, usize)>,
+}
+
+/// Coding at least this many times as fast as the link leaves room for a
+/// frame that costs more than the one before.
+const PACE_MARGIN: f64 = 2.0;
+
+impl Pace {
+    /// Helpers to wake for the next frame, the caller coding too.
+    fn helpers(&self) -> usize {
+        match (self.link_bps, self.coded) {
+            (Some(bps), Some((took, bytes))) if bps > 0 && bytes > 0 => {
+                let wire = bytes as f64 * 8.0 / bps as f64;
+                let threads = (took.as_secs_f64() / wire * PACE_MARGIN).ceil();
+                // At least one helper: a caller descheduled mid-frame must
+                // not stall every strip behind it.
+                (threads as usize).saturating_sub(1).max(1)
+            }
+            _ => usize::MAX,
+        }
+    }
 }
 
 /// Compresses one strip.
@@ -232,6 +267,8 @@ struct Lane {
     result: Result<(), Error>,
     /// This strip's work for a frame in tiles.
     tile: tiles::LaneTiles,
+    /// How long coding the last strip took.
+    took: Duration,
 }
 
 // SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
@@ -256,6 +293,7 @@ impl Lane {
             chroma: Chroma::default(),
             result: Ok(()),
             tile: tiles::LaneTiles::default(),
+            took: Duration::ZERO,
         })
     }
 }
@@ -424,51 +462,39 @@ enum PartBuffer<'a> {
     Strip(&'a mut Vec<u8>),
 }
 
-/// Compresses `source` in strips into `out` like [`compress`], handing each
-/// part to `emit` in order as soon as it is in `out`.
-fn compress_parts(
-    lanes: &mut Vec<Mutex<Lane>>,
-    strips: &mut Vec<Strip>,
-    source: &Source<'_>,
-    (width, height): (usize, usize),
-    quality: u8,
-    out: PartBuffer<'_>,
-    emit: &mut dyn FnMut(Part<'_>),
-) -> Result<(), Error> {
-    let interval = strips::plan(width, height, source.mcu(), parts_wanted(), strips);
-    add_lanes(lanes, strips.len())?;
-    let code = |k: usize, lane: &mut Lane| source.compress(lane, width, strips[k], quality);
-    code_in_order(&lanes[..strips.len()], interval, height, &code, out, emit)
-}
-
 /// What codes strip k into a lane.
 type Coder<'a> = dyn Fn(usize, &mut Lane) -> Result<(), Error> + Sync + 'a;
 
 /// Codes strip k in `lane` with `code`, leaving the result there.
 fn code_in(lane: &Mutex<Lane>, k: usize, code: &Coder<'_>) {
     let mut lane = lock(lane);
+    let started = Instant::now();
     let result = code(k, &mut lane);
+    lane.took = started.elapsed();
     lane.result = result;
 }
 
 /// Codes strip k into `lanes[k]` for every lane, on the crew, and appends
 /// each strip's part to `out` and hands it to `emit` in order, as soon as
-/// it and every strip before it are coded. Stops at the first error, so the
-/// last part is emitted only when every strip coded.
+/// it and every strip before it are coded, waking at most `wake` helpers.
+/// Stops at the first error, so the last part is emitted only when every
+/// strip coded. Returns the bytes emitted.
 fn code_in_order(
     lanes: &[Mutex<Lane>],
     interval: u16,
     height: usize,
     code: &Coder<'_>,
+    wake: usize,
     out: PartBuffer<'_>,
     emit: &mut dyn FnMut(Part<'_>),
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let count = lanes.len();
     let work = |k: usize| code_in(&lanes[k], k, code);
     let separate = matches!(out, PartBuffer::Strip(_));
     let (PartBuffer::Whole(out) | PartBuffer::Strip(out)) = out;
     out.clear();
     let mut failure = None;
+    let mut bytes = 0;
     let mut ready = |k: usize| {
         if failure.is_some() {
             return;
@@ -484,6 +510,7 @@ fn code_in_order(
             failure = Some(Error::Codec("could not join JPEG strips".into()));
         } else {
             drop(lane);
+            bytes += out.len() - start;
             emit(Part {
                 index: k as u16,
                 last: k + 1 == count,
@@ -492,13 +519,13 @@ fn code_in_order(
         }
     };
     match crew() {
-        Some(crew) if count > 1 => crew.for_each_in_order(count, &work, &mut ready),
+        Some(crew) if count > 1 => crew.for_each_in_order_waking(count, wake, &work, &mut ready),
         _ => (0..count).for_each(|k| {
             work(k);
             ready(k);
         }),
     }
-    failure.map_or(Ok(()), Err)
+    failure.map_or(Ok(bytes), Err)
 }
 
 /// One strip of a frame from [`Encoder::encode_parts`]. In order, the
@@ -519,7 +546,16 @@ impl Encoder {
             scratch: Scratch::default(),
             alpha: Vec::new(),
             tiles: tiles::EncoderTiles::default(),
+            pace: Pace::default(),
         })
+    }
+
+    /// Sets the slowest link rate, in bits per second, that frames in
+    /// parts must keep up with (None: as fast as the crew can). Strips are
+    /// then coded on only as many threads as keep comfortably ahead of it;
+    /// the bytes are the same either way.
+    pub fn set_link_rate(&mut self, bits_per_second: Option<u64>) {
+        self.pace.link_bps = bits_per_second;
     }
 
     /// Compresses `frame` at `quality` (1..=100) into `out`, replacing its
@@ -580,11 +616,19 @@ impl Encoder {
             lanes,
             strips,
             scratch,
+            pace,
             ..
         } = self;
         let source = source(frame, quality, scratch)?;
-        let size = (frame.width() as usize, frame.height() as usize);
-        compress_parts(lanes, strips, &source, size, quality, out, emit)
+        let (width, height) = (frame.width() as usize, frame.height() as usize);
+        let interval = strips::plan(width, height, source.mcu(), parts_wanted(), strips);
+        add_lanes(lanes, strips.len())?;
+        let lanes = &lanes[..strips.len()];
+        let code = |k: usize, lane: &mut Lane| source.compress(lane, width, strips[k], quality);
+        let bytes = code_in_order(lanes, interval, height, &code, pace.helpers(), out, emit)?;
+        let took = lanes.iter().map(|lane| lock(lane).took).sum();
+        pace.coded = Some((took, bytes));
+        Ok(())
     }
 
     /// Compresses `frame`'s alpha as a greyscale JPEG into `out`. Returns
@@ -1392,6 +1436,23 @@ mod planes_tests {
 mod parts_tests {
     use super::*;
 
+    #[test]
+    fn pace_wakes_enough_helpers_to_code_twice_as_fast_as_the_link() {
+        let pace = |link_bps, coded| Pace { link_bps, coded }.helpers();
+        let ms = Duration::from_millis;
+        // No rate, or nothing coded yet: the whole crew.
+        assert_eq!(pace(None, Some((ms(6), 1_000_000))), usize::MAX);
+        assert_eq!(pace(Some(940_000_000), None), usize::MAX);
+        // 1 MB on gigabit takes 8.5 ms; 6 ms of coding needs 2 threads.
+        assert_eq!(pace(Some(940_000_000), Some((ms(6), 1_000_000))), 1);
+        // On 2.5 GbE 3.4 ms: 4 threads.
+        assert_eq!(pace(Some(2_350_000_000), Some((ms(6), 1_000_000))), 3);
+        // On loopback's 20 Gbit/s, all of a 16-thread crew.
+        assert!(pace(Some(20_000_000_000), Some((ms(6), 1_000_000))) >= 15);
+        // Never the caller alone.
+        assert_eq!(pace(Some(1_000), Some((ms(6), 1_000_000))), 1);
+    }
+
     /// A greyscale image 16 wide and `rows` tall, its strips of 16 rows and
     /// their restart interval.
     fn grey(rows: usize) -> (Vec<u8>, Vec<Strip>, u16) {
@@ -1441,6 +1502,7 @@ mod parts_tests {
                 interval,
                 16 * MAX_PARTS,
                 &code,
+                usize::MAX,
                 PartBuffer::Whole(&mut out),
                 &mut emit,
             )
@@ -1485,6 +1547,7 @@ mod parts_tests {
                 interval,
                 16 * 12,
                 &code,
+                usize::MAX,
                 PartBuffer::Whole(&mut Vec::new()),
                 &mut emit,
             );
@@ -1515,6 +1578,7 @@ mod parts_tests {
                     interval,
                     16 * 12,
                     &code,
+                    usize::MAX,
                     PartBuffer::Whole(&mut Vec::new()),
                     &mut emit,
                 )
@@ -1532,6 +1596,7 @@ mod parts_tests {
                 interval,
                 16 * 12,
                 &good,
+                usize::MAX,
                 PartBuffer::Whole(&mut out),
                 &mut emit,
             )
