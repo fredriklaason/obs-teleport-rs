@@ -2242,11 +2242,60 @@ struct TileModel {
     /// Each complete frame: its timestamp, its tiles and those coded, and
     /// its luma (or why it could not be shown).
     frames: Vec<ModelFrame>,
+    _pinger: Pinger,
+}
+
+/// Pings the sender twice a second until dropped, as a receiver does. A
+/// sender on Windows ends a connection it has heard nothing from for two
+/// seconds (there the handshake's read timeout stays on the handle it
+/// reads from), so a receiver that only reads loses its connection in a
+/// test longer than that.
+struct Pinger {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Pinger {
+    fn new(stream: &TcpStream) -> Pinger {
+        let mut stream = stream.try_clone().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut last = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if last.elapsed() < Duration::from_millis(500) {
+                        continue;
+                    }
+                    last = Instant::now();
+                    let ping = Message::Ping(proto::Ping { t1: 1 });
+                    if proto::write_message(&mut stream, &ping).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        Pinger {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Pinger {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl TileModel {
     fn new(stream: TcpStream) -> TileModel {
         TileModel {
+            _pinger: Pinger::new(&stream),
             stream,
             decoder: engine::media::jpeg::TileDecoder::new().unwrap(),
             frames: Vec::new(),
