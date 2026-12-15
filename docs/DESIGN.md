@@ -216,7 +216,8 @@ capture time.
 
 **JPEG frames in tiles.** A receiver that lists `JpegTiles` (id 7) as well
 as `JpegStrips` gets frames in tiles: each strip's `VideoPart` (flag bit 1)
-codes only the tiles that changed since the last frame it took
+codes only the tiles that changed since the last frame it took (with the
+sender's tile tolerance, beyond it; the receiver cannot tell)
 (`media::jpeg::TileDecoder`, §6). A strip of a frame in tiles is a flags
 byte (bit 0: a header follows), on part 0 the JPEG header (SOI to SOS, two
 bytes of length first), the strip height and tile width (u16 each), then
@@ -506,25 +507,44 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   of order or a frame without its last part gives the frame up, and
   frames are never shown out of order.
 - To a receiver that takes tiles (§4), each strip is cut into tiles of
-  128 pixels (whole MCUs) and only those that differ from the last frame
-  sent, byte for byte in the source planes, are coded. Each run of coded
+  128 pixels (whole MCUs) and only those that changed are coded. A tile
+  is compared with the source every receiver's copy of it is a picture
+  of: the previous frame (which the sender keeps) for a tile coded or
+  bit-identical since, else a copy the encoder took when it first skipped
+  the tile while it differed. It is coded when it is no longer
+  bit-identical to that source or, with the sender's tile tolerance (`SenderConfig::
+  tile_tolerance`; "Skip still areas that only flicker"), when it is no
+  longer within it: any sample off by more than 2 levels, or any 8×8 block
+  of a plane (each channel of an interleaved plane on its own) whose mean
+  has drifted by more than half a level. Capture noise of a level or so is
+  skipped; a fade, a slow gradient or a faint change over an area is coded
+  once it is worth half a level, so a held tile never drifts further than
+  that from the source and never jumps by more. A tile skipped while it
+  differs is coded again at its own frame of a 120-frame cycle (scattered,
+  so refreshes never bunch). The receiver cannot tell a tolerant skip from
+  an exact one: the wire is the same. Each run of coded
   tiles is its own JPEG scan with no restart markers, so libjpeg-turbo's
   fast Huffman decoder still reads it. The sender keeps the last frame for
   the comparison (one more frame buffer, freed once frames stop going in
-  tiles or none comes for a second) and, per receiver, the tiles it
-  may lack: none once it took a frame, those that changed since while it
-  dropped frames, every tile after a `TileResync`. The receiver keeps a
-  reference picture per connection. Each strip decodes its runs into the
-  reference in frame order, then is copied into the frame shown, so the
-  picture is pixel for pixel the one whole frames give. A frame without
-  a free frame buffer still updates the reference, just is not shown. At
-  most four frames in tiles decode at once per connection: one that
-  starts while four do is dropped, the reference is reset, the receiver
-  asks for `TileResync` and drops frames that skip tiles, undecoded,
-  until one codes every tile. A frame given up, a strip that fails to
-  decode (all of its tiles) and a refused first part (the whole
-  reference) leave tiles unknown; the next frame that skips one is not
-  shown and asks for `TileResync`. A path on standby (§5) asks for every tile before the
+  tiles or none comes for a second; the encoder's held copies go with it,
+  so the next frame in tiles codes every tile, as it does after a frame
+  that failed to code) and, per receiver, the tiles it may lack: none once
+  it took a frame, those whose picture changed since while it dropped
+  frames (every tile after a change of quality, format or size), every
+  tile after a `TileResync`. A tile coded for any reason drops its held
+  copy, so what the encoder compares with is always what every receiver
+  holds. The receiver keeps a reference picture per connection. Each
+  strip decodes its runs into the reference in frame order, then is
+  copied into the frame shown; with an exact tolerance the picture is
+  pixel for pixel the one whole frames give. A frame without a free frame
+  buffer still updates the reference, just is not shown. At most four
+  frames in tiles decode at once per connection: one that starts while
+  four do is dropped, the reference is reset, the receiver asks for
+  `TileResync` and drops frames that skip tiles, undecoded, until one
+  codes every tile. A frame given up, a strip that fails to decode (all
+  of its tiles) and a refused first part (the whole reference) leave
+  tiles unknown; the next frame that skips one is not shown and asks for
+  `TileResync`. A path on standby (§5) asks for every tile before the
   receiver moves to it, so the session over it starts from a whole frame.
 - Output to OBS stays planar I420/I422/I444 with colour matrix and range, so OBS
   converts on the GPU as upstream does.

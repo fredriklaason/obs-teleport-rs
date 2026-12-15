@@ -665,6 +665,7 @@ impl Live {
                 adaptive_quality: self.adaptive_quality,
                 has_video: true,
                 audio_tracks: if self.fanout { 0x3f } else { 1 },
+                tile_tolerance: Default::default(),
             },
             |_| {},
         )

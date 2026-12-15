@@ -155,6 +155,7 @@ fn paired_sender(discovery: &Discovery, name: &str, pairing: Option<PairingCode>
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0b11,
+            tile_tolerance: Default::default(),
         },
         discovery,
         |_| {},
@@ -657,6 +658,7 @@ fn sender_on(discovery: &Discovery, name: &str, port: u16) -> Sender {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0,
+            tile_tolerance: Default::default(),
         },
         discovery,
         |_| {},
@@ -987,6 +989,7 @@ fn a_sender_bound_to_one_address_is_unreachable_on_others() {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0b11,
+            tile_tolerance: Default::default(),
         },
         &discovery,
         |_| {},
@@ -1247,6 +1250,7 @@ fn hevc_sender(discovery: &Discovery, name: &str) -> Sender {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0,
+            tile_tolerance: Default::default(),
         },
         discovery,
         |_| {},
@@ -2162,6 +2166,508 @@ fn a_receiver_that_takes_tiles_shows_the_unchanged_tiles_it_holds() {
     }
 }
 
+// ---- Frames in tiles skipped within a tolerance ----
+
+/// A 960×544 I420 picture: a fixed busy background, `noise` (−1, 0 or +1
+/// in every sample, varying with it) and, when `square` is Some, a bright
+/// 48 px square at that x. Every frame differs from the last, but only the
+/// square's tiles by more than the tolerance.
+fn push_noisy(sender: &Sender, noise: u32, square: Option<usize>, timestamp_ns: u64) {
+    let (w, h) = (960usize, 544usize);
+    let hash = |i: usize, salt: u32| {
+        let mut x = (i as u64 ^ (u64::from(salt) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 29;
+        x.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40
+    };
+    let y: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let (x, row) = (i % w, i / w);
+            if square.is_some_and(|s| (s..s + 48).contains(&x) && (200..248).contains(&row)) {
+                return 230;
+            }
+            let base = 40 + (hash(i, 7) % 150) as i32;
+            (base + (hash(i, noise) % 3) as i32 - 1) as u8
+        })
+        .collect();
+    let uv: Vec<u8> = (0..(w / 2) * (h / 2))
+        .map(|i| (120 + (hash(i, 3) % 16) as i32 + (hash(i, noise ^ 99) % 3) as i32 - 1) as u8)
+        .collect();
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&frame, timestamp_ns, &color());
+}
+
+/// A frame a [`TileModel`] read: timestamp, tiles, tiles coded, and its
+/// luma or why it could not be shown.
+type ModelFrame = (u64, usize, usize, Result<Vec<u8>, String>);
+
+/// A hand receiver that decodes frames in tiles itself, as the engine's
+/// receiver does, into its own reference.
+struct TileModel {
+    stream: TcpStream,
+    decoder: engine::media::jpeg::TileDecoder,
+    /// Each complete frame: its timestamp, its tiles and those coded, and
+    /// its luma (or why it could not be shown).
+    frames: Vec<ModelFrame>,
+}
+
+impl TileModel {
+    fn new(stream: TcpStream) -> TileModel {
+        TileModel {
+            stream,
+            decoder: engine::media::jpeg::TileDecoder::new().unwrap(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// Reads and decodes until `frames` more frames are complete, or none
+    /// comes for `quiet`.
+    fn read(&mut self, frames: usize, quiet: Duration) {
+        use std::sync::mpsc;
+        self.stream.set_read_timeout(Some(quiet)).unwrap();
+        let goal = self.frames.len().saturating_add(frames);
+        let mut current: Option<(u64, usize, usize, engine::media::jpeg::TileFrame)> = None;
+        let (tx, rx) = mpsc::channel();
+        // Other messages (stats, pings) come all along: only video counts.
+        let mut last_video = Instant::now();
+        while self.frames.len() < goal {
+            let part = match proto::read_message(&mut self.stream) {
+                Ok(Some(Message::VideoPart(part))) => part,
+                Ok(Some(Message::Video(_))) => panic!("a frame arrived whole"),
+                Ok(Some(_)) if last_video.elapsed() < quiet => continue,
+                Ok(Some(_)) | Ok(None) | Err(_) => break,
+            };
+            last_video = Instant::now();
+            assert!(part.tiles, "a part not in tiles");
+            let (tiles, coded) = tiles_coded(&part.data);
+            let (ts, last) = (part.timestamp_ns, part.last);
+            if part.index == 0 {
+                assert!(current.is_none(), "a frame began inside another");
+                let tx = tx.clone();
+                let started = self.decoder.start(
+                    part.data,
+                    part.last,
+                    Some(OwnedFrame::new()),
+                    move |frame, result| {
+                        let luma = result.map(|_| {
+                            let frame = frame.unwrap();
+                            let plane = frame.plane(0).unwrap();
+                            let w = frame.width() as usize;
+                            (0..frame.height() as usize)
+                                .flat_map(|r| plane.data[r * plane.linesize..][..w].to_vec())
+                                .collect()
+                        });
+                        tx.send((ts, luma.map_err(|e| e.to_string()))).unwrap();
+                    },
+                );
+                match started {
+                    Some(frame) => current = Some((ts, tiles, coded, frame)),
+                    None => {
+                        let (_, result) = rx.recv_timeout(WAIT).unwrap();
+                        self.frames.push((ts, tiles, coded, result));
+                        continue;
+                    }
+                }
+            } else {
+                let (t, n, c, frame) = current.as_mut().expect("a part without its frame");
+                assert_eq!(*t, ts, "parts of two frames interleaved");
+                *n += tiles;
+                *c += coded;
+                frame.add(part.index, part.last, part.data).unwrap();
+            }
+            if last {
+                let (ts, tiles, coded, frame) = current.take().unwrap();
+                drop(frame);
+                let (done, result) = rx.recv_timeout(WAIT).unwrap();
+                assert_eq!(done, ts);
+                self.frames.push((ts, tiles, coded, result));
+            }
+        }
+    }
+
+    /// The luma of the frame stamped `ts`, which must have been shown.
+    fn shown(&self, ts: u64) -> &[u8] {
+        let (_, _, _, result) = self
+            .frames
+            .iter()
+            .find(|f| f.0 == ts)
+            .expect("frame never came");
+        result.as_ref().expect("frame not shown")
+    }
+}
+
+fn tolerant_sender(discovery: &Discovery, name: &str, adaptive_quality: bool) -> Sender {
+    let _ = discovery;
+    Sender::listen(
+        SenderConfig {
+            id: own(name),
+            name: name.into(),
+            port: 0,
+            bind: None,
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            adaptive_quality,
+            has_video: true,
+            audio_tracks: 0,
+            tile_tolerance: engine::media::jpeg::Tolerance {
+                refresh: 8,
+                ..engine::media::jpeg::Tolerance::NOISE
+            },
+        },
+        |_| {},
+    )
+    .unwrap()
+}
+
+/// Waits until the sender counts `n` receivers.
+fn wait_receivers(sender: &Sender, n: usize) {
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() < n {
+        assert!(Instant::now() < deadline, "never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn with_a_tolerance_a_receiver_that_stalls_ends_up_holding_exactly_what_the_others_hold() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    // Adaptive: the stall lowers the quality, which must code every tile.
+    let sender = tolerant_sender(&discovery, "tolerant-stall", true);
+    let mut steady = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    let mut stalled = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    wait_receivers(&sender, 2);
+    let start = engine::clock::now();
+    let at = |n: u32| start + u64::from(n) * 16_666_667;
+    let mut n = 0u32;
+    let mut push = |noise: u32, square: Option<usize>| {
+        push_noisy(&sender, noise, square, at(n));
+        n += 1;
+        at(n - 1)
+    };
+    std::thread::scope(|scope| {
+        // The steady receiver reads all along, on its own thread.
+        let reader = scope.spawn(move || {
+            steady.read(usize::MAX, Duration::from_millis(1500));
+            steady
+        });
+        for i in 0..20 {
+            push(i, Some(100 + 8 * i as usize));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        stalled.read(20, WAIT);
+        // The stalled one stops reading while every frame is new noise
+        // (about 1 MB each), until the sender drops frames for it.
+        let dropped = || {
+            sender
+                .receivers()
+                .iter()
+                .map(|r| r.dropped_frames)
+                .max()
+                .unwrap_or(0)
+        };
+        let mut big = 0;
+        while dropped() == 0 && big < 400 {
+            push(1000 + big, None);
+            big += 1;
+            // Changing every sample: beyond the tolerance everywhere.
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        assert!(dropped() > 0, "the stalled receiver never fell behind");
+        // Then back to a still noisy picture with a moving square, while
+        // it catches up.
+        let catching_up = scope.spawn(move || {
+            stalled.read(usize::MAX, Duration::from_millis(1500));
+            stalled
+        });
+        let mut last = 0;
+        for i in 0..60 {
+            last = push(5000 + i, Some(300 + 4 * i as usize));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let steady = reader.join().unwrap();
+        let stalled = catching_up.join().unwrap();
+        let failed: Vec<_> = stalled.frames.iter().filter(|f| f.3.is_err()).collect();
+        assert!(
+            failed.is_empty(),
+            "frames the stalled receiver could not show: {failed:?}"
+        );
+        assert!(steady.frames.iter().all(|f| f.3.is_ok()));
+        assert!(
+            stalled.frames.len() < steady.frames.len(),
+            "{} against {}",
+            stalled.frames.len(),
+            steady.frames.len()
+        );
+        // Both hold the same picture at the end, close to the source.
+        let (a, b) = (steady.shown(last), stalled.shown(last));
+        assert!(a == b, "the receivers hold different pictures");
+        let last_coded = steady
+            .frames
+            .iter()
+            .rev()
+            .take(40)
+            .map(|f| f.2)
+            .max()
+            .unwrap();
+        let tiles = steady.frames.last().unwrap().1;
+        assert!(
+            last_coded < tiles / 2,
+            "{last_coded} of {tiles} tiles coded"
+        );
+        eprintln!(
+            "stall: {} of {} frames shown by the stalled receiver; quality now {}",
+            stalled.frames.len(),
+            steady.frames.len(),
+            sender.quality()
+        );
+    });
+}
+
+#[test]
+fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_moves() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = tolerant_sender(&discovery, "tolerant-join", false);
+    let mut first = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    let start = engine::clock::now();
+    let at = |n: u32| start + u64::from(n) * 16_666_667;
+    for i in 0..30u32 {
+        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    first.read(30, WAIT);
+    let tiles = first.frames[0].1;
+    assert_eq!(first.frames[0].2, tiles, "the first frame codes every tile");
+    let moving: usize = first.frames[20..].iter().map(|f| f.2).max().unwrap();
+    assert!(
+        moving < tiles / 3,
+        "{moving} of {tiles} tiles coded for a moving square"
+    );
+
+    let mut late = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    wait_receivers(&sender, 2);
+    for i in 30..40u32 {
+        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    late.read(10, WAIT);
+    first.read(10, WAIT);
+    assert_eq!(
+        late.frames[0].2, late.frames[0].1,
+        "a late joiner's first frame codes every tile"
+    );
+    assert!(
+        late.frames[5..].iter().all(|f| f.2 < tiles / 3),
+        "{:?}",
+        late.frames
+    );
+    assert!(late.shown(at(39)) == first.shown(at(39)));
+
+    proto::write_message(&mut late.stream, &Message::TileResync).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    for i in 40..44u32 {
+        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    late.read(4, WAIT);
+    first.read(4, WAIT);
+    assert_eq!(late.frames[10].2, tiles, "a resync codes every tile");
+    assert!(late.frames[12].2 < tiles / 3);
+    assert!(late.shown(at(43)) == first.shown(at(43)));
+}
+
+#[test]
+fn with_a_tolerance_a_receiver_that_moves_path_shows_the_right_picture() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let id = "tolerant-paths";
+    let sender = tolerant_sender(&discovery, id, false);
+    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+    let stop = AtomicBool::new(false);
+    let pushed = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| {
+            // The left half never changes beyond the noise; the right half
+            // steps every frame.
+            let mut i = 0u8;
+            while !stop.load(Ordering::Acquire) {
+                push_halves_noisy(
+                    &sender,
+                    50,
+                    40 + (i % 8) * 20,
+                    u32::from(i),
+                    engine::clock::now(),
+                );
+                pushed.fetch_add(1, Ordering::Relaxed);
+                i = i.wrapping_add(1);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+        wait_for_frame_since(&sink, engine::clock::now());
+        wired.set_silent(true);
+        let before = sink.wait_for("a snapshot", |_| true).len();
+        wait_for_frame_over_connection(&sink, 2);
+        // A few frames over the new path.
+        std::thread::sleep(Duration::from_millis(300));
+        wired.set_silent(false);
+        stop.store(true, Ordering::Release);
+        let events = sink.wait_for("a snapshot", |_| true);
+        let after: Vec<_> = events[before..]
+            .iter()
+            .filter_map(|e| match e {
+                Event::Video { luma, end_luma, .. } => Some((*luma, *end_luma)),
+                _ => None,
+            })
+            .collect();
+        assert!(after.len() > 3, "{after:?}");
+        for (left, right) in after {
+            assert!(left.abs_diff(50) <= 3, "left {left}");
+            assert!(
+                (0..8).any(|k| right.abs_diff(40 + k * 20) <= 3),
+                "right {right}"
+            );
+        }
+    });
+    drop(receiver);
+}
+
+/// Asserts every frame the model read since frame `from` was shown, and
+/// returns how many tiles each coded, out of how many.
+fn coded_since(model: &TileModel, from: usize) -> Vec<(usize, usize)> {
+    let frames = &model.frames[from..];
+    let failed: Vec<_> = frames.iter().filter(|f| f.3.is_err()).collect();
+    assert!(failed.is_empty(), "frames not shown: {failed:?}");
+    frames.iter().map(|f| (f.2, f.1)).collect()
+}
+
+/// A second without frames frees the frame the sender keeps for tiles: the
+/// tiles it held while they flickered go with it, so the next frame codes
+/// every tile and the ones after skip the flicker again.
+#[test]
+fn with_a_tolerance_a_second_without_frames_codes_every_tile_after() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = tolerant_sender(&discovery, "tolerant-pause", false);
+    let mut model = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    wait_receivers(&sender, 1);
+    let start = engine::clock::now();
+    let at = |n: u32| start + u64::from(n) * 16_666_667;
+    let mut push = |i: u32| {
+        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
+        std::thread::sleep(Duration::from_millis(16));
+    };
+    (0..6).for_each(&mut push);
+    model.read(6, WAIT);
+    std::thread::sleep(Duration::from_millis(1500));
+    (6..10).for_each(&mut push);
+    model.read(4, WAIT);
+    let coded = coded_since(&model, 0);
+    let tiles = coded[0].1;
+    assert!(coded[1..6].iter().all(|f| f.0 < tiles / 3), "{coded:?}");
+    assert_eq!(coded[6].0, tiles, "after the pause: {coded:?}");
+    assert!(coded[7..].iter().all(|f| f.0 < tiles / 3), "{coded:?}");
+}
+
+/// A frame that goes whole (a format with alpha) or at another size ends
+/// frames in tiles as they were: the tiles held while they flickered are
+/// dropped, and the next frame in tiles codes every tile.
+#[test]
+fn with_a_tolerance_a_frame_not_in_tiles_or_a_new_size_codes_every_tile_after() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = tolerant_sender(&discovery, "tolerant-whole", false);
+    let mut model = TileModel::new(hand_receiver(&sender, tile_codecs()));
+    wait_receivers(&sender, 1);
+    let start = engine::clock::now();
+    let at = |n: u32| start + u64::from(n) * 16_666_667;
+    let push = |i: u32| {
+        push_noisy(&sender, i, Some(100 + 8 * i as usize), at(i));
+        std::thread::sleep(Duration::from_millis(16));
+    };
+    (0..4).for_each(push);
+    model.read(4, WAIT);
+    // A BGRA frame travels whole, colour and alpha together.
+    let (w, h) = (64usize, 48usize);
+    let pixels = vec![200u8; w * h * 4];
+    let planes = [Plane {
+        data: &pixels,
+        linesize: w * 4,
+    }];
+    let bgra = FrameRef::new(PixelFormat::Bgra, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&bgra, at(4), &color());
+    model.stream.set_read_timeout(Some(WAIT)).unwrap();
+    loop {
+        match proto::read_message(&mut model.stream) {
+            Ok(Some(Message::Video(_))) => break,
+            Ok(Some(Message::VideoPart(_))) => panic!("a frame in tiles before the whole one"),
+            Ok(Some(_)) => {}
+            other => panic!("no whole frame: {other:?}"),
+        }
+    }
+    (5..8).for_each(push);
+    model.read(3, WAIT);
+    // Another size, then back.
+    push_halves_noisy(&sender, 50, 90, 8, at(8));
+    std::thread::sleep(Duration::from_millis(16));
+    (9..12).for_each(push);
+    model.read(4, WAIT);
+    let coded = coded_since(&model, 0);
+    let tiles = coded[0].1;
+    for (i, frame) in coded.iter().enumerate() {
+        // The first frame, 4 (after the whole one), 7 (the new size) and 8
+        // (back) code every tile; the others only the square.
+        if [0, 4, 7, 8].contains(&i) {
+            assert_eq!(frame.0, frame.1, "frame {i}: {coded:?}");
+        } else {
+            assert!(frame.0 < tiles / 3, "frame {i}: {coded:?}");
+        }
+    }
+}
+
+/// [`push_halves`] with noise of a level in every luma sample.
+fn push_halves_noisy(sender: &Sender, left: u8, right: u8, noise: u32, timestamp_ns: u64) {
+    let (w, h) = (256usize, 64usize);
+    let y: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let v = if i % w < w / 2 { left } else { right };
+            let x = (i as u64 ^ (u64::from(noise) << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62;
+            (i32::from(v) + [0, 1, -1, 0][x as usize]) as u8
+        })
+        .collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&frame, timestamp_ns, &color());
+}
+
 /// A `w`×`h` I420 frame of luma noise coded in tiles with every tile
 /// coded, as (index, last, bytes) parts.
 fn noise_tiles(w: usize, h: usize, seed: u32) -> Vec<(u16, bool, Vec<u8>)> {
@@ -2198,6 +2704,7 @@ fn noise_tiles(w: usize, h: usize, seed: u32) -> Vec<(u16, bool, Vec<u8>)> {
             95,
             engine::media::jpeg::TILE_WIDTH,
             None,
+            &engine::media::jpeg::Tolerance::EXACT,
             None,
             &mut engine::media::jpeg::TileMask::new(),
             None,
@@ -2858,6 +3365,7 @@ fn an_audio_only_receiver_gets_its_track_and_no_video_beside_a_video_receiver() 
                 adaptive_quality: false,
                 has_video: true,
                 audio_tracks: 0b11,
+                tile_tolerance: Default::default(),
             },
             &discovery,
             move |r| counts.lock().unwrap().push(r),
@@ -2986,6 +3494,7 @@ fn adaptive_bitrate_uses_each_video_report_once_and_ignores_audio_only_peers() {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 1,
+            tile_tolerance: Default::default(),
         },
         |_| {},
     )
@@ -3373,6 +3882,7 @@ fn path_sender(id: &str, name: &str, adaptive_quality: bool) -> Sender {
             adaptive_quality,
             has_video: true,
             audio_tracks: 0b11,
+            tile_tolerance: Default::default(),
         },
         |_| {},
     )
@@ -4092,6 +4602,7 @@ fn sender_reports_persistent_audio_buffering_only_to_capable_receivers() {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0b1,
+            tile_tolerance: Default::default(),
         },
         &discovery,
         |_| {},

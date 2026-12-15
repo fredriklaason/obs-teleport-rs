@@ -120,6 +120,7 @@ fn sender() -> Result<Sender, String> {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0x3f,
+            tile_tolerance: Default::default(),
         },
         |_| {},
     )

@@ -4,6 +4,7 @@
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
+use engine::media::jpeg::Tolerance;
 use engine::media::{OwnedFrame, PixelFormat};
 use engine::proto::Codec;
 use engine::{PairingCode, Sender, SenderConfig};
@@ -22,6 +23,9 @@ const IDENTIFIER: &CStr = c"identifier";
 pub const QUALITY: &CStr = c"quality";
 const QUALITY_WARNING: &CStr = c"quality-warning";
 pub const ADAPTIVE_QUALITY: &CStr = c"adaptive-quality";
+/// "Skip still areas that only flicker": tiles that differ from what
+/// receivers hold only by capture noise are not sent.
+pub const SKIP_NOISE: &CStr = c"skip-noise";
 const PORT: &CStr = c"port";
 const INTERFACE: &CStr = c"interface";
 /// Stable sender id, generated once and kept in the settings.
@@ -125,6 +129,11 @@ fn jpeg_properties_with_hint<S: 'static>(props: &mut Properties<S>, has_full_chr
         .long_description(
             "Temporarily steps JPEG quality down (as low as 70, or your setting if lower) when the network backs up, then climbs back once clear. One slow video receiver lowers quality for all receivers.",
         );
+    props
+        .add_bool(SKIP_NOISE, "Skip still areas that only flicker (experimental)")
+        .long_description(
+            "Areas of the picture that did not change are never sent again. With this on, areas that changed only by faint flicker (up to 2 brightness levels) are skipped too and refreshed about every 2 seconds, which saves bandwidth and CPU when much of the picture is nearly still. The cost: a smooth gradient or soft light that moves slowly can trail behind in steps of one brightness level.",
+        );
 }
 
 pub fn show_quality_warning(props: &obs::PropertiesView<'_>, settings: DataRef<'_>) -> bool {
@@ -158,6 +167,7 @@ pub fn sender_defaults(settings: DataRef<'_>) {
     settings.set_default_string(IDENTIFIER, "");
     settings.set_default_int(QUALITY, QUALITY_WARN_ABOVE);
     settings.set_default_bool(ADAPTIVE_QUALITY, false);
+    settings.set_default_bool(SKIP_NOISE, false);
     settings.set_default_bool(ADVANCED, false);
     settings.set_default_int(PORT, 0);
     settings.set_default_string(INTERFACE, "");
@@ -217,6 +227,11 @@ pub fn sender_config(
         adaptive_quality: settings.bool(ADAPTIVE_QUALITY),
         has_video,
         audio_tracks,
+        tile_tolerance: if settings.bool(SKIP_NOISE) {
+            Tolerance::NOISE
+        } else {
+            Tolerance::EXACT
+        },
     })
 }
 

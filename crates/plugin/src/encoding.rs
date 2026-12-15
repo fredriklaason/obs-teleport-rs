@@ -120,7 +120,7 @@ pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
     );
 }
 
-/// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
+/// Shows the settings that apply: JPEG quality, its adapting and skipping flicker for JPEG; encoder, bitrate
 /// and adaptive bitrate, then under Show Advanced, keyframe interval for HEVC and H.264; under Show Advanced,
 /// Faster Frame Capture for JPEG (the program dialog's only).
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
@@ -128,6 +128,7 @@ pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>
     for (name, visible) in [
         (crate::sender::QUALITY, !encoded),
         (crate::sender::ADAPTIVE_QUALITY, !encoded),
+        (crate::sender::SKIP_NOISE, !encoded),
         (ENCODER, encoded),
         (BITRATE, encoded),
         (ADAPTIVE_BITRATE, encoded),

@@ -33,8 +33,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 pub use tiles::{
-    TILE_WIDTH, TileCanceller, TileDecoder, TileDone, TileEmit, TileFrame, TileGrid, TileMask,
-    codes_every_tile,
+    TILE_WIDTH, TileCanceller, TileCounts, TileDecoder, TileDone, TileEmit, TileFrame, TileGrid,
+    TileMask, Tolerance, codes_every_tile,
 };
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
