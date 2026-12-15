@@ -7,6 +7,8 @@ the commit message. -->
 
 ## Unreleased
 
+- The sender uses less CPU when the link sets the pace: about 20 % less at
+  1080p and 10 % at 1440p and 4K over gigabit.
 - Unchanged parts of the picture are no longer resent: a desktop clip fell
   from 308 to 76 Mbit/s (scenes moving everywhere don't shrink). Update both PCs.
 

@@ -372,6 +372,25 @@ fn a_malformed_part_is_refused() {
     assert_eq!(rx.recv_timeout(WAIT).unwrap().1, Err(Error::BadPart));
 }
 
+#[test]
+fn a_link_rate_changes_how_fast_tiles_are_coded_not_what_they_are() {
+    let mut paced = Encoder::new().unwrap();
+    let mut plain = Encoder::new().unwrap();
+    let mut previous = None;
+    let rates = [None, Some(1_000_000), Some(940_000_000), Some(1), None];
+    for (t, rate) in rates.into_iter().cycle().take(10).enumerate() {
+        // Every second frame repeats the one before: a frame with nothing
+        // to code must set the pace for a full one after it.
+        let frame = scene(PixelFormat::Nv12, 1280, 720, t / 2);
+        paced.set_link_rate(rate);
+        let a = code(&mut paced, &frame, previous.as_ref(), None, false);
+        let b = code(&mut plain, &frame, previous.as_ref(), None, false);
+        assert_eq!(a.tiles, b.tiles, "frame {t} at {rate:?}");
+        assert_eq!(a.changed.count(), b.changed.count());
+        previous = Some(frame);
+    }
+}
+
 /// Rebuilds a tile part with run `run`'s entropy-coded data replaced.
 fn replace_run(part: &[u8], run: usize, data: &[u8]) -> Vec<u8> {
     let u16_at = |at: usize| usize::from(u16::from_le_bytes([part[at], part[at + 1]]));

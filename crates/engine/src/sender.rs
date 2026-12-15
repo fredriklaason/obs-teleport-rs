@@ -73,6 +73,9 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const AUTO_PORT_TRIES: usize = 16;
 /// How often each receiver gets a `SenderStats`.
 const STATS_INTERVAL_NS: u64 = 1_000_000_000;
+/// A receiver's link capacity paces strip coding for this long after its
+/// report (receivers report about every 500 ms).
+const LINK_RATE_FRESH_NS: u64 = 3_000_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SenderConfig {
@@ -689,6 +692,11 @@ impl Shared {
         }
     }
 
+    /// The link rate strip coding must keep up with ([`parts_link_bps`]).
+    fn parts_link_bps(&self, now: u64) -> Option<u64> {
+        parts_link_bps(read_lock(&self.conns).iter().map(|c| &**c), now)
+    }
+
     /// Sends one part of a frame, as a byte range of its JPEG, to the
     /// receivers that take parts; with `tiles`, not to those that take
     /// tiles.
@@ -788,6 +796,27 @@ struct Stale {
     mask: Option<TileMask>,
     /// TileResyncs it sent.
     resyncs: u64,
+}
+
+/// The link rate strip coding must keep up with: the fastest that receivers
+/// taking parts recently reported, when every video receiver takes parts
+/// and has reported one. None codes as fast as the crew can (a receiver of
+/// whole frames waits for all of its strips).
+fn parts_link_bps<'a>(conns: impl IntoIterator<Item = &'a Conn>, now: u64) -> Option<u64> {
+    let mut fastest = None;
+    for conn in conns.into_iter().filter(|c| c.video) {
+        if !conn.parts {
+            return None;
+        }
+        let queue = lock(&conn.queue);
+        let fresh = now.saturating_sub(queue.report_at) < LINK_RATE_FRESH_NS;
+        let kbps = queue
+            .report
+            .map(|r| r.capacity_kbps)
+            .filter(|&kbps| fresh && kbps > 0)?;
+        fastest = fastest.max(Some(u64::from(kbps) * 1_000));
+    }
+    fastest
 }
 
 /// Whether a receiver takes JPEG frames in parts: the one capability check.
@@ -894,6 +923,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                     .flatten();
                 let whole = audience.whole;
                 jpeg.clear();
+                encoder.set_link_rate(shared.parts_link_bps(clock::now()));
                 let encoded = if let Some(grid) = grid {
                     let resend = shared.tiles_begin(grid.tiles());
                     let settings = (quality, frame.format(), frame.width(), frame.height());
@@ -2172,8 +2202,8 @@ mod tests {
     use proto::{AudioTiming, ReceiverReport, Subscribe};
 
     use super::{
-        AudioLagTracker, Conn, Item, Kind, Load, governor, link_text, lock, pack_audio_timing,
-        unpack_audio_timing,
+        AudioLagTracker, Conn, Item, Kind, LINK_RATE_FRESH_NS, Load, governor, link_text, lock,
+        pack_audio_timing, parts_link_bps, unpack_audio_timing,
     };
 
     const INTERVAL: u64 = 16_666_667;
@@ -2191,6 +2221,52 @@ mod tests {
                 tracks: 1,
             },
         )
+    }
+
+    fn conn(parts: bool, video: bool) -> Conn {
+        conn_taking((parts, false), video)
+    }
+
+    /// A receiver that takes frames in (parts, tiles).
+    fn conn_taking(kinds: (bool, bool), video: bool) -> Conn {
+        Conn::new(
+            ([127, 0, 0, 1], 1).into(),
+            "test".into(),
+            None,
+            kinds,
+            true,
+            Subscribe { video, tracks: 1 },
+        )
+    }
+
+    #[test]
+    fn strips_are_paced_to_the_fastest_fresh_link_of_receivers_taking_parts() {
+        let report = |kbps| ReceiverReport {
+            frames: 30,
+            capacity_kbps: kbps,
+            ..Default::default()
+        };
+        let (gigabit, fast) = (conn(true, true), conn(true, true));
+        // Nobody has reported: as fast as possible.
+        assert_eq!(parts_link_bps([&gigabit, &fast], 0), None);
+        gigabit.reported(report(940_000), INTERVAL, 0, false);
+        assert_eq!(parts_link_bps([&gigabit, &fast], 0), None);
+        fast.reported(report(2_350_000), INTERVAL, 0, false);
+        assert_eq!(parts_link_bps([&gigabit, &fast], 0), Some(2_350_000_000));
+        // Frames in tiles leave strip by strip too.
+        let tiles = conn_taking((true, true), true);
+        tiles.reported(report(2_350_000), INTERVAL, 0, false);
+        assert_eq!(parts_link_bps([&gigabit, &tiles], 0), Some(2_350_000_000));
+        // An audio-only receiver does not count; one taking whole frames
+        // waits for every strip, so it unpaces them.
+        let audio = conn(false, false);
+        assert_eq!(parts_link_bps([&gigabit, &audio], 0), Some(940_000_000));
+        let whole = conn(false, true);
+        assert_eq!(parts_link_bps([&gigabit, &whole], 0), None);
+        // No estimate, or an old one, unpaces them too.
+        assert_eq!(parts_link_bps([&gigabit], LINK_RATE_FRESH_NS), None);
+        gigabit.reported(report(0), INTERVAL, MS, false);
+        assert_eq!(parts_link_bps([&gigabit], MS), None);
     }
 
     #[test]

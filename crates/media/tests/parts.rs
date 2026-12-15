@@ -210,3 +210,35 @@ fn streaming_reuses_one_strip_and_preserves_every_wire_byte() {
         assert_eq!(scratch, expected.last().unwrap().2);
     }
 }
+
+#[test]
+fn a_link_rate_changes_how_fast_parts_are_coded_not_what_they_are() {
+    let mut paced = Encoder::new().unwrap();
+    let (mut whole, mut out) = (Vec::new(), Vec::new());
+    for (i, rate) in [None, Some(1_000_000), Some(940_000_000), Some(1), None]
+        .into_iter()
+        .enumerate()
+    {
+        let source = gradient(PixelFormat::Nv12, 1280, 720, i * 16);
+        paced.set_link_rate(rate);
+        // Twice per rate: the first frame teaches the encoder what a frame
+        // costs, the second is coded at the pace that implies.
+        for _ in 0..2 {
+            let mut parts = Vec::new();
+            paced
+                .encode_parts(&source.frame(), QUALITY, &mut out, &mut |part| {
+                    parts.push((part.index, part.last, part.data.to_vec()))
+                })
+                .unwrap();
+            let mut fresh = Vec::new();
+            Encoder::new()
+                .unwrap()
+                .encode_parts(&source.frame(), QUALITY, &mut whole, &mut |part| {
+                    fresh.push((part.index, part.last, part.data.to_vec()))
+                })
+                .unwrap();
+            assert_eq!(parts, fresh, "rate {rate:?}");
+            assert_eq!(out, whole);
+        }
+    }
+}

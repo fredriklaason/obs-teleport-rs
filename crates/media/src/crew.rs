@@ -229,7 +229,7 @@ impl Crew {
         if count == 0 {
             return;
         }
-        let batch = self.start(count, work, false);
+        let batch = self.start(count, usize::MAX, work, false);
         batch.help();
         if let Some(panic) = batch.wait() {
             resume_unwind(panic);
@@ -241,16 +241,30 @@ impl Crew {
     /// finished. Between calls this thread runs indices too, so `ready` can
     /// wait up to one index's work. Once `work` has panicked, `ready` is not
     /// called again; the panic is resumed here after every index finishes.
+    #[cfg(test)]
     pub(crate) fn for_each_in_order(
         &self,
         count: usize,
         work: &(dyn Fn(usize) + Sync),
         ready: &mut dyn FnMut(usize),
     ) {
+        self.for_each_in_order_waking(count, usize::MAX, work, ready);
+    }
+
+    /// Like [`for_each_in_order`](Self::for_each_in_order), waking at most
+    /// `wake` helpers: enough to keep ahead of whatever takes the indices
+    /// away, without waking cores that would only idle afterwards.
+    pub(crate) fn for_each_in_order_waking(
+        &self,
+        count: usize,
+        wake: usize,
+        work: &(dyn Fn(usize) + Sync),
+        ready: &mut dyn FnMut(usize),
+    ) {
         if count == 0 {
             return;
         }
-        let batch = self.start(count, work, true);
+        let batch = self.start(count, wake, work, true);
         // Whatever happens below, `work` must not outlive this call.
         let finish = Finish(&batch);
         let mut next = 0;
@@ -279,8 +293,14 @@ impl Crew {
         }
     }
 
-    /// Queues a batch and wakes helpers for it.
-    fn start(&self, count: usize, work: &(dyn Fn(usize) + Sync), ordered: bool) -> Arc<Batch> {
+    /// Queues a batch and wakes up to `wake` helpers for it.
+    fn start(
+        &self,
+        count: usize,
+        wake: usize,
+        work: &(dyn Fn(usize) + Sync),
+        ordered: bool,
+    ) -> Arc<Batch> {
         // SAFETY: only the lifetime is erased. The caller does not return
         // until every index has finished, and no index can be claimed after
         // that (see `Batch::work`).
@@ -288,12 +308,18 @@ impl Crew {
         let batch = Arc::new(Batch::new(count, work, ordered));
         if count > 1 {
             lock(&self.queue).push_back(batch.clone());
-            for _ in 1..count.min(self.helpers() + 1) {
+            for _ in 0..wakes(count, self.helpers(), wake) {
                 self.work_ready.notify_one();
             }
         }
         batch
     }
+}
+
+/// Helpers to wake for `count` indices: the caller takes one, and no more
+/// than `wake` or the crew has.
+fn wakes(count: usize, helpers: usize, wake: usize) -> usize {
+    count.saturating_sub(1).min(helpers).min(wake)
 }
 
 /// Runs a batch's remaining indices and waits for all of them when dropped,
@@ -363,6 +389,34 @@ mod tests {
             after.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(after.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_batch_wakes_no_more_helpers_than_asked_needed_or_available() {
+        assert_eq!(wakes(45, 15, usize::MAX), 15);
+        assert_eq!(wakes(45, 15, 1), 1);
+        assert_eq!(wakes(3, 15, usize::MAX), 2);
+        assert_eq!(wakes(1, 15, 4), 0);
+        assert_eq!(wakes(0, 15, 4), 0);
+    }
+
+    #[test]
+    fn in_order_waking_few_helpers_still_runs_every_index_in_order() {
+        let crew = Crew::get(3).unwrap();
+        for wake in [0, 1] {
+            let worked: Vec<AtomicUsize> = (0..40).map(|_| AtomicUsize::new(0)).collect();
+            let mut seen = Vec::new();
+            crew.for_each_in_order_waking(
+                worked.len(),
+                wake,
+                &|i| {
+                    worked[i].fetch_add(1, Ordering::Relaxed);
+                },
+                &mut |i| seen.push(i),
+            );
+            assert_eq!(seen, (0..40).collect::<Vec<_>>());
+            assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1));
+        }
     }
 
     #[test]
