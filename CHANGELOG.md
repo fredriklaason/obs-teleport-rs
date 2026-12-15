@@ -5,18 +5,20 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
+## 1.9.0 (2026-12-15)
 
 - Lower delay: picture and sound now play about 37 ms after capture at
-  1080p and 1440p over gigabit, down from 45-50 ms. Update both PCs.
+  1080p and 1440p over gigabit, down from 45-50 ms.
 - Faster Frame Capture is now on by default and turns itself off if the GPU
   cannot keep up. A setting you saved, on or off, is kept.
 - The sender uses less CPU when the link sets the pace: about 20 % less at
   1080p and 10 % at 1440p and 4K over gigabit.
 - Unchanged parts of the picture are no longer resent: a desktop clip fell
-  from 308 to 76 Mbit/s (scenes moving everywhere don't shrink). Update both PCs.
-- New **Skip still areas that only flicker (experimental)**, off by default: a MOBA
-  clip fell from 247 to 108 Mbit/s; slowly moving soft gradients may trail by a level.
+  from 308 to 76 Mbit/s (scenes moving everywhere don't shrink).
+- New sender setting **Skip still areas that only flicker (experimental)**, off by default:
+  a MOBA clip fell from 247 to 108 Mbit/s; slowly moving soft gradients may trail by a level.
+- Update both PCs for the lower delay and the smaller stream. Compatible
+  with 1.8.x; you can update either PC first.
 
 ## 1.8.8 (2026-12-14)
 
