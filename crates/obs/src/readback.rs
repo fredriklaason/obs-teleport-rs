@@ -1193,6 +1193,8 @@ struct AdaptiveWait {
     current_ns: u64,
     slow_streak: u32,
     fast_streak: u32,
+    /// The last map was slow.
+    last_slow: bool,
 }
 
 impl AdaptiveWait {
@@ -1211,6 +1213,7 @@ impl AdaptiveWait {
             current_ns: base_ns,
             slow_streak: 0,
             fast_streak: 0,
+            last_slow: false,
         }
     }
 
@@ -1218,7 +1221,15 @@ impl AdaptiveWait {
         self.current_ns
     }
 
+    /// Whether waiting longer may still cure the stall under way: the last
+    /// map was slow too (so the wait is climbing) and it is below its
+    /// ceiling.
+    fn curing(&self) -> bool {
+        self.last_slow && self.current_ns < self.ceiling_ns
+    }
+
     fn record(&mut self, held_ns: u64) {
+        self.last_slow = held_ns > Self::SLOW_HELD_NS;
         if held_ns > Self::SLOW_HELD_NS {
             self.fast_streak = 0;
             self.slow_streak += 1;
@@ -1247,11 +1258,71 @@ impl AdaptiveWait {
     }
 }
 
+/// Why a readback gave up on its own: [`ReadbackSink::unsupported`] gets
+/// this reason, and the program sender keeps OBS's raw output from then on.
+pub const READBACK_STALLED: &str =
+    "the GPU kept the read-back waiting with OBS's graphics context held";
+
+/// Gives up on the readback when the GPU keeps mapping waiting with the
+/// graphics context held, which keeps OBS's render waiting too: at
+/// [`StallGuard::GIVE_UP_STALLS`] maps held over
+/// [`StallGuard::STALL_HELD_NS`] within the last [`StallGuard::WINDOW`]
+/// frames, or [`StallGuard::GIVE_UP_FAILED`] failed maps in a row.
+/// [`AdaptiveWait`] tries waiting longer first: a stall that follows a slow
+/// map while the wait is below its ceiling does not count. Stalls it cannot
+/// cure count: those at its ceiling, and intermittent ones (after a fast
+/// map) it never reacts to. A stall the wait can cure so costs one count
+/// whatever its length, and a GPU that cannot keep up even at the ceiling
+/// gives up within about a second (the wait climbs to it in 0.7 s at 60 fps).
+struct StallGuard {
+    recent: VecDeque<bool>,
+    stalls: u32,
+    failed_in_row: u32,
+}
+
+impl StallGuard {
+    /// A third of a 60 fps frame with the context held: OBS's render (and
+    /// so every output) waits about as long.
+    const STALL_HELD_NS: u64 = 6_000_000;
+    /// Two seconds at 60 fps.
+    const WINDOW: usize = 120;
+    /// One stall in ten frames.
+    const GIVE_UP_STALLS: u32 = 12;
+    const GIVE_UP_FAILED: u32 = 3;
+
+    fn new() -> Self {
+        Self {
+            recent: VecDeque::with_capacity(Self::WINDOW),
+            stalls: 0,
+            failed_in_row: 0,
+        }
+    }
+
+    /// Records one map: how long the context was held, or `None` if the
+    /// map failed, given the wait as it was for this map (before it
+    /// records the map). Returns whether to give up.
+    fn record(&mut self, held_ns: Option<u64>, wait: &AdaptiveWait) -> bool {
+        let Some(held) = held_ns else {
+            self.failed_in_row += 1;
+            return self.failed_in_row >= Self::GIVE_UP_FAILED;
+        };
+        self.failed_in_row = 0;
+        let stalled = held > Self::STALL_HELD_NS && !wait.curing();
+        if self.recent.len() == Self::WINDOW && self.recent.pop_front() == Some(true) {
+            self.stalls -= 1;
+        }
+        self.recent.push_back(stalled);
+        self.stalls += u32::from(stalled);
+        self.stalls >= Self::GIVE_UP_STALLS
+    }
+}
+
 /// The mapper thread: maps each staged frame once it is due, copies it out
 /// and hands it over, logging the timings every minute.
 fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn ReadbackSink) {
     let mut report = Report::new();
     let mut adaptive = AdaptiveWait::new(map_after);
+    let mut guard = StallGuard::new();
     loop {
         let job = {
             let mut state = shared.lock();
@@ -1335,16 +1406,24 @@ fn map_frames(shared: &Shared, map_after: u64, name: &str, sink: &mut dyn Readba
             let mut state = shared.lock();
             state.release_surface(&job);
             let samples = &mut state.samples;
-            match mapped {
+            let give_up = match mapped {
                 Some((entered, true)) => {
                     let held = done - entered;
+                    let give_up = guard.record(Some(held), &adaptive);
                     adaptive.record(held);
                     samples.ready.push(done.saturating_sub(job.tick));
                     samples.wait.push(entered - asked);
                     samples.held.push(held);
+                    give_up
                 }
-                Some((_, false)) => samples.failed += 1,
-                None => {}
+                Some((_, false)) => {
+                    samples.failed += 1;
+                    guard.record(None, &adaptive)
+                }
+                None => false,
+            };
+            if give_up && state.unsupported_reason.is_none() {
+                state.unsupported_reason = Some(READBACK_STALLED);
             }
         }
         if let Some((_, true)) = mapped {
@@ -1547,6 +1626,96 @@ mod tests {
             wait.record(6 * ms);
         }
         assert_eq!(wait.wait_ns(), 6 * ms);
+    }
+
+    /// A GPU that finishes each frame 10 ms after staging, with a 2 ms
+    /// configured wait: maps first hold the context 8 ms, but AdaptiveWait
+    /// can wait up to 6 ms, after which they hold it 4 ms and are healthy.
+    /// The guard must leave AdaptiveWait room to cure that ("tries waiting
+    /// longer first"), not give up before it has had a chance.
+    #[test]
+    fn stall_guard_lets_adaptive_wait_cure_a_stall_it_can_cure() {
+        let ms = 1_000_000;
+        let gpu_done = 10 * ms;
+        let mut adaptive = AdaptiveWait::new(2 * ms);
+        let mut guard = StallGuard::new();
+        for frame in 0..600 {
+            let held = gpu_done.saturating_sub(adaptive.wait_ns());
+            let gave_up = guard.record(Some(held), &adaptive);
+            adaptive.record(held);
+            assert!(
+                !gave_up,
+                "gave up at frame {frame} with the wait at {} ms of a {} ms ceiling",
+                adaptive.wait_ns() as f64 / ms as f64,
+                adaptive.ceiling_ns / ms
+            );
+        }
+        assert!(gpu_done - adaptive.wait_ns() <= StallGuard::STALL_HELD_NS);
+    }
+
+    /// Feeds maps that would hold the context `gpu(frame)` ns without any
+    /// wait to a guard and a wait set to 2 ms, as the mapper does; returns
+    /// the frame the guard gave up at.
+    fn stall_guard_gives_up_at(frames: usize, gpu: impl Fn(usize) -> u64) -> Option<usize> {
+        let mut adaptive = AdaptiveWait::new(2_000_000);
+        let mut guard = StallGuard::new();
+        (0..frames).position(|i| {
+            // A map within a millisecond of the GPU finishing holds 1 ms.
+            let held = gpu(i).saturating_sub(adaptive.wait_ns()).max(1_000_000);
+            let gave_up = guard.record(Some(held), &adaptive);
+            adaptive.record(held);
+            gave_up
+        })
+    }
+
+    #[test]
+    fn stall_guard_gives_up_on_repeated_stalls_or_failed_maps_only() {
+        let ms = 1_000_000;
+        let wait = AdaptiveWait::new(2 * ms);
+        let mut guard = StallGuard::new();
+        // Normal maps, and a stall every 20 frames for minutes: keep going.
+        for i in 0..2_000 {
+            let held = if i % 20 == 0 { 9 * ms } else { ms / 2 };
+            assert!(!guard.record(Some(held), &wait), "gave up at frame {i}");
+        }
+        // Two failed maps in a row, then a good one: keep going.
+        assert!(!guard.record(None, &wait));
+        assert!(!guard.record(None, &wait));
+        assert!(!guard.record(Some(ms), &wait));
+        // One stall in ten frames within two seconds: give up.
+        let gave_up = stall_guard_gives_up_at(120, |i| if i % 10 == 0 { 9 * ms } else { ms });
+        assert_eq!(gave_up, Some(110));
+        // Four stalls in every five frames: the wait never climbs (it
+        // needs five slow maps in a row), so they count.
+        let gave_up = stall_guard_gives_up_at(120, |i| if i % 5 < 4 { 20 * ms } else { ms });
+        assert_eq!(gave_up, Some(55));
+        // Three failed maps in a row: give up.
+        let mut guard = StallGuard::new();
+        assert!(!guard.record(None, &wait));
+        assert!(!guard.record(None, &wait));
+        assert!(guard.record(None, &wait));
+    }
+
+    #[test]
+    fn stall_guard_rides_out_a_burst_and_gives_up_on_a_gpu_that_cannot_keep_up() {
+        let ms = 1_000_000;
+        // Half a second of maps held 30 ms (a scene switch, a game
+        // starting), then normal ones: keep going.
+        let burst = |i| {
+            if (100..130).contains(&i) {
+                32 * ms
+            } else {
+                2 * ms
+            }
+        };
+        assert_eq!(stall_guard_gives_up_at(3_600, burst), None);
+        // Bursts like it every ten seconds: keep going.
+        let bursts = |i| if i % 600 < 30 { 32 * ms } else { 2 * ms };
+        assert_eq!(stall_guard_gives_up_at(3_600, bursts), None);
+        // A GPU that needs 20 ms a frame, more than the wait can cover:
+        // give up once the wait reaches its ceiling, within a second.
+        let gave_up = stall_guard_gives_up_at(3_600, |_| 20 * ms);
+        assert!(gave_up.is_some_and(|i| i < 60), "{gave_up:?}");
     }
 
     #[test]
