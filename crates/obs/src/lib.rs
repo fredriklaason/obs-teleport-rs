@@ -46,7 +46,8 @@ pub use properties::{
     InfoKind, InfoTable, Properties, PropertiesView, Property, PropertyView, TextKind,
 };
 pub use readback::{
-    MainReadback, ReadbackFormat, ReadbackPlane, ReadbackSink, release_readback_cache,
+    MainReadback, READBACK_STALLED, ReadbackFormat, ReadbackPlane, ReadbackSink,
+    release_readback_cache,
 };
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{

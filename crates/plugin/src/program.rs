@@ -112,6 +112,12 @@ struct Video {
     /// Read JPEG's frames from the canvas with these settings.
     fast: Option<FastCapture>,
     readback: Option<MainReadback>,
+    /// Counts readbacks started: tags a fallback with the one it is for.
+    readback_id: u64,
+    /// The readback stalled OBS's render ([`obs::READBACK_STALLED`]): keep
+    /// OBS's raw output until the Faster Frame Capture settings change or
+    /// no receiver takes video.
+    stalled: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -140,6 +146,8 @@ impl Route {
                 codec: Codec::Jpeg,
                 fast: None,
                 readback: None,
+                readback_id: 0,
+                stalled: false,
             }),
             encoding: Mutex::new(None),
             stream: Mutex::new(None),
@@ -185,6 +193,7 @@ impl Route {
             }
             if video.fast != fast {
                 video.readback = None;
+                video.stalled = false;
             }
             video.codec = codec;
             video.fast = fast;
@@ -221,8 +230,12 @@ impl Route {
     fn capture_video(self: &Arc<Self>, change: impl FnOnce(&mut Video)) {
         let mut video = lock(&self.video);
         change(&mut video);
+        // A stall may have been a passing one: the next receiver tries again.
+        if !video.on {
+            video.stalled = false;
+        }
         let jpeg = video.codec == Codec::Jpeg;
-        let readback = video.on && jpeg && video.fast.is_some();
+        let readback = video.on && jpeg && video.fast.is_some() && !video.stalled;
         if !readback {
             // Joins its thread, which may be pushing a frame: nothing it
             // pushes through waits on this lock.
@@ -235,7 +248,8 @@ impl Route {
                 after: Duration::ZERO,
                 full_chroma: false,
             });
-            match self.start_readback(fast) {
+            video.readback_id += 1;
+            match self.start_readback(fast, video.readback_id) {
                 Ok(started) => {
                     obs::log!(
                         Level::Info,
@@ -272,7 +286,11 @@ impl Route {
     /// Reads OBS's frame back for JPEG as soon as it is drawn: NV12 or I444
     /// (4:4:4) at the output size, converted on the GPU as OBS converts it for
     /// its raw output (or, failing that, the canvas as BGRX).
-    fn start_readback(self: &Arc<Self>, fast: FastCapture) -> Result<MainReadback, String> {
+    fn start_readback(
+        self: &Arc<Self>,
+        fast: FastCapture,
+        id: u64,
+    ) -> Result<MainReadback, String> {
         let route = Arc::downgrade(self);
         let fallback_route = Arc::downgrade(self);
         let sink = sender::ReadbackPush::new(
@@ -288,7 +306,7 @@ impl Route {
                 let reason = reason.to_owned();
                 obs::queue_ui_task(move || {
                     if let Some(route) = route.upgrade() {
-                        route.fallback_from_readback(&reason);
+                        route.fallback_from_readback(id, &reason);
                     }
                 });
             },
@@ -297,10 +315,12 @@ impl Route {
     }
 
     /// Stops an active `MainReadback` that became unsupported mid-stream (e.g.
-    /// OBS switched to 10-bit/HDR) and falls back to the raw output.
-    fn fallback_from_readback(self: &Arc<Self>, reason: &str) {
+    /// OBS switched to 10-bit/HDR) and falls back to the raw output. Queued,
+    /// so it can arrive after that readback was replaced: `id` says which
+    /// readback it is for, and any other is left alone.
+    fn fallback_from_readback(self: &Arc<Self>, id: u64, reason: &str) {
         let mut video = lock(&self.video);
-        if video.readback.is_none() {
+        if video.readback.is_none() || video.readback_id != id {
             return;
         }
         obs::log!(
@@ -309,6 +329,7 @@ impl Route {
             self.key
         );
         video.readback = None;
+        video.stalled |= reason == obs::READBACK_STALLED;
         let raw = video.on && video.codec == Codec::Jpeg;
         capture(&self.key, self.raw, &self.raw_capturing, raw);
     }

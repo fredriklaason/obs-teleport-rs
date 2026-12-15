@@ -365,7 +365,11 @@ the canvas once per tick into one of three stage surfaces, and a thread
 of its own maps it a set time later, copies it out and leaves the graphics
 context before pushing the copy, stamped with its tick. Repeated GPU map
 stalls automatically raise the readback wait slightly and decay back when
-clean. The callback runs
+clean. Stalls the longer wait cannot cure (maps holding the context over
+6 ms with the wait at its ceiling, or after a fast map, which the wait
+never reacts to), 12 within 2 s, or three failed maps in a row, switch
+the sender to the raw output until the settings change or no receiver
+takes video. The callback runs
 inside OBS's render holding the graphics context and
 `draw_callbacks_mutex` and takes the readback's state lock, so nothing
 holds that lock while entering graphics or (un)registering. Before
