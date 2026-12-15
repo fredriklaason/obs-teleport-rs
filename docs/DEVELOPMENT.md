@@ -93,12 +93,13 @@ outputs, see [Reliability tests](RELIABILITY.md#inside-obs).
 
 ## Performance
 
-The [buffered playback tests](PERFORMANCE.md#buffered-playback-in-185)
+The [buffered playback tests](PERFORMANCE.md#the-target-moves-only-for-lasting-changes-19)
 measure between two OBS render ticks, including sender readback and the
-wait for playback. At 1440p60 over simulated gigabit, 1.8.5 picked a
-50 ms target in five runs. Median video delay ranged from 48.7 to 55.1 ms.
-The [stage timings](PERFORMANCE.md#where-the-50-ms-goes) show how much
-of that time went to sender readback, frame delivery and playback.
+wait for playback. At 1440p60 over simulated gigabit, 1.9 picked a 37 or
+38 ms target in five connections, where 1.8.8 picked 45 to 50 ms. Median
+video delay ranged from 35.8 to 44.3 ms. The
+[stage timings from 1.8.5](PERFORMANCE.md#where-the-50-ms-goes) show how
+much of a 50 ms target went to sender readback, frame delivery and playback.
 
 The [1.8.5 harness tests](PERFORMANCE.md#frame-delivery-in-185)
 below measure from `push_video` to decoded frame hand-off over localhost

@@ -91,8 +91,8 @@ Video settings appear only on senders that can send video.
 
 **Faster Frame Capture** (in **Show Advanced**, on by default) reads the
 main JPEG output straight from the GPU instead of waiting for OBS's
-normal capture, so receivers play the stream about 15 ms sooner (35
-instead of 50 ms at 1440p60 over gigabit in our tests). It needs an
+normal capture, so receivers play the stream sooner (about 37 instead
+of 45-50 ms at 1080p60 and 1440p60 over gigabit in our tests). It needs an
 8-bit colour format. If the format is unsupported (including after a
 mid-stream video reset), or reading back keeps OBS's render waiting on
 the GPU, the plugin falls back to normal capture for the session and
@@ -141,11 +141,12 @@ does not move it; those frames are shown late or skipped. A raised target
 comes back down after a minute of frames on time, or after up to eight
 minutes if it came down recently, never below the first pick. It moves at
 most three times at first and once per 20 minutes after that.
-For example, if **Timing** shows **31 ms latency** and **50 ms playback
-delay**, the typical frame is already decoded 31 ms after capture.
-That leaves about **19 ms** for the receiver to absorb uneven arrivals
-and line up with an OBS render tick. See the [measured breakdown for
-video and audio](PERFORMANCE.md#where-the-50-ms-goes).
+For example, if **Timing** shows **16 ms latency** and **37 ms playback
+delay**, the typical frame is already decoded 16 ms after capture.
+That leaves about **21 ms** for the receiver to absorb uneven arrivals,
+line up with an OBS render tick and wait for the sound. See the
+[measured targets](PERFORMANCE.md#the-target-moves-only-for-lasting-changes-19)
+and the [stage timings from 1.8.5](PERFORMANCE.md#where-the-50-ms-goes).
 
 OBS updates the picture once per frame. At 60 fps, the source aims for
 a render tick up to 8.3 ms before or 11.3 ms after the target. A stall
@@ -248,7 +249,7 @@ same on OBS 32 and 33.
 At 1440p60, the median time to encode, transfer and decode a JPEG 90
 frame was **9.6 ms** on simulated gigabit Ethernet and **4.5 ms** on
 simulated 2.5 GbE. These times exclude OBS capture and playback.
-The [roughly 50 ms between OBS render ticks](PERFORMANCE.md#where-the-50-ms-goes)
+The [roughly 37 ms between OBS render ticks](PERFORMANCE.md#the-target-moves-only-for-lasting-changes-19)
 already includes that work.
 
 The [1.8.5 harness tests](PERFORMANCE.md#frame-delivery-in-185) used
