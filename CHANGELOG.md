@@ -7,6 +7,10 @@ the commit message. -->
 
 ## Unreleased
 
+- Lower delay: picture and sound now play about 37 ms after capture at
+  1080p and 1440p over gigabit, down from 45-50 ms. Update both PCs.
+- Faster Frame Capture is now on by default and turns itself off if the GPU
+  cannot keep up. A setting you saved, on or off, is kept.
 - The sender uses less CPU when the link sets the pace: about 20 % less at
   1080p and 10 % at 1440p and 4K over gigabit.
 - Unchanged parts of the picture are no longer resent: a desktop clip fell

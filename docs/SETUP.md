@@ -89,15 +89,16 @@ Video settings appear only on senders that can send video.
 | Security | Open is unencrypted and meant for trusted networks. Paired encrypts the connection and requires a code. |
 | Pairing Code | In Paired mode, click Show, then copy the code to your receiver. Keep it off stream. Clearing the field creates a new code and disconnects every receiver. |
 
-**Faster Frame Capture** is an experimental option in **Show Advanced**
-for the main JPEG output. Leave it off to use normal OBS capture.
-In a 1080p60 test on one Mac with an empty canvas, the receiver decoded
-frames about 14 ms sooner with this option on. It needs
-an 8-bit colour format. If the format is unsupported (including after a
-mid-stream video reset), the plugin falls back to normal capture and logs
-why. If the log consistently reports more than 1 ms under “graphics held”
-or OBS reports lagged frames, raise **Read Back After** or turn the
-option off.
+**Faster Frame Capture** (in **Show Advanced**, on by default) reads the
+main JPEG output straight from the GPU instead of waiting for OBS's
+normal capture, so receivers play the stream about 15 ms sooner (35
+instead of 50 ms at 1440p60 over gigabit in our tests). It needs an
+8-bit colour format. If the format is unsupported (including after a
+mid-stream video reset), or reading back keeps OBS's render waiting on
+the GPU, the plugin falls back to normal capture for the session and
+logs why; receivers raise their delay to match. If OBS reports lagged
+frames that go away with the option off, raise **Read Back After** or
+turn it off. A choice saved before 1.9 is kept.
 
 When **Faster Frame Capture** is on, **Full colour (4:4:4)** (off by
 default) captures and sends full chroma resolution instead of 4:2:0,
