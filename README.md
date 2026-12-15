@@ -117,6 +117,9 @@ and saved the [full frame](assets/readme/stk-1440p-received.png), crops and diff
 These are eight-second averages for video alone. We tested the same
 detailed pan at all three resolutions in 1.8.5. The race is a separate
 1.8.0 test. Leave room for audio, network overhead and busier scenes.
+Since 1.9, parts of the picture that don't change are not sent again, so
+a desktop or a still scene needs far less: a 1440p desktop clip fell from
+308 to 76 Mbit/s.
 A direct Ethernet cable between the PCs works too. On 2.5 GbE at 1440p60,
 you can also turn on **Full colour (4:4:4)** under **Faster Frame Capture**
 for sharper coloured HUD text (~640 Mbit/s at JPEG 90).
@@ -133,32 +136,34 @@ computer lacks HEVC support.
 With buffered playback, Teleport RS sets a delay for each connection.
 Check **Connection → Timing** on the receiving PC to see yours.
 
-### Where the 50 ms goes
+### Where the 37 ms goes
 
-At 60 fps, **50 ms is three frames**. That was the playback target in
-[all five 1440p60 tests](docs/PERFORMANCE.md#buffered-playback-in-185)
-with JPEG 90. Both copies of OBS ran on one M5 Pro over simulated
-gigabit Ethernet.
+In 1.9, five 1440p60 connections with JPEG 90 each picked a playback
+target of **37 or 38 ms**. Version 1.8.8 picked 45 to 50 ms in the
+[same test](docs/PERFORMANCE.md#the-target-moves-only-for-lasting-changes-19).
+Both copies of OBS ran on one M5 Pro over simulated gigabit Ethernet.
 
 OBS updates the picture once per frame, so the median video delay
-varied from **48.7 to 55.1 ms** across runs. Audio took **about 50 ms**
-from one OBS mix to the other.
+varied from **35.8 to 44.3 ms** across connections. Audio took
+**37 ms** from one OBS mix to the other.
 
-We [timed each stage](docs/PERFORMANCE.md#where-the-50-ms-goes) in five
-more runs. Video and audio travel in parallel.
+Picture and sound play at the same target. The sound sets it, because
+OBS hands audio over in blocks of 21.3 ms:
 
-| Time in each stage | Video | Audio |
-|---|---:|---:|
-| OBS prepares the frame or audio block on the sender | 21.3 ms | 14.0 ms |
-| Teleport RS delivers it, including JPEG processing for video | 9.5 ms | 2.7 ms |
-| Time left until the playback target | 19.2 ms | 33.3 ms |
-| **Playback target** | **50 ms** | **50 ms** |
+| What the target covers | Time |
+|---|---:|
+| The sending OBS fills an audio block and Teleport RS delivers it | 22-23 ms |
+| Room for sound that arrives later than that | 10 ms |
+| Margin before the receiving OBS mixes it | 5 ms |
+| **Playback target** | **37-38 ms** |
 
-On average, the receiver had the decoded picture after **30.8 ms** and
-the audio after **16.7 ms**. The remaining time lets it absorb uneven
-arrivals and keep sound and picture in sync.
+The picture needed **31 ms** (28 ms at 1080p60), so it waits for the
+sound and the two stay in sync. During a stream the target moves only
+when conditions change for good, not for a loading screen or a network
+hiccup.
 
-[See the full benchmarks](docs/PERFORMANCE.md) or
+[See the full benchmarks](docs/PERFORMANCE.md), the
+[stage timings from 1.8.5](docs/PERFORMANCE.md#where-the-50-ms-goes) or
 [compare JPEG quality settings](docs/SETUP.md#jpeg-quality).
 
 ## Troubleshooting

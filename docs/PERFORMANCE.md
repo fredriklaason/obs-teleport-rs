@@ -7,6 +7,226 @@ the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
+## The target moves only for lasting changes (1.9)
+
+The 1.9 candidate below raised its target after 1.5 s of late frames and
+doubled the wait before each lowering for good, and gave the sound 5 ms
+over the latest packet sampled. Simulated through `Timing`, loading
+screens every 3 minutes (frames 80 ms late for 3 s) held its target at
+95 ms from minute 18 of a 3-hour stream, a receiver busy for 2 s every 4
+minutes at 55 ms, and an unchanged jumpy link moved it four times in two
+minutes. Now (docs/DESIGN.md §7) it rises on a level shift (3 s of late
+frames needing within 6 ms of each other) or after 10 s of other
+lateness, comes down after a clean minute (doubling to at most 8),
+moves at most 3 times and then once per 20 minutes, and the sound gets
+10 ms over its fastest packet sampled. In the same simulations: loading
+screens, the busy receiver and the jumpy link move nothing in 3 hours
+(42 ms throughout, 0 moves); three hours mixing those with a link
+hiccup every 37 s, a slow minute and the raw output taking over move it
+three times. The reviewer's sound case (one packet in four 10 ms late
+for 1.5 s every 10 s, after settle) picks 39 ms and loses no window at
+any of 10 mixer phases, as 1.8.8's 45 ms; the candidate's 31 ms lost 34
+a minute.
+
+Measured 2026-12-15 as below (the same driver, with a
+`--split-audio` mode added), 1.8.8, the candidate and this build
+interleaved, each run started at a 1-minute load of 6 or less, 20 s per
+connection:
+
+| | Connections | Target | Video delay | Audio delay | Frames shown | Sound interruptions | Moves |
+|---|---|---|---|---|---|---|---|
+| 1440p gigabit, 1.8.8 | 5 | 45-50 | 47.4 (43.7-54.2) | 50.0 | 4,626 / 4,628 | 1 | 0 |
+| 1440p gigabit, candidate | 5 | 36-39 | 33.5 (31.7-46.4) | 36.0 | 4,624 / 4,626 | 0 | 0 (lead stepped in once) |
+| 1440p gigabit, now | 5 | 37-38 | 39.6 (35.8-44.3) | 37.0 | 4,623 / 4,625 | 0 | 0 |
+| 1440p localhost, 1.8.8 | 5 | 40-45 | 36.8 (35.2-52.4) | 40.0 | 4,629 / 4,629 | 0 | 0 |
+| 1440p localhost, candidate | 5 | 32-33 | 31.3 (27.8-39.9) | 32.0 | 4,624 / 4,624 | 0 | 0 |
+| 1440p localhost, now | 5 | 37 | 36.5 (30.4-36.8) | 37.0 | 4,626 / 4,626 | 0 | 0 |
+| 1080p gigabit, 1.8.8 | 5 | 45 | 48.8 (39.7-53.2) | 45.0 | 4,627 / 4,627 | 0 | 0 |
+| 1080p gigabit, candidate | 5 | 33-36 | 28.3 (25.7-42.0) | 35.0 | 4,627 / 4,627 | 0 | 0 |
+| 1080p gigabit, now | 5 | 37 | 37.2 (31.5-39.0) | 37.0 | 4,626 / 4,626 | 0 | 0 |
+| 1080p localhost, 1.8.8 | 5 | 40-45 | 39.1 (35.1-46.2) | 40.0 | 4,625 / 4,628 | 0 | 0 |
+| 1080p localhost, candidate | 5 | 32 | 30.2 (26.6-32.4) | 32.0 | 4,625 / 4,628 | 0 | 0 (lead stepped in once) |
+| 1080p localhost, now | 5 | 36-37 | 33.1 (27.8-35.7) | 37.0 | 4,621 / 4,625 | 1 (receiving OBS lagged 2 frames) | 0 |
+
+The sound sets the target in every connection of this build: 36-38 ms,
+22-23 ms of hold and transit plus the 10 ms and 5 ms. That costs 1-2 ms
+over the candidate on gigabit and 4-5 ms on localhost, and it is 8-13 ms
+under 1.8.8 at 1080p and 1440p over gigabit. In the candidate the audio
+lead stepped in on 2 of 20 connections (sound needing 37.5 and 39.3 ms
+against targets of 32 and 38); in this build on none.
+
+- **A mid-stream fallback to OBS's raw output** (forced 8 s in, 1440p
+  gigabit, the sender the candidate's, five runs each): this build rose
+  2.7-3.2 s after the fallback, once, to 46-51 ms, and showed 1,225,
+  1,210, 1,224, 1,224 and 1,224 of about 1,224 frames; the candidate rose
+  1.1 s after it in two to four steps (to 47-49 ms); a 1.8.8 receiver
+  (picking 30-35 from the candidate sender's faster frames) stayed put.
+- **A picture source with no sound and an Audio Track source beside it**
+  (three connections each): the candidate's picture source picked from
+  the picture alone (32-35 ms); this build's counted the track's sound
+  (37-38 ms, "sound 37 ms" in the log), and the track followed it.
+- **Ten minutes** (1440p gigabit, the sender's clock 500 ppm slow, the
+  link stalled 60 ms at 200 s and 150 ms at 400 s; the candidate's
+  sender, as the fault relay predates frames in tiles): picked 38 ms; the
+  sound needed 40-42 ms, the audio lead stayed in for 10 s and the target
+  rose once, 21 s in, to 43 ms, then never moved again. Two interruptions,
+  one at each stall; 35,706 / 35,722 frames. The candidate's runs in the
+  section below picked 38-40 and in one moved six times (54-250 ms).
+
+## One target for picture and sound, Faster Frame Capture on (1.9)
+
+Measured 2026-12-15 on the M5 Pro with two headless OBS 33.0.3
+processes (OpenGL, one clock), the plugin loaded in both as a user runs
+it (a lab driver that is not in the repository): the sender's canvas carries a
+marker of its render tick's time, its mix a sample-counter ramp, and the
+receiver decodes both, so video delay is receiver tick minus sender tick
+and audio delay is receiver mix minus sender mix. Each connection is a
+fresh receiving OBS (its own render-tick phase), 20 s, game scene
+panning, JPEG 90, audio stamped 3 ms early as OBS's mix is. "Gigabit"
+is a relay that releases the sender's bytes at 940 Mbit/s. Candidate
+and main ran interleaved, each run started at a 1-minute load average of
+6.4 or less (one ten-minute run at 6.8). Video delay is the median of each connection's median and
+moves with the tick phase by up to ±8.3 ms; the target does not.
+
+| | Connections | Target | Video delay | Audio delay | Frames shown | Sound interruptions |
+|---|---|---|---|---|---|---|
+| 1440p gigabit, 1.8.8 | 15 | 45-50 | 51.3 (41.8-56.4) | 50.0 | 13,854 / 13,882 | 7 |
+| 1440p gigabit, new | 5 | 38-39 | 41.8 (30.9-45.9) | 38.0 | 4,624 / 4,624 | 0 |
+| 1440p localhost, 1.8.8 | 15 | 40-45 | 41.2 (33.3-52.6) | 40.0 | 13,874 / 13,878 | 1 |
+| 1440p localhost, new | 10 | 32-34 (61 once) | 30.7 (25.8-55.2) | 32.0 | 9,201 / 9,253 | 2 |
+| 1080p gigabit, 1.8.8 | 15 | 45-50 | 40.0 (37.3-51.4) | 45.0 | 13,815 / 13,883 | 6 |
+| 1080p gigabit, new | 10 | 35-36 | 36.2 (28.3-41.4) | 36.0 | 9,249 / 9,249 | 0 |
+| 1080p localhost, 1.8.8 | 10 | 40-45 | 38.8 (32.5-42.9) | 40.0 | 9,228 / 9,259 | 4 |
+| 1080p localhost, new | 10 | 32-33 (66 once) | 33.9 (24.2-63.9) | 32.2 | 9,223 / 9,253 | 0 |
+
+The sound sets the new target everywhere: at 1440p over gigabit the
+picture needs 31-33 ms and the sound 38-39. The sending OBS hands audio
+over in 1,024-sample blocks (21.3 ms), and on a busy link it waits a few
+milliseconds behind JPEG bytes already in the socket, so sound cannot
+play much earlier than that. Every missing frame and every interruption,
+in either build, came in a run where one of the OBS processes lagged
+frames as the machine got busier during it (load up to 9); the two
+targets of 61 and 66 ms were busy starts. A third new 1440p gigabit run,
+started at load 7.7 and left out, picked 37-40 with every frame shown.
+
+- **The sound has less slack.** 1.8.8 picked from the picture alone in
+  5 ms steps, which at 1440p left the sound about 17 ms to spare. The new
+  target leaves the latest sound sampled 5 ms (the audio lead's margin
+  and cushion). A stall of 10-20 ms in delivering sound that 1.8.8 rode
+  out can now cost one 21.3 ms mixing window. One mixed-version run
+  under machine load (both OBS processes lagged frames) lost one window
+  on one connection and four on another.
+- **A mid-stream fallback to OBS's raw output** (forced 8 s into the
+  connection, 1440p gigabit, five runs each): a 1.8.8 receiver kept its
+  target and lost 248, 0, 0, 18 and 9 of about 987 frames for the rest
+  of the run; the new receiver raised its target 1.1-1.2 s after the
+  fallback, in one to three steps (to 45-51 ms), and lost 1, 0, 0, 0 and
+  0; the final build lost 0, 0, 0, 0 and 3 of 1,224. Its sound followed
+  without an interruption, except once in the final build (96 ms, as
+  the sending OBS lagged a frame). In one earlier run the sending OBS's
+  own mix had a gap at that time, which the receiver played as sent.
+- **Sender OBS audio buffering** (the ramp handed to OBS 25 ms late, so
+  the sender's OBS buffers 42.7 ms; two runs of three connections each):
+  1.8.8 video 83.7 and 85.4 ms, audio 83.0 and 80.7; new 78.3 and 83.5,
+  80.4 and 79.8. Both re-sync the picture to the sound, alternating
+  between two targets 10 ms apart as before.
+- **GPU load beside the sending OBS** (a Metal compute load sized to
+  about 8 ms every 16.7 ms; two runs of three each): 1.8.8 picked 55
+  (once 70) and showed every frame. With the load at its heavier sizes
+  the stall guard turned Faster Frame Capture off in both new runs and
+  the target rose within seconds, in up to four steps, to 48-56 ms
+  (5,547 / 5,551 frames); at the lighter sizes it stayed on and the
+  target stayed at 36-39 ms (5,533 / 5,550 frames, 3 interruptions as
+  the receiving OBS lagged frames).
+- **Mixed versions** (1440p gigabit, five connections each): a new
+  receiver of a 1.8.8 sender picks from the picture (45-47 ms, raised
+  once or twice by 1-3 ms as frames came later; one busy start at 80),
+  in two runs with 2 and 6 sound interruptions, both while both OBS
+  processes lagged frames (1.8.8 receivers lost sound just as often in
+  the matrix runs that got that busy); a 1.8.8 receiver of a new sender
+  picks 35 ms, as it would with Faster Frame Capture turned on, with no
+  audio interruption or step.
+
+**Ten-minute runs** (1440p gigabit through a relay that runs the
+sender's clock 500 ppm fast or slow and stalls the link for 60 ms at
+200 s and 150 ms at 400 s; one connection each, one run at a time,
+4 minutes apart):
+
+| Run | Target | Sound interruptions | Frames shown |
+|---|---|---|---|
+| 1.8.8, +500 ppm | 50 | 9 (2 at the stalls) | 35,692 / 35,726 |
+| 1.8.8, -500 ppm | 50 | 51 (both OBS lagged ~60 frames) | 35,558 / 35,726 |
+| 1.8.8, +500 ppm | 50 | 5 (2 at the stalls) | 35,710 / 35,726 |
+| new, +500 ppm | 38 | 6 (2 at the stalls) | 35,673 / 35,725 |
+| new, -500 ppm | 40, then 54-250 and back to 55 | 15 (13 in two load spikes) | 35,537 / 35,723 |
+| new, -500 ppm | 39 | 2 (at the stalls) | 35,708 / 35,724 |
+
+The stalls cost one interruption each in every run, the length of the
+stall plus up to a mixing window. In the second new run the machine got
+busy 342 s in and frames arrived over 200 ms late for seconds; the
+target rose to the 250 ms cap, came down 14 s later and again 20 s
+after that (to 41 ms), then rose once more when the sending OBS's
+stall guard turned Faster Frame Capture off at 395 s, and came down
+in two steps, 40 and 80 s apart, to 55 ms, what the raw output needs.
+Each large move of the sound makes OBS place it afresh, which is most of
+that run's interruptions. An earlier build that never lowered the
+target held a load spike's 232 ms for the last four minutes of a run.
+
+## Frames in tiles and strips paced to the link (1.9)
+
+Measured 2026-12-15 on the M5 Pro. Two changes to the JPEG path: a
+sender no longer resends tiles of the picture (128 pixels by one strip)
+that are the same as in the frame before, and it wakes only as many crew
+threads as code a frame twice as fast as the receivers' link carries it.
+
+**Bytes**, quality 90, 480 frames of each clip through the production
+encoder and decoder (a lab bench and clips that are not in the
+repository). The decoded pixels are the same
+with and without tiles; "flicker" is the experimental sender setting that
+also skips tiles within 2 levels of what the receiver holds:
+
+| Clip | 1.8.8 | Tiles | Tiles + flicker |
+|---|---|---|---|
+| Desktop (text, a moving cursor), 1440p | 308.4 Mbit/s | **76.0** | 76.0 |
+| Strategy game upload, 1080p | 303.1 | 265.0 | 221.2 |
+| MOBA capture, 1080p | 247.3 | 247.4 | **107.8** (PSNR-Y 41.76 → 41.66 dB) |
+| First-person shooter capture, 1080p | 257.2 | 257.3 | 256.3 |
+
+A still scene rendered by OBS itself (colour, image and text sources,
+1080p, headless libobs) is the same from frame to frame bit for bit: 100.5
+→ 0.72 Mbit/s. The MOBA capture's still areas flicker by one level, most
+likely from how the clip was recorded, so whether "flicker" helps on a
+real game is not known; the sender's minute log line says what share of
+tiles it coded and skipped. With "flicker" on, a slowly moving smooth
+gradient trails by one level (final-stream VMAF −1.7 on a synthetic
+ramp), which is why it is off by default.
+
+**Processing**, `cargo harness --only <scenario> --link 940 --seconds 8`,
+main (1.8.8 plus fixes) and the candidate interleaved, five runs each,
+median (range), CPU in ms of thread time per frame:
+
+| Scenario | Sender CPU, main | Sender CPU, new | Receiver CPU, main → new | Latency p50, main → new | Mbit/s |
+|---|---|---|---|---|---|
+| game-1080p60 | 4.92 (4.84-4.97) | **3.89** (3.78-4.12) | 5.14 → 5.30 | 6.23 → 6.08 ms | 318 → 316 |
+| game-1440p60 | 7.79 (7.67-8.01) | **7.14** (6.63-7.51) | 9.04 → 9.27 | 9.70 → 9.35 ms | 492 → 491 |
+| game-4k60 | 14.85 (14.82-15.05) | **12.92** (12.85-13.50) | 16.21 → 16.36 | 19.10 → 17.28 ms | 914 → 910 |
+| jpeg-1440p60 (partly still) | 6.27 (6.23-6.33) | **4.93** (4.74-5.11) | 5.87 → 5.86 | 7.97 → 6.89 ms | 411 → 356 |
+
+No run lost a frame. The game scenes pan, so no tile is ever skipped
+there: the sender's saving is the pacing, and comparing tiles on a frame
+that changes everywhere costs nothing measurable at either end (the
+candidate with `TELEPORT_TILES=0` measured the same). The 1440p saving
+moved between sessions: 17 %, 8 % and 10 % in three, the two candidate
+builds being equal head to head.
+
+**What the review changed.** A receiver of tiles decoded every frame
+into its reference and so never dropped one: after a one-second flood the
+next frame was shown 3.7 s late and memory grew without bound. It now
+decodes at most four frames in tiles at once and otherwise drops the
+frame, forgets the reference and asks for every tile, which showed the
+same frame 55-125 ms late. A strip that failed to decode left its later
+tiles marked valid; they are unknown now until coded again.
+
 ## Frame delivery and 4:4:4 JPEG in 1.8.7
 
 On 2026-12-13 we measured the 1.8.7 pipeline on the same Apple M5 Pro
@@ -98,8 +318,8 @@ We repeated the same test five times with a release build of the
 `v1.8.5` tag that logged timestamps at each stage. All five connections
 again chose 50 ms. The averages below use the same 2,400 matched frames
 and 2,400 audio markers throughout, so consecutive stages add up.
-The [README](../README.md#where-the-50-ms-goes) subtracts the time to
-delivery from the target to show how much room each path had left.
+Subtracting the time to delivery from the target shows how much room
+each path had left: 19.2 ms for video and 33.3 ms for audio.
 
 | Video stage | Mean duration | Time since sender render tick |
 |---|---:|---:|
