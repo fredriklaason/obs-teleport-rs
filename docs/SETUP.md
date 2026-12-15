@@ -127,7 +127,19 @@ In Paired mode, paste the sender's pairing code. Click OK to connect.
 **Buffered playback picks a target for each connection.** After about
 a second, the source normally has enough decoded frames to choose a
 delay. It ignores the frame with the longest delay, adds headroom and rounds
-up to the next 5 ms step. This target stays fixed for the connection.
+up to the next millisecond. It also checks how late the sound arrives
+(from a sender of version 1.8.8 or later) and picks a target both can meet,
+so picture and sound stay together from the start. The target stays fixed
+for the connection unless how late frames arrive changes for good: when
+every frame comes about the same amount later for three seconds (the
+sender's Faster Frame Capture falling back to normal capture), or frames
+keep coming later for ten seconds, it rises once to cover them, and the
+sound follows. Sound that keeps arriving too late for it raises it
+once in the same way. A stall (a loading screen, a busy PC, a network hiccup)
+does not move it; those frames are shown late or skipped. A raised target
+comes back down after a minute of frames on time, or after up to eight
+minutes if it came down recently, never below the first pick. It moves at
+most three times at first and once per 20 minutes after that.
 For example, if **Timing** shows **31 ms latency** and **50 ms playback
 delay**, the typical frame is already decoded 31 ms after capture.
 That leaves about **19 ms** for the receiver to absorb uneven arrivals

@@ -271,6 +271,17 @@ fn followed_delay(track: &Sink) -> Option<u64> {
     track.delay().map(|_| 0)
 }
 
+/// The picture source an audio track follows, while it plays no sound of
+/// its own: the track's sound must meet its delay.
+fn silent_picture(track: &Sink) -> Option<Arc<Sink>> {
+    let sinks = lock(&SINKS);
+    let key = lock(&track.published).0.clone();
+    sinks
+        .iter()
+        .find(|s| s.video && s.silent.load(Ordering::Relaxed) && lock(&s.published).0 == key)
+        .cloned()
+}
+
 /// Where the pacer hands frames: this OBS source.
 struct SourceOutput {
     source: SourceRef,
@@ -304,6 +315,10 @@ struct Sink {
     video: bool,
     /// "Show frames immediately": no delay.
     immediate: AtomicBool,
+    /// A picture source that plays no sound of its own ("None (video
+    /// only)"): the sound of the sender's audio-track sources, which follow
+    /// its delay, counts toward it instead.
+    silent: AtomicBool,
     /// The connected sender may send video; one that sends none (an audio
     /// filter) plays at once, with nothing to wait for.
     sends_video: AtomicBool,
@@ -434,6 +449,7 @@ impl Sink {
             source,
             video,
             immediate: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             sends_video: AtomicBool::new(true),
             published: Mutex::default(),
             timing: Mutex::new(Timing::default()),
@@ -470,7 +486,8 @@ impl Sink {
         lock(&self.timing).delay()
     }
 
-    /// Video-only base delay before any A/V sync raise.
+    /// The delay picked for picture and sound (raised since while frames
+    /// kept arriving late), before any A/V sync raise.
     fn base_delay(&self) -> Option<u64> {
         lock(&self.timing).base_delay()
     }
@@ -482,14 +499,20 @@ impl Sink {
     /// picture source picks again).
     fn timed(&self, step: impl FnOnce(&mut Timing, Basis, u64) -> Option<u64>) -> Option<u64> {
         let basis = self.basis();
-        let (changed, delay, base) = {
+        let (changed, picked, delay, base, picked_from, raises, lowers, for_sound) = {
             let mut timing = lock(&self.timing);
             let before = timing.delay();
+            let moves = (timing.raises(), timing.lowers(), timing.sound_raises());
             let delay = step(&mut timing, basis, render_interval());
             (
                 delay.is_some() && delay != before,
+                before.is_none(),
                 delay,
                 timing.base_delay(),
+                timing.picked_from(),
+                (timing.raises() != moves.0).then_some(timing.raises()),
+                (timing.lowers() != moves.1).then_some(timing.lowers()),
+                timing.sound_raises() != moves.2,
             )
         };
         if changed && let Some(delay) = delay {
@@ -497,7 +520,36 @@ impl Sink {
                 lock(&self.published).1 = Some(delay);
                 self.sync.delay_picked(delay);
             }
-            if base.is_some_and(|b| b > 0 && delay > b) {
+            let ms = |ns: u64| ns / 1_000_000;
+            if let Some(raises) = raises {
+                let cause = if for_sound { "sound" } else { "frames" };
+                obs::log!(
+                    Level::Info,
+                    "'{}' plays {} ms after capture ({cause} kept arriving too late; raise {raises})",
+                    self.source.name(),
+                    ms(delay)
+                );
+            } else if let Some(lowers) = lowers {
+                obs::log!(
+                    Level::Info,
+                    "'{}' plays {} ms after capture (frames on time again; lowered {lowers})",
+                    self.source.name(),
+                    ms(delay)
+                );
+            } else if picked
+                && base == Some(delay)
+                && let Some((picture, sound)) = picked_from
+                && sound > 0
+            {
+                obs::log!(
+                    Level::Info,
+                    "'{}' plays {} ms after capture (picture needs {} ms, sound {} ms)",
+                    self.source.name(),
+                    ms(delay),
+                    ms(picture),
+                    ms(sound)
+                );
+            } else if base.is_some_and(|b| b > 0 && delay > b) {
                 obs::log!(
                     Level::Info,
                     "'{}' plays {} ms after capture (synced to audio delay; base video delay {} ms)",
@@ -593,6 +645,20 @@ impl FrameSink for Sink {
         let now = obs::os_gettime_ns();
         let sender_audio = *lock(&self.sender_audio);
         let clock = self.mixer.clock(now);
+        // A sender that reports its audio timing is new enough for the
+        // delay to cover its sound as well as its picture. Audio buffering
+        // in the sender's OBS is left to the A/V re-sync, which caps what
+        // the picture waits for it. An audio track's sound counts toward
+        // the delay of the picture source it follows, when that plays none.
+        let covered = sender_audio.is_some_and(|t| t.buffering_us < 20_000);
+        let picture = match (covered, self.video) {
+            (true, false) => silent_picture(self),
+            _ => None,
+        };
+        if covered {
+            let timing = picture.as_ref().map_or(&self.timing, |p| &p.timing);
+            lock(timing).audio_arrived(now, audio.timestamp_ns, clock.lag);
+        }
         if let Some(delay) =
             self.timed(|timing, basis, interval| timing.audio(now, basis, interval))
         {
@@ -615,6 +681,17 @@ impl FrameSink for Sink {
                 _ => 0,
             };
             self.timed(|timing, basis, _| timing.sync_audio(now, basis, confirmed_needed));
+            // Sound that keeps arriving too late for the delay raises it.
+            if covered {
+                let lead = |timing: &mut Timing, basis, _| {
+                    timing.audio_lead(now, basis, adaptive);
+                    timing.delay()
+                };
+                match &picture {
+                    Some(picture) => picture.timed(lead),
+                    None => self.timed(lead),
+                };
+            }
         }
     }
 
@@ -777,6 +854,9 @@ impl<K: Kind> Receiver<K> {
                 Duration::ZERO
             },
         };
+        self.sink
+            .silent
+            .store(choice.audio == AudioWanted::None, Ordering::Relaxed);
         let pairing = engine::PairingCode::parse(&choice.pairing);
         let invalid_code = !choice.pairing.is_empty() && pairing.is_none();
         let target = match (&choice.stream, &choice.manual) {

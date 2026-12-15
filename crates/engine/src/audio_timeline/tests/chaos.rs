@@ -207,3 +207,145 @@ fn jitter_near_the_deadline_does_not_restart_dropouts() {
         }
     }
 }
+
+/// Like [`Stream::run`], but the delay comes from a picture source's
+/// [`Timing`](crate::pacer::Timing), as in the plugin: frames 12 ms late at
+/// 60 fps, the sound sampled while it settles and the audio lead reported
+/// after each packet. Returns the silent windows (ms in) and the timing.
+fn run_timed(
+    phase: u64,
+    seconds: u64,
+    mut age: impl FnMut(u64) -> u64,
+) -> (Vec<u64>, crate::pacer::Timing) {
+    use crate::pacer::{Basis, Timing};
+    const T: u64 = 16_666_667;
+    const FRAMES: u32 = 1024;
+    let ns = |samples: u64| samples * 1_000_000_000 / u64::from(RATE);
+    let window = ns(1024);
+    let mut end = START - window + phase * window / 10;
+    let mut now = START;
+    let mut mixer = Mixer::default();
+    let mut playout = Playout::default();
+    let mut timing = Timing::default();
+    let mut silent = Vec::new();
+    let mut frame = 0u64;
+    for i in 0..seconds * u64::from(RATE) / u64::from(FRAMES) {
+        let t = ns(i * u64::from(FRAMES));
+        let capture = START + t;
+        now = now.max(capture + age(t / MS) * MS);
+        while START + frame * T + 12 * MS <= now {
+            let at = START + frame * T;
+            timing.video(at + 12 * MS, at, Basis::Picture, T);
+            frame += 1;
+        }
+        while end + window <= now {
+            let before = mixer.queue.len();
+            mixer.mix(end, end + window);
+            if mixer.queue.len() == before && end >= START {
+                silent.push((end - START) / MS);
+            }
+            end += window;
+        }
+        // OBS mixes right at now, as in `Stream`.
+        timing.audio_arrived(now, capture, 0);
+        let Some(delay) = timing.audio(now, Basis::Picture, T) else {
+            continue;
+        };
+        let clock = mix_clock(now, 0, now - end);
+        if let Some((stamp, step)) = playout.schedule(capture, FRAMES, RATE, delay, clock) {
+            assert!(stamp >= capture + delay);
+            let out = FRAMES.saturating_add_signed(step);
+            mixer.output(stamp, std::iter::repeat_n(stamp as f64, out as usize));
+        }
+        timing.audio_lead(now, Basis::Picture, playout.adaptive_delay());
+    }
+    assert_eq!(mixer.placed_late, 0, "phase {phase}: OBS added buffering");
+    (silent, timing)
+}
+
+/// Sound 24-26 ms late while the connection settles, then jumpier (Wi-Fi,
+/// a busy switch): one packet in four `extra` ms later than usual, for
+/// 1.5 s every 10 s.
+fn jumpier_after_settle(extra: u64) -> impl FnMut(u64) -> u64 {
+    let mut i = 0u64;
+    move |t_ms| {
+        let jitter = (i * 37) % 3;
+        let late = if t_ms >= 2000 && t_ms % 10_000 < 1_500 && i % 4 == 1 {
+            24 + jitter + extra
+        } else {
+            24 + jitter
+        };
+        i += 1;
+        late
+    }
+}
+
+/// The delay picked covers the sound with room for jitter over its fastest
+/// packet: sound that gets 10 ms jumpier after settle plays through, where
+/// the latest packet sampled and 5 ms over it (31 ms) left 34 windows a
+/// minute silent at 2 of 10 mixer phases. 1.8.8, picking 45 ms from the
+/// picture alone with OBS's raw output, lost none.
+#[test]
+fn sound_jumpier_after_settle_drops_out_no_more_than_1_8_8() {
+    use crate::pacer::{Basis, Timing};
+    const T: u64 = 16_666_667;
+    // What the receiver picks: frames 12 ms late (Faster Frame Capture),
+    // sound as above, OBS mixing right at now (lag 0, as in `Stream`).
+    let mut age = jumpier_after_settle(10);
+    let mut timing = Timing::default();
+    let packet = 1024 * 1_000_000_000 / u64::from(RATE);
+    let (mut f, mut p) = (0u64, 0u64);
+    while timing.delay().is_none() {
+        let (vt, at) = (f * T, p * packet);
+        if vt <= at {
+            timing.video(START + vt + 12 * MS, START + vt, Basis::Picture, T);
+            f += 1;
+        } else {
+            let now = START + at + age(at / MS) * MS;
+            timing.audio_arrived(now, START + at, 0);
+            timing.audio(now, Basis::Picture, T);
+            p += 1;
+        }
+    }
+    let joint = timing.delay().unwrap() / MS;
+    assert_eq!(joint, 39);
+    // The two clocks drift, so over a session the mix passes every phase.
+    let mut total = [0usize; 2];
+    for phase in 0..10 {
+        for (k, delay_ms) in [joint, 45].into_iter().enumerate() {
+            let stream = Stream {
+                frames: 1024,
+                delay_ms,
+                phase,
+            };
+            let silent = stream.run(60, jumpier_after_settle(10)).silent;
+            total[k] += silent.iter().filter(|&&t| t >= 2000).count();
+        }
+    }
+    assert_eq!(total, [0, 0], "{joint} ms against 1.8.8's 45 ms");
+    // And through the receiver's own timing, nothing moves.
+    for phase in 0..10 {
+        let (silent, timing) = run_timed(phase, 60, jumpier_after_settle(10));
+        assert!(
+            silent.iter().all(|&t| t < 2000),
+            "phase {phase}: {silent:?}"
+        );
+        assert_eq!(timing.raises(), 0);
+    }
+}
+
+/// Sound that gets jumpier after settle than the room it was given (one
+/// packet in four 20 ms later, for 1.5 s every 10 s): the audio lead steps
+/// in at the first burst and again at the second, and the delay then rises
+/// to cover it, once. Later bursts play through.
+#[test]
+fn sound_that_keeps_arriving_too_late_raises_the_delay_once() {
+    for phase in 0..10 {
+        let (silent, timing) = run_timed(phase, 120, jumpier_after_settle(20));
+        let late: Vec<_> = silent.iter().filter(|&&t| t >= 21_500).collect();
+        assert!(late.is_empty(), "phase {phase}: {silent:?}");
+        assert!(timing.sound_raises() <= 1, "phase {phase}");
+        assert_eq!(timing.raises(), timing.sound_raises(), "phase {phase}");
+        assert_eq!(timing.lowers(), 0, "phase {phase}");
+    }
+}

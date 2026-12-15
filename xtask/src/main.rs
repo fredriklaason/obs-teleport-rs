@@ -4818,7 +4818,7 @@ unsafe fn run_smoke(
             (api.source_release)(mic);
         }
         let ms = |ns: i64| ns as f64 / 1e6;
-        if picked <= 0 || picked % 5_000_000 != 0 {
+        if picked <= 0 || picked % 1_000_000 != 0 {
             return Err(format!(
                 "{NAME}: the microphone's offset gained {} ms, not a delay",
                 ms(picked)
