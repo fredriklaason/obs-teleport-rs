@@ -108,6 +108,14 @@ fn module() -> MutexGuard<'static, Module> {
 const ADVANCED: &std::ffi::CStr = c"advanced";
 const ADVANCED_GROUP: &std::ffi::CStr = c"advanced-settings";
 
+fn version_header<S: 'static>(props: &mut obs::Properties<S>) {
+    props.add_info(
+        c"plugin-version",
+        &format!("Teleport RS v{VERSION}"),
+        obs::InfoKind::Normal,
+    );
+}
+
 /// The same disclosure and saved preference in every properties view.
 fn advanced_group<S: 'static>(
     props: &mut obs::Properties<S>,

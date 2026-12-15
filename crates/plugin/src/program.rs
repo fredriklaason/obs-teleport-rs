@@ -705,6 +705,7 @@ impl SettingsSource for SettingsDialog {
 
     fn properties(&self, props: &mut Properties<Self>) {
         props.defer_update();
+        crate::version_header(props);
         props
             .add_bool(ENABLED, "Send this OBS's output")
             .long_description(
