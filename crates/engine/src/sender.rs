@@ -33,7 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender as Tx, TrySendError, bounded};
-use media::jpeg::{TILE_WIDTH, TileMask};
+use media::jpeg::{TILE_WIDTH, TileMask, Tolerance};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::{Announce, Auth};
 use proto::pairing::PairingCode;
@@ -102,6 +102,9 @@ pub struct SenderConfig {
     pub has_video: bool,
     /// OBS mixes to send: bit n is track n + 1. Zero sends no audio.
     pub audio_tracks: u8,
+    /// How far a tile of a frame in tiles may stay from what receivers
+    /// hold and still be skipped (docs/DESIGN.md §6).
+    pub tile_tolerance: Tolerance,
 }
 
 /// A sender. Dropping it disconnects every receiver and joins every thread.
@@ -147,6 +150,9 @@ struct Shared {
     holding: AtomicBool,
     /// Encode time, exponentially averaged over about 16 frames, in µs.
     encode_us: AtomicU64,
+    /// Tiles of frames sent in tiles: all, coded, and skipped although they
+    /// differ (within the tile tolerance), for the log.
+    tile_counts: [AtomicU64; 3],
     /// The JPEG quality of the latest frame.
     quality: AtomicU8,
     /// Time between frames, averaged over about 8, in ns; 0 before two.
@@ -249,6 +255,7 @@ impl Sender {
             frames_allocated: AtomicUsize::new(0),
             holding: AtomicBool::new(false),
             encode_us: AtomicU64::new(0),
+            tile_counts: Default::default(),
             quality: AtomicU8::new(config_quality),
             frame_interval_ns: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -681,6 +688,14 @@ impl Shared {
         }
     }
 
+    /// [`Self::tile_counts`] as they stand: all, coded, skipped within the
+    /// tolerance.
+    fn tile_counts(&self) -> [u64; 3] {
+        self.tile_counts
+            .each_ref()
+            .map(|n| n.load(Ordering::Relaxed))
+    }
+
     /// Which kinds of video receivers there are.
     fn audience(&self) -> Audience {
         let conns = read_lock(&self.conns);
@@ -819,6 +834,22 @@ fn parts_link_bps<'a>(conns: impl IntoIterator<Item = &'a Conn>, now: u64) -> Op
     fastest
 }
 
+/// For the log: the share of tiles coded between tile counts `before` and
+/// `now` ([`Shared::tile_counts`]) and, with a tolerance, of those skipped
+/// within it. Empty if no frame went in tiles.
+fn tiles_text(now: [u64; 3], before: [u64; 3], tolerance: Tolerance) -> String {
+    let [tiles, coded, close] = [0, 1, 2].map(|i| now[i].wrapping_sub(before[i]));
+    if tiles == 0 {
+        return String::new();
+    }
+    let share = |n: u64| n as f64 * 100.0 / tiles as f64;
+    let mut text = format!(", {:.0}% of tiles coded", share(coded));
+    if tolerance != Tolerance::EXACT {
+        text += &format!(" ({:.0}% skipped as flicker)", share(close));
+    }
+    text
+}
+
 /// Whether a receiver takes JPEG frames in parts: the one capability check.
 fn takes_parts(hello: &Hello) -> bool {
     hello.codecs.contains(&Codec::JpegStrips)
@@ -852,10 +883,8 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     // Since when quality is below the ceiling, and the lowest it went.
     let mut lowered: Option<(u64, u8)> = None;
     let mut previous_timestamp: Option<u64> = None;
-    // The last frame sent in tiles, which the next is compared with, and
-    // the quality, format and size it was coded with.
+    // The last frame sent in tiles, which the next is compared with.
     let mut previous: Option<OwnedFrame> = None;
-    let mut tiles_settings = None;
     let mut changed = TileMask::new();
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(1)) {
@@ -867,7 +896,8 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                     shared.holding.store(false, Ordering::Relaxed);
                     shared.recycle(old);
                 }
-                tiles_settings = None;
+                // The next frame in tiles starts afresh.
+                encoder.reset_tiles();
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -926,8 +956,6 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                 encoder.set_link_rate(shared.parts_link_bps(clock::now()));
                 let encoded = if let Some(grid) = grid {
                     let resend = shared.tiles_begin(grid.tiles());
-                    let settings = (quality, frame.format(), frame.width(), frame.height());
-                    let fresh = tiles_settings.replace(settings) != Some(settings);
                     tiled = Some(false);
                     let legacy = audience.strips || whole;
                     let previous_frame = previous.as_ref().and_then(OwnedFrame::as_frame_ref);
@@ -936,6 +964,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                         quality,
                         TILE_WIDTH,
                         previous_frame.as_ref(),
+                        &shared.config.tile_tolerance,
                         Some(&resend),
                         &mut changed,
                         legacy.then_some(&mut jpeg),
@@ -951,15 +980,15 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                             }
                         },
                     );
-                    if fresh {
-                        // Tiles a receiver that missed this frame holds
-                        // were coded with other settings.
-                        changed.fill(grid.tiles(), true);
-                    }
                     if let Some(coded) = tiled.as_mut() {
                         *coded = result.is_ok();
                     }
-                    result
+                    result.map(|counts| {
+                        let [tiles, coded, close] = &shared.tile_counts;
+                        tiles.fetch_add(counts.tiles as u64, Ordering::Relaxed);
+                        coded.fetch_add(counts.coded as u64, Ordering::Relaxed);
+                        close.fetch_add(counts.close as u64, Ordering::Relaxed);
+                    })
                 } else if in_parts {
                     sent_parts_to_tiles = audience.tiles;
                     let mut send = |part: media::jpeg::Part<'_>| {
@@ -1028,7 +1057,7 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
         match tiled {
             Some(coded) => {
                 shared.tiles_end(&changed, coded);
-                // The next frame in tiles is coded against this one.
+                // The next frame in tiles is compared with this one.
                 match previous.replace(job.frame) {
                     Some(old) => shared.recycle(old),
                     None => shared.holding.store(true, Ordering::Relaxed),
@@ -1043,7 +1072,8 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
                     shared.holding.store(false, Ordering::Relaxed);
                     shared.recycle(old);
                 }
-                tiles_settings = None;
+                // The next frame in tiles starts afresh.
+                encoder.reset_tiles();
             }
         }
         if let Some((bytes, in_parts)) = whole {
@@ -1900,6 +1930,7 @@ impl Conn {
         // largest queue reported since.
         let mut last_log = last_stats;
         let mut logged = (0, 0, 0);
+        let mut logged_tiles = shared.tile_counts();
         let mut peak_queue_ms = 0;
         // JPEG quality sampled each stats interval: lowest, sum, samples.
         let mut quality = (u8::MAX, 0u64, 0u64);
@@ -1944,6 +1975,11 @@ impl Conn {
                         );
                     }
                     quality = (u8::MAX, 0, 0);
+                    let tiles = shared.tile_counts();
+                    if self.video && self.tiles {
+                        link += &tiles_text(tiles, logged_tiles, shared.config.tile_tolerance);
+                    }
+                    logged_tiles = tiles;
                     if let Some(tcp) = lock(&self.tcp)
                         .minute(self.tcp_reading())
                         .and_then(|t| t.sender_text())
@@ -2203,11 +2239,28 @@ mod tests {
 
     use super::{
         AudioLagTracker, Conn, Item, Kind, LINK_RATE_FRESH_NS, Load, governor, link_text, lock,
-        pack_audio_timing, parts_link_bps, unpack_audio_timing,
+        pack_audio_timing, parts_link_bps, tiles_text, unpack_audio_timing,
     };
+    use media::jpeg::Tolerance;
 
     const INTERVAL: u64 = 16_666_667;
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn the_log_gives_the_share_of_tiles_coded_since_the_last_line() {
+        let before = [1_000, 400, 100];
+        let now = [1_000 + 2_000, 400 + 500, 100 + 1_000];
+        assert_eq!(
+            tiles_text(now, before, Tolerance::EXACT),
+            ", 25% of tiles coded"
+        );
+        assert_eq!(
+            tiles_text(now, before, Tolerance::NOISE),
+            ", 25% of tiles coded (50% skipped as flicker)"
+        );
+        // No frame in tiles since: nothing to say.
+        assert_eq!(tiles_text(before, before, Tolerance::NOISE), "");
+    }
 
     fn video_conn() -> Conn {
         Conn::new(

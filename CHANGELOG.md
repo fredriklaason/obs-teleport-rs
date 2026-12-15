@@ -15,6 +15,8 @@ the commit message. -->
   1080p and 10 % at 1440p and 4K over gigabit.
 - Unchanged parts of the picture are no longer resent: a desktop clip fell
   from 308 to 76 Mbit/s (scenes moving everywhere don't shrink). Update both PCs.
+- New **Skip still areas that only flicker (experimental)**, off by default: a MOBA
+  clip fell from 247 to 108 Mbit/s; slowly moving soft gradients may trail by a level.
 
 ## 1.8.8 (2026-12-14)
 

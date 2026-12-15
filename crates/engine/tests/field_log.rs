@@ -55,6 +55,7 @@ fn print_a_minute_of_field_log() {
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 0,
+            tile_tolerance: Default::default(),
         },
         &discovery,
         |_| {},

@@ -162,6 +162,7 @@ fn measure(
             adaptive_quality: false,
             has_video: true,
             audio_tracks: 1,
+            tile_tolerance: Default::default(),
         },
         discovery,
         |_| {},

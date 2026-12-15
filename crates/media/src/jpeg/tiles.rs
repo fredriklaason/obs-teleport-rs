@@ -2,10 +2,18 @@
 //!
 //! A frame in tiles is cut into the same strips as a frame in parts
 //! ([`Encoder::encode_parts`]), and each strip into tiles a whole number of
-//! MCUs wide. Only the tiles that differ from the previous frame (or that the
-//! caller asks to resend) are coded; each maximal run of such tiles in a strip
+//! MCUs wide. Only the tiles that changed (or that the caller asks to
+//! resend) are coded; each maximal run of such tiles in a strip
 //! is coded as a JPEG of its own, the run's width and the strip's height, with
 //! the frame's settings. Unchanged tiles are not coded or sent.
+//!
+//! Whether a tile changed is judged against the source the receiver's copy
+//! of it is a picture of: the previous frame for a tile coded (or
+//! bit-identical) since, else the encoder's held copy of what it was last
+//! coded from. With a [`Tolerance`] other than [`Tolerance::EXACT`], a tile whose
+//! samples all stay within it of that source is skipped too, and coded
+//! again from the current frame when it drifts out of it or its turn to be
+//! refreshed comes. The receiver cannot tell the difference.
 //!
 //! The receiver ([`TileDecoder`]) keeps a reference picture per connection.
 //! Every strip of every frame is applied to it in order: coded runs are
@@ -120,6 +128,74 @@ impl TileGrid {
     }
 }
 
+/// How far a tile may stay from the source the receiver's copy of it was
+/// coded from and still be skipped.
+///
+/// A tile is coded again when any sample differs by more than `max`, or the
+/// mean difference over any 8×8 block of a plane's samples (each channel of
+/// an interleaved plane on its own) exceeds `block_mean`/16: noise of a
+/// level or so is skipped, but a fade, a slow gradient or a faint change
+/// over an area is caught once it is worth a fraction of a level. A tile
+/// skipped while it differs is coded again at its turn in a cycle of
+/// `refresh` frames (each tile its own frame of the cycle, so refreshes
+/// never bunch), so nothing stays off for longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tolerance {
+    /// Largest difference of any sample; 0 skips bit-identical tiles only.
+    pub max: u8,
+    /// Largest |mean difference| over an 8×8 block, in 1/16 of a level.
+    pub block_mean: u16,
+    /// Cycle, in frames, in which a tile skipped with a difference is coded
+    /// again; 0 never.
+    pub refresh: u32,
+}
+
+impl Tolerance {
+    /// Skip only tiles that are bit-identical to what the receiver holds.
+    pub const EXACT: Tolerance = Tolerance {
+        max: 0,
+        block_mean: 0,
+        refresh: 0,
+    };
+
+    /// Skip tiles that differ only by capture noise.
+    pub const NOISE: Tolerance = Tolerance {
+        max: 2,
+        block_mean: 8,
+        refresh: 120,
+    };
+
+    /// Whether tile `index` is due for a refresh in frame `frame`.
+    fn refresh_due(&self, index: usize, frame: u64) -> bool {
+        if self.refresh == 0 {
+            return false;
+        }
+        let n = u64::from(self.refresh);
+        // Spread tiles over the cycle in a scattered order, so neighbours
+        // refresh in different frames.
+        let phase = ((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % n;
+        (frame + phase).is_multiple_of(n)
+    }
+}
+
+impl Default for Tolerance {
+    fn default() -> Tolerance {
+        Tolerance::EXACT
+    }
+}
+
+/// What [`Encoder::encode_tiles`] did with a frame's tiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TileCounts {
+    pub tiles: usize,
+    /// Tiles coded.
+    pub coded: usize,
+    /// Tiles skipped although they differ, within the tolerance.
+    pub close: usize,
+    /// Tiles coded only because their refresh was due.
+    pub refreshed: usize,
+}
+
 /// One flag per tile of a frame, strip by strip.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TileMask(Vec<bool>);
@@ -197,6 +273,10 @@ pub(super) struct EncoderTiles {
     header: Vec<u8>,
     /// Part being assembled.
     part: Vec<u8>,
+    /// Whether the lanes' held copies are what the last frame coded.
+    held: bool,
+    /// Frames coded in tiles, for the refresh cycle.
+    frame: u64,
 }
 
 /// One strip's tile work, in its lane.
@@ -208,6 +288,18 @@ pub(super) struct LaneTiles {
     body: Vec<u8>,
     /// Header from this strip's first run (frame size patched in), if any.
     header: Vec<u8>,
+    /// Per plane, the strip's rows, of which a tile's columns hold what its
+    /// receiver copy was coded from while `own` says so (it was skipped
+    /// while it differed from the frame then); other tiles' receiver copies
+    /// are of the previous frame.
+    held: [Vec<u8>; MAX_PLANES],
+    own: Vec<bool>,
+    /// Tiles skipped within the tolerance this frame.
+    close: Vec<bool>,
+    /// Per sample of a tile's row, differences summed over a band of rows
+    /// while comparing.
+    sums: Vec<i16>,
+    counts: TileCounts,
 }
 
 /// Bytes per pixel of a packed source.
@@ -331,6 +423,170 @@ fn region_differs(
         })
 }
 
+/// How a tile compares with the source the receivers' copy of it is a
+/// picture of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Likeness {
+    Same,
+    /// Different, within the tolerance.
+    Close,
+    Far,
+}
+
+/// Channels interleaved in `plane` of `format`, each judged on its own.
+fn channels(format: PixelFormat, plane: usize) -> usize {
+    match (format, plane) {
+        (PixelFormat::Nv12, 1) => 2,
+        (PixelFormat::Yuy2 | PixelFormat::Uyvy | PixelFormat::Yvyu | PixelFormat::BgrxJfif, _) => 4,
+        _ => 1,
+    }
+}
+
+/// Plane rows `r0..r1` and byte columns `bx0..bx1` of strip `strip` and
+/// pixel columns `xs`.
+type Span = ((usize, usize), (usize, usize));
+
+fn strip_span(frame: &FrameRef<'_>, plane: usize, xs: (usize, usize), strip: Strip) -> Span {
+    plane_span(
+        frame.format(),
+        (frame.width() as usize, frame.height() as usize),
+        plane,
+        xs,
+        (strip.y, strip.y + strip.rows),
+    )
+}
+
+/// Compares columns `xs` of strip `strip` of `frame` with `reference`.
+fn likeness(
+    frame: &FrameRef<'_>,
+    reference: Against<'_>,
+    xs: (usize, usize),
+    strip: Strip,
+    tolerance: &Tolerance,
+    sums: &mut Vec<i16>,
+) -> Likeness {
+    let mut likeness = Likeness::Same;
+    for (p, plane) in frame.planes().iter().enumerate() {
+        let ((bx0, bx1), (r0, r1)) = strip_span(frame, p, xs, strip);
+        // The reference plane's bytes, row pitch and first row.
+        let (theirs, pitch, origin) = match reference {
+            Against::Held(held) => {
+                let ((_, _), (h0, _)) = strip_span(frame, p, (0, frame.width() as usize), strip);
+                let stride = crate::format::row_bytes(frame.format(), frame.width(), p);
+                (&held[p][..], stride, h0)
+            }
+            Against::Frame(previous) => {
+                let plane = &previous.planes()[p];
+                (plane.data, plane.linesize, 0)
+            }
+        };
+        let len = bx1 - bx0;
+        let row = |r: usize| {
+            (
+                &plane.data[r * plane.linesize + bx0..][..len],
+                &theirs[(r - origin) * pitch + bx0..][..len],
+            )
+        };
+        let rows = (r0..r1).map(row);
+        let found = match channels(frame.format(), p) {
+            1 => plane_likeness::<1>(rows, tolerance, sums),
+            2 => plane_likeness::<2>(rows, tolerance, sums),
+            _ => plane_likeness::<4>(rows, tolerance, sums),
+        };
+        match found {
+            Likeness::Far => return Likeness::Far,
+            Likeness::Close => likeness = Likeness::Close,
+            Likeness::Same => {}
+        }
+    }
+    likeness
+}
+
+/// What a tile is compared with: the previous frame (which the receiver's
+/// copy of the tile was coded from, or is bit-identical to), or the strip's
+/// held copy for a tile skipped while it differed.
+#[derive(Clone, Copy)]
+enum Against<'a> {
+    Frame(&'a FrameRef<'a>),
+    Held(&'a [Vec<u8>; MAX_PLANES]),
+}
+
+/// [`likeness`] for one plane of `C` interleaved channels, row pairs
+/// (current, reference) from the top. Differences are summed per sample
+/// over each band of 8 rows (so the work vectorizes), then per block.
+fn plane_likeness<'a, const C: usize>(
+    mut rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    tolerance: &Tolerance,
+    sums: &mut Vec<i16>,
+) -> Likeness {
+    // A block is 8 rows of 8 samples of each channel.
+    let block = 8 * C;
+    let mut likeness = Likeness::Same;
+    loop {
+        let mut band: i32 = 0;
+        let mut differs = false;
+        for (now, theirs) in rows.by_ref().take(8) {
+            band += 1;
+            if now == theirs {
+                continue;
+            }
+            if !differs {
+                differs = true;
+                sums.clear();
+                sums.resize(now.len(), 0);
+            }
+            let mut worst = 0u16;
+            for (sum, (a, b)) in sums.iter_mut().zip(now.iter().zip(theirs)) {
+                let d = i16::from(*a) - i16::from(*b);
+                *sum += d;
+                worst = worst.max(d.unsigned_abs());
+            }
+            if worst > u16::from(tolerance.max) {
+                return Likeness::Far;
+            }
+        }
+        if band == 0 {
+            return likeness;
+        }
+        if differs {
+            likeness = Likeness::Close;
+            // Every block but a frame's last few rows holds 8 × 8 samples
+            // of each channel (tiles are whole MCUs wide).
+            let limit = i32::from(tolerance.block_mean) * band * 8;
+            for chunk in sums.chunks(block) {
+                for c in 0..C {
+                    let total: i32 = chunk.iter().skip(c).step_by(C).map(|&v| i32::from(v)).sum();
+                    if total.abs() * 16 > limit {
+                        return Likeness::Far;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies columns `xs` of strip `strip` of `frame` into `held` (all of
+/// the strip's rows when `xs` spans the frame).
+fn hold(frame: &FrameRef<'_>, held: &mut [Vec<u8>; MAX_PLANES], xs: (usize, usize), strip: Strip) {
+    // Only ever called with tiles of `frame`'s own grid, so a size change
+    // reallocates before any tile is read back.
+    for (p, plane) in frame.planes().iter().enumerate() {
+        let ((bx0, bx1), (r0, r1)) = strip_span(frame, p, xs, strip);
+        let stride = crate::format::row_bytes(frame.format(), frame.width(), p);
+        let ((_, _), (h0, h1)) = strip_span(frame, p, (0, frame.width() as usize), strip);
+        let held = &mut held[p];
+        if held.len() != (h1 - h0) * stride {
+            held.clear();
+            held.resize((h1 - h0) * stride, 0);
+        }
+        for r in r0..r1 {
+            let at = r * plane.linesize;
+            let held_at = (r - h0) * stride;
+            held[held_at + bx0..held_at + bx1].copy_from_slice(&plane.data[at + bx0..at + bx1]);
+        }
+    }
+}
+
 fn push_u16(out: &mut Vec<u8>, v: usize) {
     out.extend_from_slice(&(v as u16).to_le_bytes());
 }
@@ -362,12 +618,16 @@ impl Encoder {
 
     /// Codes `frame` in tiles (see the [module](self) docs) and calls `emit`
     /// with each strip's part in order as soon as it and those above it are
-    /// coded. Tiles that differ from `previous`, or that `resend` sets, are
-    /// coded; every tile is when `previous` is None, when the quality, format,
-    /// size or grid changed since the last frame in tiles, or when `legacy`
-    /// is given. `legacy` then receives the whole frame as a standard JPEG,
-    /// part by part, each also handed to `emit`. `changed` receives which
-    /// tiles differ from `previous` (every tile without one).
+    /// coded. Tiles beyond `tolerance` of what was last coded for them, due
+    /// for a refresh, or that `resend` sets, are coded. `previous` must be
+    /// the frame given to the last call; every tile is coded without it, on
+    /// the first frame, after [`reset_tiles`](Self::reset_tiles) or a failed
+    /// frame, when the quality, format, size or grid changed since the last
+    /// frame in tiles, or when `legacy` is given. `legacy` then receives the
+    /// whole frame as a standard JPEG, part by part, each also handed to
+    /// `emit`. `changed` receives which tiles now hold a picture different
+    /// from before (every tile when every tile is coded): a receiver that
+    /// missed this frame lacks those.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_tiles(
         &mut self,
@@ -375,11 +635,17 @@ impl Encoder {
         quality: u8,
         tile_width: usize,
         previous: Option<&FrameRef<'_>>,
+        tolerance: &Tolerance,
         resend: Option<&TileMask>,
         changed: &mut TileMask,
         mut legacy: Option<&mut Vec<u8>>,
         emit: &mut dyn FnMut(TileEmit<'_>),
-    ) -> Result<(), Error> {
+    ) -> Result<TileCounts, Error> {
+        // Until this frame is fully coded, the held copies may be part this
+        // frame and part the last, and `previous` is not what the receivers
+        // hold: a frame that fails, even before it starts, is never
+        // compared with.
+        let held = std::mem::take(&mut self.tiles.held);
         let grid = Encoder::tile_grid(frame, tile_width).ok_or(Error::UnsupportedCoding)?;
         let Encoder {
             lanes,
@@ -401,8 +667,12 @@ impl Encoder {
                 && p.width() == frame.width()
                 && p.height() == frame.height()
         });
-        let all = previous.is_none() || legacy.is_some() || tiles.key != Some(key);
+        let compare = held && tiles.key == Some(key) && previous.is_some();
+        let previous = previous.filter(|_| compare);
+        let all = !compare || legacy.is_some();
         tiles.key = Some(key);
+        tiles.frame = tiles.frame.wrapping_add(1);
+        let turn = tiles.frame;
         add_lanes(lanes, grid.strips)?;
         let lanes = &lanes[..grid.strips];
         let interval =
@@ -410,15 +680,24 @@ impl Encoder {
         let work = |k: usize| {
             let mut lane = lock(&lanes[k]);
             let started = Instant::now();
-            let result = code_strip(
-                &source, &mut lane, &grid, k, quality, frame, previous, resend, all,
-            );
+            let job = StripJob {
+                grid: &grid,
+                k,
+                quality,
+                tolerance,
+                resend,
+                previous,
+                all,
+                turn,
+            };
+            let result = code_strip(&source, &mut lane, frame, &job);
             lane.took = started.elapsed();
             lane.result = result;
         };
         changed.fill(grid.tiles(), true);
         let mut failure = None;
         let mut bytes = 0;
+        let mut counts = TileCounts::default();
         if let Some(out) = legacy.as_deref_mut() {
             out.clear();
         }
@@ -432,6 +711,11 @@ impl Encoder {
                 return;
             }
             let lane = &mut *lane;
+            let strip = lane.tile.counts;
+            counts.tiles += strip.tiles;
+            counts.coded += strip.coded;
+            counts.close += strip.close;
+            counts.refreshed += strip.refreshed;
             for (c, &bit) in lane.tile.changed.iter().enumerate() {
                 changed.0[k * grid.cols + c] = bit;
             }
@@ -494,25 +778,57 @@ impl Encoder {
         }
         let took = lanes.iter().map(|lane| lock(lane).took).sum();
         pace.coded = Some((took, bytes));
-        Ok(())
+        tiles.held = true;
+        Ok(counts)
+    }
+
+    /// Forgets what was coded in tiles, and frees the held copies: the next
+    /// frame in tiles codes every tile.
+    pub fn reset_tiles(&mut self) {
+        self.tiles.held = false;
+        self.tiles.frame = 0;
+        for lane in &self.lanes {
+            let tile = &mut lock(lane).tile;
+            if tile.held.iter().any(|plane| plane.capacity() > 0) {
+                tile.held = Default::default();
+            }
+        }
     }
 }
 
-/// Codes strip `k` of a frame in tiles into its lane: which tiles changed,
-/// and the strip's part body. With `all`, every tile, as one run per strip
-/// whose JPEG is the strip's standard one.
-#[allow(clippy::too_many_arguments)]
+/// What to code of one strip of a frame in tiles.
+struct StripJob<'a> {
+    grid: &'a TileGrid,
+    k: usize,
+    quality: u8,
+    tolerance: &'a Tolerance,
+    resend: Option<&'a TileMask>,
+    /// The frame last coded in tiles with this grid, to compare with.
+    previous: Option<&'a FrameRef<'a>>,
+    /// Code every tile, as one run whose JPEG is the strip's standard one.
+    all: bool,
+    /// The frame's number, for the refresh cycle.
+    turn: u64,
+}
+
+/// Codes one strip of a frame in tiles into its lane: which tiles changed,
+/// and the strip's part body; then holds what was coded.
 fn code_strip(
     source: &Source<'_>,
     lane: &mut Lane,
-    grid: &TileGrid,
-    k: usize,
-    quality: u8,
     frame: &FrameRef<'_>,
-    previous: Option<&FrameRef<'_>>,
-    resend: Option<&TileMask>,
-    all: bool,
+    job: &StripJob<'_>,
 ) -> Result<(), Error> {
+    let StripJob {
+        grid,
+        k,
+        quality,
+        tolerance,
+        resend,
+        previous,
+        all,
+        turn,
+    } = *job;
     let strip = grid.strip(k);
     let Lane {
         compressor,
@@ -524,13 +840,55 @@ fn code_strip(
     } = lane;
     tile.changed.clear();
     tile.coded.clear();
+    tile.close.clear();
+    if previous.is_none() {
+        tile.own.clear();
+    }
+    tile.own.resize(grid.cols, false);
+    tile.counts = TileCounts {
+        tiles: grid.cols,
+        ..TileCounts::default()
+    };
     for c in 0..grid.cols {
         let (x, w) = grid.span(c, 1);
-        let changed = previous
-            .is_none_or(|p| region_differs(frame, p, (x, x + w), (strip.y, strip.y + strip.rows)));
-        tile.changed.push(changed);
-        tile.coded
-            .push(all || changed || resend.is_some_and(|r| r.get(k * grid.cols + c)));
+        let index = k * grid.cols + c;
+        let likeness = match previous {
+            // Exact: no tile is ever held, so the previous frame is what
+            // every receiver holds.
+            Some(previous) if tolerance.max == 0 => {
+                let ys = (strip.y, strip.y + strip.rows);
+                if region_differs(frame, previous, (x, x + w), ys) {
+                    Likeness::Far
+                } else {
+                    Likeness::Same
+                }
+            }
+            Some(previous) => {
+                let reference = if tile.own[c] {
+                    Against::Held(&tile.held)
+                } else {
+                    Against::Frame(previous)
+                };
+                likeness(
+                    frame,
+                    reference,
+                    (x, x + w),
+                    strip,
+                    tolerance,
+                    &mut tile.sums,
+                )
+            }
+            None => Likeness::Far,
+        };
+        let resent = resend.is_some_and(|r| r.get(index));
+        let due = likeness == Likeness::Close && tolerance.refresh_due(index, turn);
+        let coded = all || likeness == Likeness::Far || resent || due;
+        tile.changed.push(coded && likeness != Likeness::Same);
+        tile.coded.push(coded);
+        tile.close.push(likeness == Likeness::Close && !coded);
+        tile.counts.coded += usize::from(coded);
+        tile.counts.close += usize::from(likeness == Likeness::Close && !coded);
+        tile.counts.refreshed += usize::from(due && !resent && !all);
     }
     let body = &mut tile.body;
     body.clear();
@@ -574,6 +932,22 @@ fn code_strip(
         body.extend_from_slice(&(entropy.len() as u32).to_le_bytes());
         body.extend_from_slice(&jpeg[entropy]);
         c += n;
+    }
+    // What the receiver now holds of each tile: of this frame (the next
+    // one's previous) when it was coded or is bit-identical; of the held
+    // copy when skipped within the tolerance, taken from the previous frame
+    // the first time.
+    for c in 0..grid.cols {
+        if tile.coded[c] {
+            tile.own[c] = false;
+        } else if tile.close[c]
+            && !tile.own[c]
+            && let Some(previous) = previous
+        {
+            let (x, w) = grid.span(c, 1);
+            hold(previous, &mut tile.held, (x, x + w), strip);
+            tile.own[c] = true;
+        }
     }
     Ok(())
 }
