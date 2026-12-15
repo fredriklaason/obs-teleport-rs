@@ -963,9 +963,9 @@ unsafe fn run_smoke(
                     ))
                 } else if id == c"obs-teleport-rs-source" && immediate {
                     Err(format!("{id:?}: expected buffered playback by default"))
-                } else if program && (!jpeg || fast) {
+                } else if program && (!jpeg || !fast) {
                     Err(format!(
-                        "{id:?}: expected JPEG and normal frame capture by default"
+                        "{id:?}: expected JPEG and Faster Frame Capture by default"
                     ))
                 } else if !id.to_bytes().ends_with(b"-source") && (quality != 90 || adaptive) {
                     Err(format!(

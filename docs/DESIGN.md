@@ -375,7 +375,8 @@ receiver plays one (its choice, else the lowest sent). The taps run while
 any receiver is connected and the video output only while one takes
 video, so audio-only receivers need no video capture.
 
-Faster Frame Capture (experimental, program sender, JPEG) skips the raw
+Faster Frame Capture (program sender, JPEG, on by default since 1.9;
+a saved choice either way is kept) skips the raw
 output, which gets each frame a tick after OBS rendered it, and reads the
 canvas back itself (`obs::MainReadback`): a main rendered callback stages
 the canvas once per tick into one of three stage surfaces, and a thread
@@ -386,7 +387,8 @@ clean. Stalls the longer wait cannot cure (maps holding the context over
 6 ms with the wait at its ceiling, or after a fast map, which the wait
 never reacts to), 12 within 2 s, or three failed maps in a row, switch
 the sender to the raw output until the settings change or no receiver
-takes video. The callback runs
+takes video, and its receivers raise their playback target to the later
+frames (§7). The callback runs
 inside OBS's render holding the graphics context and
 `draw_callbacks_mutex` and takes the readback's state lock, so nothing
 holds that lock while entering graphics or (un)registering. Before

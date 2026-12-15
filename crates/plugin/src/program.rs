@@ -38,6 +38,7 @@ const TRACKS: [&CStr; 6] = [
 ];
 const CANVASES: &CStr = c"canvases";
 /// "Faster Frame Capture": read the program's JPEG frames from the canvas.
+/// On by default since 1.9; a saved choice, on or off, is kept.
 pub const FAST_CAPTURE: &CStr = c"fast-capture";
 /// How long after staging a frame to read it back, in ms.
 pub const FAST_CAPTURE_AFTER: &CStr = c"fast-capture-after-ms";
@@ -719,7 +720,7 @@ impl SettingsSource for SettingsDialog {
         sender::sender_defaults(settings);
         encoding::defaults(settings);
         settings.set_default_bool(TRACKS[0], true);
-        settings.set_default_bool(FAST_CAPTURE, false);
+        settings.set_default_bool(FAST_CAPTURE, true);
         settings.set_default_int(FAST_CAPTURE_AFTER, DEFAULT_FAST_CAPTURE_AFTER_MS);
         settings.set_default_bool(FAST_CAPTURE_FULL_CHROMA, false);
     }
@@ -779,9 +780,9 @@ impl SettingsSource for SettingsDialog {
         sender::advanced_properties(props, |props| {
             encoding::keyframe_property(props);
             props
-                .add_bool(FAST_CAPTURE, "Faster Frame Capture (experimental)")
+                .add_bool(FAST_CAPTURE, "Faster Frame Capture")
                 .long_description(
-                    "Reads JPEG frames straight from the GPU about one frame (~14 ms) earlier than normal OBS capture. Needs an 8-bit format; falls back automatically if unavailable. Changes apply when you click OK.",
+                    "Reads JPEG frames straight from the GPU about one frame (~15 ms) earlier than normal OBS capture, so receivers play about 15 ms sooner. Needs an 8-bit format. Falls back to normal capture automatically if unavailable or if reading back keeps OBS's render waiting. Changes apply when you click OK.",
                 )
                 .on_modified(|_, props, settings| {
                     encoding::show_codec_settings(props, settings);
