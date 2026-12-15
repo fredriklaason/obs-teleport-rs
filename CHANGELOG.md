@@ -5,6 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- Unchanged parts of the picture are no longer resent: a desktop clip fell
+  from 308 to 76 Mbit/s (scenes moving everywhere don't shrink). Update both PCs.
+
 ## 1.8.8 (2026-12-14)
 
 - When OBS on the sending PC adds audio buffering mid-stream (for example

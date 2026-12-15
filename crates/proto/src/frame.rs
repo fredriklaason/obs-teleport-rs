@@ -15,9 +15,11 @@
 //! - `Video`: timestamp_ns u64, flags u8 (bit 0 keyframe, bit 1 catch-up,
 //!   bit 2 alpha; other bits must be 0), then with alpha: data length u32,
 //!   data, alpha (rest of payload); without: data (rest of payload).
-//! - `VideoPart`: timestamp_ns u64, index u16, flags u8 (bit 0 last; other
-//!   bits must be 0), data (rest of payload). Sent only to receivers that
-//!   list `Codec::JpegStrips`, so peers that predate it never see one.
+//! - `VideoPart`: timestamp_ns u64, index u16, flags u8 (bit 0 last, bit 1
+//!   tiles; other bits must be 0), data (rest of payload). Sent only to
+//!   receivers that list `Codec::JpegStrips`, so peers that predate it never
+//!   see one; with bit 1 only to receivers that list `Codec::JpegTiles`.
+//! - `TileResync`: empty. Sent only by receivers that were sent tiles.
 //! - `KeyframeRequest`: empty.
 //! - `Subscribe`: video bool, tracks u8 (bit n = track n; bits 6 and 7 must
 //!   be 0). Sent only to senders that list `Codec::Subscribe`.
@@ -69,6 +71,7 @@ const TYPE_VIDEO_PART: u16 = 10;
 const TYPE_SUBSCRIBE: u16 = 11;
 const TYPE_RECEIVER_REPORT: u16 = 12;
 const TYPE_AUDIO_TIMING: u16 = 13;
+const TYPE_TILE_RESYNC: u16 = 14;
 
 /// Payload cap for a message type (see [`limits`]).
 fn max_payload(message_type: u16) -> u32 {
@@ -82,7 +85,8 @@ fn max_payload(message_type: u16) -> u32 {
         | TYPE_KEYFRAME_REQUEST
         | TYPE_SUBSCRIBE
         | TYPE_RECEIVER_REPORT
-        | TYPE_AUDIO_TIMING => limits::CONTROL,
+        | TYPE_AUDIO_TIMING
+        | TYPE_TILE_RESYNC => limits::CONTROL,
         TYPE_VIDEO | TYPE_VIDEO_PART => limits::VIDEO,
         TYPE_AUDIO => limits::AUDIO,
         _ => limits::UNKNOWN,
@@ -176,9 +180,14 @@ pub fn encode(message: &Message, out: &mut Vec<u8>) -> Result<(), EncodeError> {
             &video.data,
             &video.alpha,
         ),
-        Message::VideoPart(part) => {
-            encode_video_part(out, part.timestamp_ns, part.index, part.last, &part.data)
-        }
+        Message::VideoPart(part) => encode_part(
+            out,
+            part.timestamp_ns,
+            part.index,
+            part.last,
+            part.tiles,
+            &part.data,
+        ),
         Message::Audio(audio) => encode_audio_with(out, audio, audio.data.len(), |out| {
             out.extend_from_slice(&audio.data);
         }),
@@ -249,12 +258,35 @@ pub fn encode_video_part(
     last: bool,
     data: &[u8],
 ) -> Result<(), EncodeError> {
+    encode_part(out, timestamp_ns, index, last, false, data)
+}
+
+/// Appends a [`VideoPart`] message whose data is a strip of a frame in
+/// tiles: what [`encode`] writes for a `VideoPart` with `tiles` set.
+pub fn encode_tile_part(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    index: u16,
+    last: bool,
+    data: &[u8],
+) -> Result<(), EncodeError> {
+    encode_part(out, timestamp_ns, index, last, true, data)
+}
+
+fn encode_part(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    index: u16,
+    last: bool,
+    tiles: bool,
+    data: &[u8],
+) -> Result<(), EncodeError> {
     let len = VIDEO_PART_PREFIX + data.len();
     check_size(len, TYPE_VIDEO_PART)?;
     framed(out, len, |out| {
         out.extend_from_slice(&timestamp_ns.to_le_bytes());
         put_u16(out, index);
-        put_bool(out, last);
+        out.push(u8::from(last) | u8::from(tiles) << 1);
         out.extend_from_slice(data);
         Ok(TYPE_VIDEO_PART)
     })
@@ -420,6 +452,7 @@ pub fn read_message_with<R: Read + ?Sized>(
                 | TYPE_SUBSCRIBE
                 | TYPE_RECEIVER_REPORT
                 | TYPE_AUDIO_TIMING
+                | TYPE_TILE_RESYNC
         ) {
             skip(reader, len)?;
             continue;
@@ -572,13 +605,14 @@ fn read_media<R: Read + ?Sized>(
             let timestamp_ns = cur.u64().map_err(bad)?;
             let index = cur.u16().map_err(bad)?;
             let flags = cur.u8().map_err(bad)?;
-            if flags & !1 != 0 {
+            if flags & !0b11 != 0 {
                 return Err(bad("unknown video part flags"));
             }
             Ok(Message::VideoPart(VideoPart {
                 timestamp_ns,
                 index,
                 last: flags & 1 != 0,
+                tiles: flags & 2 != 0,
                 data: read_payload_with(reader, prefix.rest(), alloc)?,
             }))
         }
@@ -728,6 +762,7 @@ fn encode_control(message: &Message, out: &mut Vec<u8>) -> Result<u16, EncodeErr
             Ok(TYPE_SENDER_STATS)
         }
         Message::KeyframeRequest => Ok(TYPE_KEYFRAME_REQUEST),
+        Message::TileResync => Ok(TYPE_TILE_RESYNC),
         Message::Subscribe(subscribe) => {
             if subscribe.tracks >> MAX_AUDIO_TRACKS != 0 {
                 return Err(EncodeError::Invalid("audio track over 6"));
@@ -901,6 +936,10 @@ fn decode(message_type: u16, payload: &[u8]) -> Result<Message, &'static str> {
         TYPE_KEYFRAME_REQUEST => {
             cur.finish()?;
             Ok(Message::KeyframeRequest)
+        }
+        TYPE_TILE_RESYNC => {
+            cur.finish()?;
+            Ok(Message::TileResync)
         }
         TYPE_SUBSCRIBE => {
             let video = cur.bool()?;

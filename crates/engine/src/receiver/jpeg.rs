@@ -1,7 +1,8 @@
 //! Whole JPEG frames and incremental strip decoding.
 
 use super::*;
-use media::jpeg::{Canceller, PartDecoder, PartedFrame};
+use media::jpeg::{Canceller, PartDecoder, PartedFrame, TileCanceller, TileDecoder, TileFrame};
+use std::sync::atomic::AtomicUsize;
 
 /// Decodes JPEG frames in arrival order and shows each as soon as it is done.
 pub(super) fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
@@ -61,11 +62,26 @@ pub(super) fn decode_worker(shared: &Shared, jobs: &Rx<Job>) {
 /// the next arrives. A frame that starts while both decode is dropped.
 const PART_FRAMES: usize = 2;
 
+/// Frames in tiles decoding at once on one connection: the two that can be
+/// shown and two that only update the reference. A frame that starts while
+/// this many decode is dropped, as a frame in strips is when both frame
+/// buffers decode, so a receiver that cannot keep up stays current instead
+/// of queueing decode work without end. Dropping one costs a resync (every
+/// tile coded again), hence the two frames of slack for a brief burst.
+const TILE_FRAMES: usize = 4;
+
 /// JPEG frames arriving in parts, on the connection thread: each part goes
 /// to its strip's decoder at once, and the decode thread that finishes a
 /// frame shows it.
 pub(super) struct Parts {
     decoder: Option<PartDecoder>,
+    /// For frames in tiles: holds this connection's reference picture.
+    tile_decoder: Option<TileDecoder>,
+    /// Frames in tiles started and not yet done.
+    tiles_in_flight: Arc<AtomicUsize>,
+    /// A frame in tiles was dropped and the reference reset: frames that
+    /// skip tiles are dropped undecoded until one codes every tile.
+    tiles_lost: bool,
     pool: BufferPool,
     /// Frame buffers not decoding.
     free: (Tx<OwnedFrame>, Rx<OwnedFrame>),
@@ -74,7 +90,7 @@ pub(super) struct Parts {
     /// The last frame whose parts all arrived, by timestamp, while it may
     /// still be decoding: given up if it is late once the next one has
     /// arrived too, as a late whole frame is when a newer one waits.
-    previous: Option<(u64, Canceller)>,
+    previous: Option<(u64, Cancel)>,
     /// The frame whose bytes are being counted.
     tally: Option<Tally>,
     generation: u64,
@@ -92,9 +108,47 @@ struct Tally {
 
 struct Incoming {
     timestamp_ns: u64,
-    frame: PartedFrame,
+    frame: Frame,
     /// When its last part arrived, for the stats.
     arrived: Arc<AtomicU64>,
+}
+
+/// A frame arriving in parts: strips of a JPEG, or a frame in tiles.
+enum Frame {
+    Strips(PartedFrame),
+    Tiles(TileFrame),
+}
+
+impl Frame {
+    fn add(&mut self, index: u16, last: bool, data: Vec<u8>) -> Result<(), media::jpeg::Error> {
+        match self {
+            Frame::Strips(frame) => frame.add(index, last, data),
+            Frame::Tiles(frame) => frame.add(index, last, data),
+        }
+    }
+
+    fn canceller(&self) -> Cancel {
+        match self {
+            Frame::Strips(frame) => Cancel::Strips(frame.canceller()),
+            Frame::Tiles(frame) => Cancel::Tiles(frame.canceller()),
+        }
+    }
+}
+
+/// Stops a frame from being shown. A frame in tiles still updates the
+/// reference.
+enum Cancel {
+    Strips(Canceller),
+    Tiles(TileCanceller),
+}
+
+impl Cancel {
+    fn cancel(&self) -> bool {
+        match self {
+            Cancel::Strips(c) => c.cancel(),
+            Cancel::Tiles(c) => c.cancel(),
+        }
+    }
 }
 
 impl Parts {
@@ -108,12 +162,24 @@ impl Parts {
                 )
             })
             .ok();
+        let recycler = pool.clone();
+        let tile_decoder = TileDecoder::with_recycler(move |buf| recycler.put(buf))
+            .inspect_err(|e| {
+                log::error!(
+                    "{}: JPEG decoder for tiles unavailable: {e}",
+                    shared.config.name
+                )
+            })
+            .ok();
         let free = bounded(PART_FRAMES);
         for _ in 0..PART_FRAMES {
             let _ = free.0.try_send(OwnedFrame::new());
         }
         Parts {
             decoder,
+            tile_decoder,
+            tiles_in_flight: Arc::new(AtomicUsize::new(0)),
+            tiles_lost: false,
             pool,
             free,
             current: None,
@@ -150,7 +216,11 @@ impl Parts {
             );
         }
         if part.index == 0 {
-            self.start(shared, part, now);
+            if part.tiles {
+                self.start_tiles(shared, part, now);
+            } else {
+                self.start(shared, part, now);
+            }
             return;
         }
         // Its frame was dropped at its first part, already counted.
@@ -158,7 +228,9 @@ impl Parts {
             self.pool.put(part.data);
             return;
         };
-        if incoming.timestamp_ns != part.timestamp_ns {
+        if incoming.timestamp_ns != part.timestamp_ns
+            || part.tiles != matches!(incoming.frame, Frame::Tiles(_))
+        {
             self.pool.put(part.data);
             self.abandon(shared, "a part of another frame arrived before the last");
             return;
@@ -179,7 +251,7 @@ impl Parts {
 
     /// A frame's last part was added: the frame before it, if late and
     /// still decoding, gives way to it.
-    fn arrived(&mut self, shared: &Shared, timestamp_ns: u64, frame: Canceller) {
+    fn arrived(&mut self, shared: &Shared, timestamp_ns: u64, frame: Cancel) {
         if let Some((before, canceller)) = self.previous.replace((timestamp_ns, frame))
             && shared.late(before, Codec::Jpeg)
             && canceller.cancel()
@@ -234,20 +306,132 @@ impl Parts {
         let Some(frame) = decoder.start(part.data, part.last, frame, done) else {
             return;
         };
-        if part.last {
-            self.arrived(shared, part.timestamp_ns, frame.canceller());
+        self.started(
+            shared,
+            part.timestamp_ns,
+            part.last,
+            Frame::Strips(frame),
+            arrived,
+        );
+    }
+
+    fn started(
+        &mut self,
+        shared: &Shared,
+        timestamp_ns: u64,
+        last: bool,
+        frame: Frame,
+        arrived: Arc<AtomicU64>,
+    ) {
+        if last {
+            self.arrived(shared, timestamp_ns, frame.canceller());
         } else {
             self.current = Some(Incoming {
-                timestamp_ns: part.timestamp_ns,
+                timestamp_ns,
                 frame,
                 arrived,
             });
         }
     }
 
+    /// Starts a frame in tiles. Without a free frame buffer it still
+    /// updates the reference, only it is not shown, so later frames that
+    /// skip its tiles stay right. Only when [`TILE_FRAMES`] decode already
+    /// is it dropped whole; the reference then starts again from a frame
+    /// that codes every tile.
+    fn start_tiles(&mut self, shared: &Arc<Shared>, part: VideoPart, now: u64) {
+        if self.current.is_some() {
+            self.abandon(shared, "a frame ended without its last part");
+        }
+        let Some(decoder) = self.tile_decoder.as_mut() else {
+            self.pool.put(part.data);
+            shared.dropped_behind(part.timestamp_ns);
+            return;
+        };
+        let whole = media::jpeg::codes_every_tile(&part.data);
+        let busy = self.tiles_in_flight.load(Ordering::Acquire) >= TILE_FRAMES;
+        if busy || (self.tiles_lost && !whole) {
+            // Never wait (docs/DESIGN.md §8). The dropped frame's tiles are
+            // unknown, so the reference is no use; ask again if the frame
+            // dropped was the answer to the last request.
+            if busy && (whole || !self.tiles_lost) {
+                decoder.reset();
+                shared.want_tile_resync();
+                self.tiles_lost = true;
+            }
+            self.pool.put(part.data);
+            shared.dropped_behind(part.timestamp_ns);
+            return;
+        }
+        self.tiles_lost = false;
+        let buffer = self.free.1.try_recv().ok();
+        if buffer.is_none() {
+            // Both frame buffers are showing frames: never wait (docs/DESIGN.md §8).
+            shared.dropped_behind(part.timestamp_ns);
+        }
+        let meta = Meta {
+            colour: lock(&shared.stream).colour.clone(),
+            generation: self.generation,
+            timestamp_ns: part.timestamp_ns,
+            arrived: now,
+            catch_up: false,
+        };
+        let arrived = Arc::new(AtomicU64::new(now));
+        self.tiles_in_flight.fetch_add(1, Ordering::AcqRel);
+        let done = {
+            let (shared, free, arrived) = (shared.clone(), self.free.0.clone(), arrived.clone());
+            let in_flight = self.tiles_in_flight.clone();
+            move |mut frame: Option<OwnedFrame>, result: Result<Duration, media::jpeg::Error>| {
+                let meta = Meta {
+                    arrived: arrived.load(Ordering::Relaxed),
+                    ..meta
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match result {
+                    // Counted where it was given up or found no buffer.
+                    Err(media::jpeg::Error::Abandoned) => {}
+                    Err(media::jpeg::Error::Stale) => {
+                        lock(&shared.stats).dropped();
+                        shared.want_tile_resync();
+                    }
+                    Err(e) => {
+                        shared
+                            .decode_errors
+                            .hit(format_args!("{}: {e}", shared.config.name));
+                        shared.want_tile_resync();
+                        shared.present(meta, 0, None);
+                    }
+                    Ok(decode) => {
+                        shared.decode_errors.clear(&shared.config.name);
+                        if let Some(frame) = frame.as_mut() {
+                            shared.present_jpeg(meta, decode.as_nanos() as u64, frame);
+                        }
+                    }
+                }));
+                if let Some(frame) = frame {
+                    let _ = free.try_send(frame);
+                }
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        };
+        let Some(frame) = decoder.start(part.data, part.last, buffer, done) else {
+            return;
+        };
+        self.started(
+            shared,
+            part.timestamp_ns,
+            part.last,
+            Frame::Tiles(frame),
+            arrived,
+        );
+    }
+
     /// Gives up the frame whose parts are arriving, and counts it dropped.
     fn abandon(&mut self, shared: &Shared, why: &str) {
-        if self.current.take().is_some() {
+        if let Some(incoming) = self.current.take() {
+            // Its missing strips' tiles are unknown now.
+            if matches!(incoming.frame, Frame::Tiles(_)) {
+                shared.want_tile_resync();
+            }
             lock(&shared.stats).dropped();
             shared.decode_errors.hit(format_args!(
                 "{}: incomplete frame: {why}",
@@ -270,6 +454,17 @@ impl Parts {
                 );
                 return;
             }
+        }
+        // Frames in tiles without a frame buffer may still be decoding.
+        while self.tiles_in_flight.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                log::warn!(
+                    "{}: a frame in tiles never finished decoding",
+                    shared.config.name
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

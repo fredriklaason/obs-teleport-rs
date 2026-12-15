@@ -121,7 +121,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `Hello` | both | protocol version, plugin version, stream id, name, codec ids (the stream codec, then capability pseudo-codecs), auth mode |
 | `StreamInfo` | S→R | chosen codec, codec extradata (SPS/PPS/VPS), width, height, colour matrix/range, transfer, bitmask of audio tracks |
 | `Video` | S→R | capture timestamp (sender clock, ns), keyframe flag, payload (JPEG, or Annex-B access unit); JPEG greyscale alpha plane when flag bit 2 is set (§6) |
-| `VideoPart` | S→R | one strip of a JPEG frame: capture timestamp, part index, last flag, bytes; only to receivers that ask (below) |
+| `VideoPart` | S→R | one strip of a JPEG frame: capture timestamp, part index, last flag, bytes; flag bit 1 marks a strip of a frame in tiles; only to receivers that ask (below) |
 | `Audio` | S→R | capture timestamp, track index, rate, channels, frames, planar f32 PCM |
 | `Ping` / `Pong` | both | NTP-style t1..t4 for clock sync |
 | `KeyframeRequest` | R→S | used after decode errors; see §6 |
@@ -129,6 +129,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `SenderStats` | S→R | queue depth, dropped frames, encoder time |
 | `ReceiverReport` | R→S | transit p50/p90 and its floor, round trip and its minimum, frames dropped as behind, link capacity estimate; twice a second, only to senders that ask (below) |
 | `AudioTiming` | S→R | persistent capture-to-send audio hold and extra OBS audio buffering (µs); on connect, on change, and alongside `SenderStats`, only to receivers that ask (`Codec::AudioTiming`, id 9) |
+| `TileResync` | R→S | no payload: code every tile of the next frame in tiles; only to senders of frames in tiles (below) |
 | `Bye` | both | reason code |
 
 **Negotiation.** The sender lists its one stream codec first in its Hello,
@@ -207,12 +208,28 @@ report per receiver; the Tools dialog and the minute log show the estimate
 1.2.x sender never lists it and gets none.
 
 **Senders without video.** A sender that sends no video (the Teleport RS
-(Audio) filter) lists the pseudo-codec `NoVideo` (id 8; 7 is reserved for
-`JpegStripSkip`) after `Reports`. A receiver then
+(Audio) filter) lists the pseudo-codec `NoVideo` (id 8) after `Reports`. A receiver then
 plays its sound at once instead of waiting for frames to pick a delay
 (§7). A 1.3.x receiver reads id 8 as `Unknown(8)`; a 1.3.x sender never
 lists it, and a receiver waits 3 s for its video before playing at
 capture time.
+
+**JPEG frames in tiles.** A receiver that lists `JpegTiles` (id 7) as well
+as `JpegStrips` gets frames in tiles: each strip's `VideoPart` (flag bit 1)
+codes only the tiles that changed since the last frame it took
+(`media::jpeg::TileDecoder`, §6). A strip of a frame in tiles is a flags
+byte (bit 0: a header follows), on part 0 the JPEG header (SOI to SOS, two
+bytes of length first), the strip height and tile width (u16 each), then
+the strip's tile count (u16), a bit mask of coded tiles (LSB first) and
+each run of coded tiles as a u32 length and its entropy-coded data. A
+receiver that cannot go on from what it holds (it gave a frame up, a
+decode failed, or it dropped a frame to keep up) sends `TileResync`. The sender codes every tile of a frame
+for a receiver that has not taken one yet, after a `TileResync`, and after
+any change of quality, format or size. Receivers of strips and whole
+frames beside one of tiles get their usual frames, and the one of tiles
+then gets every tile. A 1.8.x sender reads id 7 as `Unknown(7)` and sends
+plain parts; a 1.8.x receiver never lists it. `TELEPORT_TILES=0` turns
+tiles off on either side.
 
 **Golden fixtures.** One fixture per message type in `fixtures/proto/*.bin`, replayed
 by `proto` tests. Any format change updates the fixtures and the protocol version
@@ -451,7 +468,8 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   soon as it is decoded: two fewer thread hand-offs per frame than a pool
   with an orderer, which matters most when a game keeps every core busy.
   The sender holds at most four frames (one encoding, three waiting, enough
-  for the burst OBS delivers after a stall) and drops new ones beyond that. Contexts are reused instead of upstream's
+  for the burst OBS delivers after a stall), five while it keeps one for
+  tiles (below), and drops new ones beyond that. Contexts are reused instead of upstream's
   `tj3Init`/`tj3Destroy` per frame.
 - Each frame is cut into up to 16 horizontal strips of whole MCU rows that
   encode at once on a small crew of threads (`media::crew`, using a
@@ -485,6 +503,27 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   at once; a frame that starts while both do is dropped whole, a part out
   of order or a frame without its last part gives the frame up, and
   frames are never shown out of order.
+- To a receiver that takes tiles (§4), each strip is cut into tiles of
+  128 pixels (whole MCUs) and only those that differ from the last frame
+  sent, byte for byte in the source planes, are coded. Each run of coded
+  tiles is its own JPEG scan with no restart markers, so libjpeg-turbo's
+  fast Huffman decoder still reads it. The sender keeps the last frame for
+  the comparison (one more frame buffer, freed once frames stop going in
+  tiles or none comes for a second) and, per receiver, the tiles it
+  may lack: none once it took a frame, those that changed since while it
+  dropped frames, every tile after a `TileResync`. The receiver keeps a
+  reference picture per connection. Each strip decodes its runs into the
+  reference in frame order, then is copied into the frame shown, so the
+  picture is pixel for pixel the one whole frames give. A frame without
+  a free frame buffer still updates the reference, just is not shown. At
+  most four frames in tiles decode at once per connection: one that
+  starts while four do is dropped, the reference is reset, the receiver
+  asks for `TileResync` and drops frames that skip tiles, undecoded,
+  until one codes every tile. A frame given up, a strip that fails to
+  decode (all of its tiles) and a refused first part (the whole
+  reference) leave tiles unknown; the next frame that skips one is not
+  shown and asks for `TileResync`. A path on standby (§5) asks for every tile before the
+  receiver moves to it, so the session over it starts from a whole frame.
 - Output to OBS stays planar I420/I422/I444 with colour matrix and range, so OBS
   converts on the GPU as upstream does.
 
@@ -802,7 +841,7 @@ their true colour on the receiver.
   audio priority and frame dropping.
 - The receiver never waits for busy decoders. It keeps reading and drops video
   when the decode queue is full (a codec stream then drops to the next
-  keyframe). With a newer frame waiting, JPEG skips decoding a frame over
+  keyframe; frames in tiles past four decoding, §6). With a newer frame waiting, JPEG skips decoding a frame over
   50 ms old. H.264 and HEVC must decode it to keep their reference chain.
   Their buffered receiver can still show it if the connection's chosen
   playback time lies ahead. The skip threshold is the selected delay

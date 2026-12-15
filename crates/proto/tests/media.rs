@@ -7,8 +7,8 @@ mod support;
 use std::io::{self, BufReader, Read};
 
 use proto::{
-    Audio, EncodeError, Message, ReadError, Video, VideoPart, encode_audio, encode_video,
-    encode_video_part, limits, read_message,
+    Audio, EncodeError, Message, ReadError, Video, VideoPart, encode_audio, encode_tile_part,
+    encode_video, encode_video_part, limits, read_message,
 };
 
 fn media_messages() -> Vec<Message> {
@@ -28,7 +28,15 @@ fn media_messages() -> Vec<Message> {
             timestamp_ns: 8,
             index: 0,
             last: false,
+            tiles: false,
             data: Vec::new(),
+        }),
+        Message::VideoPart(VideoPart {
+            timestamp_ns: 9,
+            index: 1,
+            last: true,
+            tiles: true,
+            data: vec![7; 5],
         }),
         support::audio(),
         Message::Audio(Audio {
@@ -54,6 +62,9 @@ fn encode_borrowed(message: &Message, out: &mut Vec<u8>) -> Result<(), EncodeErr
             &v.data,
             &v.alpha,
         ),
+        Message::VideoPart(p) if p.tiles => {
+            encode_tile_part(out, p.timestamp_ns, p.index, p.last, &p.data)
+        }
         Message::VideoPart(p) => encode_video_part(out, p.timestamp_ns, p.index, p.last, &p.data),
         Message::Audio(a) => {
             let samples: Vec<f32> = a
@@ -264,7 +275,7 @@ fn a_malformed_media_prefix_is_rejected_before_its_data_is_read() {
 
     // A part with unknown flags.
     let mut bytes = support::encoded(&support::video_part());
-    bytes[18] = 0b10;
+    bytes[18] = 0b100;
     let mut cursor = io::Cursor::new(bytes);
     assert!(matches!(
         read_message(&mut cursor),

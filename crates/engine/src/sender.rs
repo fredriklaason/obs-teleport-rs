@@ -8,6 +8,9 @@
 //! A receiver that lists [`Codec::JpegStrips`] gets each JPEG frame in parts,
 //! a strip at a time as the strips are coded ([`proto::VideoPart`]); every
 //! other receiver gets the whole frame ([`proto::Video`]) once it is done.
+//! One that also lists [`Codec::JpegTiles`] gets frames in tiles: only the
+//! tiles that changed since the last frame it took, and every tile after a
+//! [`Message::TileResync`] (docs/DESIGN.md §6).
 //!
 //! A receiver may [`Subscribe`] to part of the stream before its first
 //! Ping: no video, or some audio tracks. It then gets only those; one that
@@ -29,7 +32,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender as Tx, TrySendError, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender as Tx, TrySendError, bounded};
+use media::jpeg::{TILE_WIDTH, TileMask};
 use media::{FrameRef, OwnedFrame};
 use proto::announce::{Announce, Auth};
 use proto::pairing::PairingCode;
@@ -135,6 +139,9 @@ struct Shared {
     /// Frames free for copying into, so the OBS thread never allocates twice.
     free: (Tx<OwnedFrame>, Receiver<OwnedFrame>),
     frames_allocated: AtomicUsize,
+    /// The encoder keeps the last frame sent in tiles: one frame more may
+    /// exist while it does.
+    holding: AtomicBool,
     /// Encode time, exponentially averaged over about 16 frames, in µs.
     encode_us: AtomicU64,
     /// The JPEG quality of the latest frame.
@@ -234,8 +241,10 @@ impl Sender {
             conn_threads: Mutex::new(Vec::new()),
             sockets: Mutex::new(HashMap::new()),
             next_socket: AtomicU64::new(0),
-            free: bounded(FRAMES_IN_FLIGHT),
+            // One more while the encoder keeps the last frame sent in tiles.
+            free: bounded(FRAMES_IN_FLIGHT + 1),
             frames_allocated: AtomicUsize::new(0),
+            holding: AtomicBool::new(false),
             encode_us: AtomicU64::new(0),
             quality: AtomicU8::new(config_quality),
             frame_interval_ns: AtomicU64::new(0),
@@ -343,10 +352,7 @@ impl Sender {
         }
         let mut owned = match shared.free.1.try_recv() {
             Ok(frame) => frame,
-            Err(_)
-                if shared.frames_allocated.load(Ordering::Relaxed)
-                    < shared.free.0.capacity().unwrap_or(0) =>
-            {
+            Err(_) if shared.frames_allocated.load(Ordering::Relaxed) < shared.frames_allowed() => {
                 shared.frames_allocated.fetch_add(1, Ordering::Relaxed);
                 OwnedFrame::new()
             }
@@ -369,12 +375,13 @@ impl Sender {
             frame: owned,
         };
         if let Some(jobs) = &self.jobs {
-            // Never full: at most `FRAMES_IN_FLIGHT` frames exist and the
-            // channel holds as many jobs. It only fails while shutting down.
+            // Never full: at most `FRAMES_IN_FLIGHT` frames exist besides
+            // the one kept for tiles, and the channel holds as many jobs. It
+            // only fails while shutting down.
             match jobs.try_send(job) {
                 Ok(()) => shared.busy.clear(&shared.config.name),
                 Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                    let _ = shared.free.0.try_send(job.frame);
+                    shared.recycle(job.frame);
                 }
             }
         }
@@ -656,30 +663,144 @@ impl Shared {
         }
     }
 
-    /// Whether any video receiver takes frames in parts, and any takes
-    /// them whole.
-    fn audience(&self) -> (bool, bool) {
-        let conns = read_lock(&self.conns);
-        let mut video = conns.iter().filter(|c| c.video);
-        (video.clone().any(|c| c.parts), video.any(|c| !c.parts))
+    /// Frames that may exist: [`FRAMES_IN_FLIGHT`], and one more while the
+    /// encoder keeps the last frame sent in tiles.
+    fn frames_allowed(&self) -> usize {
+        FRAMES_IN_FLIGHT + usize::from(self.holding.load(Ordering::Relaxed))
     }
 
-    /// Sends one part of a frame to the receivers that take parts.
-    fn send_part(&self, timestamp_ns: u64, part: media::jpeg::Part<'_>) {
+    /// Returns a frame to the pool, or frees it if more frames exist than
+    /// may now.
+    fn recycle(&self, frame: OwnedFrame) {
+        let over = self.frames_allocated.load(Ordering::Relaxed) > self.frames_allowed();
+        if over || self.free.0.try_send(frame).is_err() {
+            self.frames_allocated.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Which kinds of video receivers there are.
+    fn audience(&self) -> Audience {
+        let conns = read_lock(&self.conns);
+        let video = || conns.iter().filter(|c| c.video);
+        Audience {
+            tiles: video().any(|c| c.tiles),
+            strips: video().any(|c| c.parts && !c.tiles),
+            whole: video().any(|c| !c.parts),
+        }
+    }
+
+    /// Sends one part of a frame, as a byte range of its JPEG, to the
+    /// receivers that take parts; with `tiles`, not to those that take
+    /// tiles.
+    fn send_part(&self, timestamp_ns: u64, part: media::jpeg::Part<'_>, tiles: bool) {
         let mut bytes = Vec::new();
         match proto::encode_video_part(&mut bytes, timestamp_ns, part.index, part.last, part.data) {
             Ok(()) => {
                 let item = Item::part(timestamp_ns, part.index, part.last, Arc::new(bytes));
-                self.broadcast_to(item, |c| c.video && c.parts);
+                self.broadcast_to(item, |c| c.video && c.parts && !(tiles && c.tiles));
             }
             Err(e) => log::warn!("{}: frame part not sent: {e}", self.context()),
         }
     }
+
+    /// Sends one strip of a frame in tiles to the receivers that take
+    /// tiles, noting at its first part which of them took the frame.
+    fn send_tile_part(&self, timestamp_ns: u64, index: u16, last: bool, data: &[u8]) {
+        let mut bytes = Vec::new();
+        if let Err(e) = proto::encode_tile_part(&mut bytes, timestamp_ns, index, last, data) {
+            log::warn!("{}: frame part not sent: {e}", self.context());
+            return;
+        }
+        let item = Item::part(timestamp_ns, index, last, Arc::new(bytes));
+        for conn in read_lock(&self.conns).iter().filter(|c| c.video && c.tiles) {
+            let took = conn.push(item.clone(), self.context());
+            if index == 0 {
+                conn.took.store(took, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Before a frame in tiles of `len` tiles: the tiles some receiver
+    /// may not hold, which the frame must code too.
+    fn tiles_begin(&self, len: usize) -> TileMask {
+        let mut resend = TileMask::filled(len, false);
+        for conn in read_lock(&self.conns).iter().filter(|c| c.video && c.tiles) {
+            conn.took.store(false, Ordering::Relaxed);
+            let stale = lock(&conn.stale);
+            conn.frame_resyncs.store(stale.resyncs, Ordering::Relaxed);
+            match &stale.mask {
+                Some(mask) if mask.len() == len => resend.add(mask),
+                _ => resend = TileMask::filled(len, true),
+            }
+        }
+        resend
+    }
+
+    /// After a frame in tiles: a receiver that took it holds every tile
+    /// now; one that did not is missing the tiles that `changed`. With
+    /// `coded` false (the frame failed partway) none can be sure of any.
+    fn tiles_end(&self, changed: &TileMask, coded: bool) {
+        for conn in read_lock(&self.conns).iter().filter(|c| c.video && c.tiles) {
+            let mut stale = lock(&conn.stale);
+            // A TileResync came while the frame was coded: it may not
+            // have covered what the receiver lost.
+            if stale.resyncs != conn.frame_resyncs.load(Ordering::Relaxed) || !coded {
+                stale.mask = None;
+                continue;
+            }
+            if conn.took.load(Ordering::Relaxed) {
+                stale.mask = Some(TileMask::filled(changed.len(), false));
+            } else if let Some(mask) = stale.mask.as_mut() {
+                if mask.len() == changed.len() {
+                    mask.add(changed);
+                } else {
+                    stale.mask = None;
+                }
+            }
+        }
+    }
+
+    /// Frames in parts went to receivers that take tiles: their
+    /// references hold none of it.
+    fn tiles_lost(&self) {
+        for conn in read_lock(&self.conns).iter().filter(|c| c.video && c.tiles) {
+            lock(&conn.stale).mask = None;
+        }
+    }
+}
+
+/// Which kinds of video receivers a sender has.
+#[derive(Clone, Copy, Debug, Default)]
+struct Audience {
+    /// Some take frames in tiles.
+    tiles: bool,
+    /// Some take frames in parts but not in tiles.
+    strips: bool,
+    /// Some take whole frames.
+    whole: bool,
+}
+
+/// What a receiver's reference may lack.
+#[derive(Debug, Default)]
+struct Stale {
+    /// Tiles it may not hold; None for every tile (it has none yet, or
+    /// asked for all with a TileResync).
+    mask: Option<TileMask>,
+    /// TileResyncs it sent.
+    resyncs: u64,
 }
 
 /// Whether a receiver takes JPEG frames in parts: the one capability check.
 fn takes_parts(hello: &Hello) -> bool {
     hello.codecs.contains(&Codec::JpegStrips)
+}
+
+/// Whether a receiver takes JPEG frames in tiles (it takes parts too),
+/// unless `TELEPORT_TILES=0` turns tiles off here.
+fn takes_tiles(hello: &Hello) -> bool {
+    takes_parts(hello)
+        && hello.codecs.contains(&Codec::JpegTiles)
+        && std::env::var_os("TELEPORT_TILES").is_none_or(|v| v != "0")
 }
 
 /// Encodes frames in capture order and sends each as soon as it is done, or
@@ -702,7 +823,26 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
     // Since when quality is below the ceiling, and the lowest it went.
     let mut lowered: Option<(u64, u8)> = None;
     let mut previous_timestamp: Option<u64> = None;
-    for job in jobs.iter() {
+    // The last frame sent in tiles, which the next is compared with, and
+    // the quality, format and size it was coded with.
+    let mut previous: Option<OwnedFrame> = None;
+    let mut tiles_settings = None;
+    let mut changed = TileMask::new();
+    loop {
+        let job = match jobs.recv_timeout(Duration::from_secs(1)) {
+            Ok(job) => job,
+            // No frame for a second (no receiver takes video, or OBS
+            // stalled): the frame kept for tiles is not worth its memory.
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(old) = previous.take() {
+                    shared.holding.store(false, Ordering::Relaxed);
+                    shared.recycle(old);
+                }
+                tiles_settings = None;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         // The capture thread can be several frames ahead. Publish a
         // change only after all parts of the preceding frame were queued.
         shared.set_video_info(job.video);
@@ -738,18 +878,63 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
         };
         shared.quality.store(quality, Ordering::Relaxed);
         let started = std::time::Instant::now();
+        // Whether this frame went in tiles, and whether every tile coded.
+        let mut tiled: Option<bool> = None;
+        let mut sent_parts_to_tiles = false;
         // A panic costs the frame, not the sender (docs/DESIGN.md D7).
         let encode = std::panic::AssertUnwindSafe(|| {
             job.frame.as_frame_ref().and_then(|frame| {
-                let (parts, whole) = shared.audience();
+                let audience = shared.audience();
                 // A format that can carry alpha travels whole, colour and
                 // alpha together, even while opaque: switching paths frame
                 // by frame could show frames out of order.
-                let in_parts = parts && !frame.format().has_alpha();
+                let in_parts = (audience.tiles || audience.strips) && !frame.format().has_alpha();
+                let grid = (in_parts && audience.tiles)
+                    .then(|| media::jpeg::Encoder::tile_grid(&frame, TILE_WIDTH))
+                    .flatten();
+                let whole = audience.whole;
                 jpeg.clear();
-                let encoded = if in_parts {
-                    let mut send =
-                        |part: media::jpeg::Part<'_>| shared.send_part(job.timestamp_ns, part);
+                let encoded = if let Some(grid) = grid {
+                    let resend = shared.tiles_begin(grid.tiles());
+                    let settings = (quality, frame.format(), frame.width(), frame.height());
+                    let fresh = tiles_settings.replace(settings) != Some(settings);
+                    tiled = Some(false);
+                    let legacy = audience.strips || whole;
+                    let previous_frame = previous.as_ref().and_then(OwnedFrame::as_frame_ref);
+                    let result = encoder.encode_tiles(
+                        &frame,
+                        quality,
+                        TILE_WIDTH,
+                        previous_frame.as_ref(),
+                        Some(&resend),
+                        &mut changed,
+                        legacy.then_some(&mut jpeg),
+                        &mut |t| {
+                            shared.send_tile_part(job.timestamp_ns, t.index, t.last, t.tiles);
+                            if let Some(data) = t.legacy {
+                                let part = media::jpeg::Part {
+                                    index: t.index,
+                                    last: t.last,
+                                    data,
+                                };
+                                shared.send_part(job.timestamp_ns, part, true);
+                            }
+                        },
+                    );
+                    if fresh {
+                        // Tiles a receiver that missed this frame holds
+                        // were coded with other settings.
+                        changed.fill(grid.tiles(), true);
+                    }
+                    if let Some(coded) = tiled.as_mut() {
+                        *coded = result.is_ok();
+                    }
+                    result
+                } else if in_parts {
+                    sent_parts_to_tiles = audience.tiles;
+                    let mut send = |part: media::jpeg::Part<'_>| {
+                        shared.send_part(job.timestamp_ns, part, false)
+                    };
                     if whole {
                         encoder.encode_parts(&frame, quality, &mut jpeg, &mut send)
                     } else {
@@ -810,7 +995,27 @@ fn encode_worker(shared: &Shared, jobs: &Receiver<Job>) {
             jpeg = Vec::new();
             None
         });
-        let _ = shared.free.0.try_send(job.frame);
+        match tiled {
+            Some(coded) => {
+                shared.tiles_end(&changed, coded);
+                // The next frame in tiles is coded against this one.
+                match previous.replace(job.frame) {
+                    Some(old) => shared.recycle(old),
+                    None => shared.holding.store(true, Ordering::Relaxed),
+                }
+            }
+            None => {
+                if sent_parts_to_tiles {
+                    shared.tiles_lost();
+                }
+                shared.recycle(job.frame);
+                if let Some(old) = previous.take() {
+                    shared.holding.store(false, Ordering::Relaxed);
+                    shared.recycle(old);
+                }
+                tiles_settings = None;
+            }
+        }
         if let Some((bytes, in_parts)) = whole {
             // Receivers that took this frame in parts have it already.
             let item = Item::video(job.timestamp_ns, true, bytes);
@@ -1077,7 +1282,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         addr,
         hello.name.clone(),
         socket.try_clone().ok(),
-        takes_parts(&hello),
+        (takes_parts(&hello), takes_tiles(&hello)),
         hello.codecs.contains(&Codec::AudioTiming),
         subscribe,
     ));
@@ -1158,6 +1363,11 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             Ok(Some(Message::KeyframeRequest)) => {
                 let _stream = lock(&shared.stream);
                 shared.send_gop(&conn);
+            }
+            Ok(Some(Message::TileResync)) if conn.tiles => {
+                let mut stale = lock(&conn.stale);
+                stale.mask = None;
+                stale.resyncs += 1;
             }
             Ok(Some(_)) => continue,
             Err(_) => break,
@@ -1348,6 +1558,14 @@ struct Conn {
     name: String,
     /// Takes JPEG frames in parts.
     parts: bool,
+    /// Takes JPEG frames in tiles.
+    tiles: bool,
+    /// What its reference may lack.
+    stale: Mutex<Stale>,
+    /// Its `stale.resyncs` when the frame being coded began.
+    frame_resyncs: AtomicU64,
+    /// Whether it took the frame in tiles being coded.
+    took: AtomicBool,
     /// Takes sender `AudioTiming` telemetry messages.
     audio_timing: bool,
     /// Takes video, and these audio tracks (bit n is mix n + 1).
@@ -1434,7 +1652,7 @@ impl Conn {
         addr: SocketAddr,
         name: String,
         socket: Option<TcpStream>,
-        parts: bool,
+        (parts, tiles): (bool, bool),
         audio_timing: bool,
         subscribe: Subscribe,
     ) -> Conn {
@@ -1442,6 +1660,10 @@ impl Conn {
             addr,
             name,
             parts,
+            tiles,
+            stale: Mutex::new(Stale::default()),
+            frame_resyncs: AtomicU64::new(0),
+            took: AtomicBool::new(false),
             audio_timing,
             video: subscribe.video,
             tracks: subscribe.tracks,
@@ -1511,7 +1733,8 @@ impl Conn {
     /// hard message cap. A frame in parts is kept or dropped whole, at its
     /// first part, so a receiver never gets half a frame. Audio goes ahead
     /// of queued video ([`Queue::audio_slot`]); everything else in order.
-    fn push(&self, item: Item, context: &str) {
+    /// Returns whether the item was queued.
+    fn push(&self, item: Item, context: &str) -> bool {
         let mut queue = lock(&self.queue);
         if item.continues() {
             if queue.taking == Some(item.timestamp_ns) {
@@ -1521,8 +1744,9 @@ impl Conn {
                 queue.continuations += 1;
                 queue.items.push_back(item);
                 self.ready.notify_one();
+                return true;
             }
-            return;
+            return false;
         }
         if item.kind == Kind::Video {
             // A new frame: the one before it, if unfinished, is over.
@@ -1551,12 +1775,12 @@ impl Conn {
                 self.awaiting_keyframe.store(true, Ordering::Relaxed);
             }
             self.lagging.hit(format_args!("{context} → {}", self.addr));
-            return;
+            return false;
         }
         if item.kind == Kind::Video && self.awaiting_keyframe.load(Ordering::Relaxed) {
             if !item.keyframe {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             self.awaiting_keyframe.store(false, Ordering::Relaxed);
         }
@@ -1574,6 +1798,7 @@ impl Conn {
             queue.items.push_back(item);
         }
         self.ready.notify_one();
+        true
     }
 
     /// Keeps a report and notes what it says for the quality governor.
@@ -1959,7 +2184,7 @@ mod tests {
             ([127, 0, 0, 1], 1).into(),
             "test".into(),
             None,
-            true,
+            (true, false),
             true,
             Subscribe {
                 video: true,

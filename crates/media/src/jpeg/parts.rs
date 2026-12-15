@@ -196,13 +196,13 @@ impl PartedFrame {
         if last {
             lock(&self.inner.state).last_added = Some(Instant::now());
         }
-        DecodeThreads::submit(Task {
+        DecodeThreads::submit_job(Job::Strip(Task {
             frame: self.inner.clone(),
             k,
             part,
             range,
             target,
-        });
+        }));
         Ok(())
     }
 
@@ -311,7 +311,7 @@ impl Inner {
 }
 
 /// One strip to decode.
-struct Task {
+pub(super) struct Task {
     frame: Arc<Inner>,
     k: usize,
     /// The strip's part; None for the first, kept in `frame`.
@@ -372,13 +372,28 @@ impl Task {
     }
 }
 
+/// Work for the decode threads.
+pub(super) enum Job {
+    Strip(Task),
+    Tile(super::tiles::TileTask),
+}
+
+impl Job {
+    fn run(self, lane: &mut Option<DecodeLane>) {
+        match self {
+            Job::Strip(task) => task.run(lane),
+            Job::Tile(task) => task.run(lane),
+        }
+    }
+}
+
 /// Strip decoders shared by every [`PartDecoder`] in the process. Parts
 /// arrive at network pace, so these threads wait on a queue of their own
 /// rather than on the encoder's crew, whose threads must never wait on the
 /// network.
-struct DecodeThreads {
+pub(super) struct DecodeThreads {
     stopping: AtomicBool,
-    queue: Mutex<VecDeque<Task>>,
+    queue: Mutex<VecDeque<Job>>,
     ready: Condvar,
 }
 
@@ -415,8 +430,9 @@ impl DecodeThreads {
         (pool.count() > 0).then(|| pool.shared.clone())
     }
 
-    /// Decodes `task` on a decode thread, or here on a one-core machine.
-    fn submit(task: Task) {
+    /// Runs `task` on a decode thread, or here on a one-core machine. Jobs
+    /// start in the order they were submitted.
+    pub(super) fn submit_job(task: Job) {
         match DecodeThreads::get() {
             Some(threads) => {
                 lock(&threads.queue).push_back(task);

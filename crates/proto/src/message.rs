@@ -32,6 +32,12 @@ pub enum Codec {
     /// persistent audio buffering. Senders before it read it as `Unknown`
     /// and ignore it.
     AudioTiming,
+    /// Not a stream codec but a receiver capability: listed in a receiver's
+    /// `Hello` beside [`Codec::JpegStrips`], it takes JPEG frames in tiles
+    /// ([`VideoPart::tiles`]) and answers a broken reference with
+    /// [`Message::TileResync`]. Senders before it read it as `Unknown` and
+    /// ignore it.
+    JpegTiles,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -45,6 +51,7 @@ impl Codec {
             4 => Codec::JpegStrips,
             5 => Codec::Subscribe,
             6 => Codec::Reports,
+            7 => Codec::JpegTiles,
             8 => Codec::NoVideo,
             9 => Codec::AudioTiming,
             other => Codec::Unknown(other),
@@ -59,6 +66,7 @@ impl Codec {
             Codec::JpegStrips => 4,
             Codec::Subscribe => 5,
             Codec::Reports => 6,
+            Codec::JpegTiles => 7,
             Codec::NoVideo => 8,
             Codec::AudioTiming => 9,
             Codec::Unknown(id) => id,
@@ -75,6 +83,7 @@ impl Codec {
             Codec::JpegStrips
             | Codec::Subscribe
             | Codec::Reports
+            | Codec::JpegTiles
             | Codec::NoVideo
             | Codec::AudioTiming
             | Codec::Unknown(_) => None,
@@ -202,6 +211,10 @@ pub struct VideoPart {
     pub timestamp_ns: u64,
     pub index: u16,
     pub last: bool,
+    /// The part is a strip of a frame in tiles (`media::jpeg::TileDecoder`
+    /// reads it), not a byte range of a JPEG. Only to receivers that list
+    /// [`Codec::JpegTiles`].
+    pub tiles: bool,
     pub data: Vec<u8>,
 }
 
@@ -333,4 +346,9 @@ pub enum Message {
     Subscribe(Subscribe),
     ReceiverReport(ReceiverReport),
     AudioTiming(AudioTiming),
+    /// From a receiver taking frames in tiles whose reference lost tiles
+    /// (a frame that never fully arrived or failed to decode): code every
+    /// tile in its next frame. Empty payload. Sent only by receivers that
+    /// were sent tiles, so only to senders that understand it.
+    TileResync,
 }

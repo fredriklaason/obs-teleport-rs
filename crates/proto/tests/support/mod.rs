@@ -20,6 +20,8 @@ pub fn golden_messages() -> Vec<(&'static str, Message)> {
         ("video", video(b"\xff\xd8 jpeg bytes \xff\xd9".to_vec())),
         ("video_alpha", video_alpha()),
         ("video_part", video_part()),
+        ("video_part_tiles", video_part_tiles()),
+        ("tile_resync", Message::TileResync),
         ("audio", audio()),
         (
             "bye",
@@ -103,7 +105,18 @@ pub fn video_part() -> Message {
         timestamp_ns: 1_234_567_890_789,
         index: 3,
         last: true,
+        tiles: false,
         data: b"\xff\xd2 strip 3 \xff\xd9".to_vec(),
+    })
+}
+
+pub fn video_part_tiles() -> Message {
+    Message::VideoPart(VideoPart {
+        timestamp_ns: 1_234_567_890_789,
+        index: 2,
+        last: false,
+        tiles: true,
+        data: b"\x00\x05\x00\x14\x00\x00 run".to_vec(),
     })
 }
 

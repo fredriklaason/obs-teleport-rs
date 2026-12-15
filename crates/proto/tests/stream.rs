@@ -228,7 +228,7 @@ fn video_whose_alpha_length_leaves_no_alpha_is_malformed() {
 fn a_video_part_with_unknown_flags_is_malformed() {
     // Header (8), timestamp (8), index (2), then the flags.
     let mut bytes = support::encoded(&support::video_part());
-    bytes[18] = 0b10;
+    bytes[18] = 0b100;
     let result = read_message(&mut bytes.as_slice());
     assert!(
         matches!(result, Err(ReadError::Malformed { .. })),
@@ -242,6 +242,7 @@ fn a_video_part_over_the_video_limit_is_not_encoded() {
         timestamp_ns: 1,
         index: 0,
         last: false,
+        tiles: false,
         data: vec![0; limits::VIDEO as usize],
     });
     assert!(matches!(

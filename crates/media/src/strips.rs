@@ -61,19 +61,19 @@ pub(crate) fn plan(
 
 /// Where the parts of a JPEG's header are, up to its scan.
 #[derive(Debug)]
-struct Header {
+pub(crate) struct Header {
     /// The SOF segment: from its marker to the end of the segment.
-    sof: (usize, usize),
-    /// Offset of the frame height in the SOF segment.
-    height_at: usize,
-    width: usize,
-    height: usize,
+    pub sof: (usize, usize),
+    /// Offset of the frame height in the SOF segment (the width follows).
+    pub height_at: usize,
+    pub width: usize,
+    pub height: usize,
     /// MCU size in pixels.
-    mcu: (usize, usize),
+    pub mcu: (usize, usize),
     /// Offset of the two-byte restart interval in the last DRI segment.
-    restart_at: Option<usize>,
+    pub restart_at: Option<usize>,
     /// The SOS segment: from its marker to the first entropy-coded byte.
-    sos: (usize, usize),
+    pub sos: (usize, usize),
 }
 
 /// A whole JPEG: its header and the offset of its closing EOI marker.
@@ -103,7 +103,7 @@ const MAX_STRIPS: usize = crate::jpeg::MAX_PARTS;
 /// [`MAX_HEADER`], or a marker libjpeg-turbo reads without a length (fill
 /// bytes, TEM, RSTn, SOI): every segment must look the same to this walk
 /// as to the decoder.
-fn header(jpeg: &[u8]) -> Option<Header> {
+pub(crate) fn header(jpeg: &[u8]) -> Option<Header> {
     if jpeg.get(..2)? != [0xFF, 0xD8] {
         return None;
     }
@@ -176,6 +176,14 @@ fn layout(jpeg: &[u8]) -> Option<Layout> {
     let header = header(jpeg)?;
     let eoi = jpeg.len() - 2;
     (header.sos.1 <= eoi).then_some(Layout { header, eoi })
+}
+
+/// A whole single-scan JPEG's header and the range of its entropy-coded
+/// data (after SOS, before EOI).
+pub(crate) fn scan(jpeg: &[u8]) -> Option<(Header, std::ops::Range<usize>)> {
+    let Layout { header, eoi } = layout(jpeg)?;
+    let start = header.sos.1;
+    Some((header, start..eoi))
 }
 
 /// Appends part `k` of `count` of a stitched JPEG to `out`: `strip` is strip
