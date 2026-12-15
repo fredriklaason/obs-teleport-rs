@@ -17,8 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="assets/readme/stk-1440p-received.png"><img src="assets/readme/stk-1440p-received.png" width="880" alt="Two karts racing down a tree-lined straight in SuperTuxKart, decoded by Teleport RS at JPEG quality 90"></a><br>
-  <sub>SuperTuxKart at 1440p60 · Teleport RS 1.8.0 · JPEG 90 · <a href="assets/readme/stk-1440p-received.png">Open the full 2560 × 1440 frame</a></sub>
+  <img src="assets/readme/hero.webp" width="880" alt="Two OBS windows side by side, joined by the Teleport RS logo. The gaming PC's OBS runs the game scene. The streaming PC's OBS shows the same picture from a Teleport RS source called Gaming PC, with separate Game, Chat and Music tracks in its mixer, and is live.">
 </p>
 
 Keep your scenes and hotkeys on the gaming PC. Use the streaming PC to mix
@@ -104,7 +103,7 @@ the difference eight times. Black means the pixels match.
 The source is [SuperTuxKart 2.x GP by kimden STK](https://commons.wikimedia.org/wiki/File%3ASuperTuxKart_2.x_GP_with_24%25_handicap_and_road_tracks_%28open_source_Mario_Kart-like_Linux_game%29.webm),
 licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 We decoded the recording to NV12, passed the frames through Teleport RS
-and saved the full frame, crops and difference maps as lossless PNGs.
+and saved the [full frame](assets/readme/stk-1440p-received.png), crops and difference maps as lossless PNGs.
 [Reproduce the comparison](docs/HARNESS.md#gameplay-screenshots).
 
 ## Which network?
