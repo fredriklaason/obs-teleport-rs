@@ -23,6 +23,8 @@ enum Event {
         width: u32,
         height: u32,
         luma: u8,
+        /// The luma at the end of the first row.
+        end_luma: u8,
         format: PixelFormat,
         full_range: bool,
         /// The first and last alpha samples, for formats with alpha.
@@ -90,6 +92,7 @@ impl FrameSink for Recorder {
         _transfer: proto::Transfer,
     ) {
         let luma = frame.planes()[0].data[0];
+        let end_luma = frame.planes()[0].data[frame.width() as usize - 1];
         let alpha = (frame.format() == PixelFormat::I40a).then(|| {
             let plane = &frame.planes()[3];
             let last = (frame.height() as usize - 1) * plane.linesize + frame.width() as usize - 1;
@@ -100,6 +103,7 @@ impl FrameSink for Recorder {
             width: frame.width(),
             height: frame.height(),
             luma,
+            end_luma,
             format: frame.format(),
             full_range: color.full_range,
             alpha,
@@ -555,6 +559,64 @@ fn frames_pushed_without_a_copy_arrive_and_the_caller_gets_a_spare() {
             "frame {i}: luma {luma}, want {want}"
         );
     }
+}
+
+/// `count` 1920×1080 frames of noise, slow to code, to push at once.
+fn noise_frames(count: usize) -> Vec<OwnedFrame> {
+    let mut state = 0x9E37_79B9u32;
+    (0..count)
+        .map(|_| {
+            let mut frame = OwnedFrame::new();
+            let (pixels, _) = frame
+                .packed_mut(PixelFormat::BgrxJfif, 1920, 1080)
+                .expect("a packed format");
+            for chunk in pixels.chunks_mut(4) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            frame
+        })
+        .collect()
+}
+
+/// Pushes `frames` back to back; returns how many the sender dropped.
+fn burst(sender: &Sender, frames: &mut [OwnedFrame]) -> u64 {
+    let before = sender.dropped_frames();
+    let start = engine::clock::now();
+    for (i, frame) in frames.iter_mut().enumerate() {
+        sender.push_owned_video(frame, start + i as u64 * 16_666_667, &color());
+    }
+    sender.dropped_frames() - before
+}
+
+/// The sender holds four frames (one coding, three waiting) and drops new
+/// ones beyond that; it keeps one more only while it codes frames in tiles,
+/// for the frame the next is compared with.
+#[test]
+fn a_burst_of_frames_fills_four_frames_and_one_more_only_for_tiles() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let strips = sender(&discovery, "frames-in-flight");
+    let mut codecs = released_receiver_codecs();
+    codecs.push(Codec::JpegStrips);
+    let mut stream = hand_receiver(&strips, codecs);
+    // Once a frame went out, the receiver surely counts as taking video.
+    let mut first = noise_frames(1);
+    assert_eq!(burst(&strips, &mut first), 0);
+    assert_eq!(read_video(&mut stream, 1, WAIT).len(), 1);
+    let mut frames = noise_frames(12);
+    assert_eq!(burst(&strips, &mut frames), 8);
+
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let tiled = sender(&discovery, "frames-in-flight-tiles");
+    let mut tiles = hand_receiver(&tiled, tile_codecs());
+    let mut first = noise_frames(1);
+    assert_eq!(burst(&tiled, &mut first), 0);
+    read_tiles(&mut tiles, 1);
+    // The encoder holds the first frame now, and takes four more.
+    let mut frames = noise_frames(12);
+    assert_eq!(burst(&tiled, &mut frames), 8);
 }
 
 fn held_receiver(
@@ -1729,6 +1791,528 @@ fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
     }
 }
 
+// ---- Frames in tiles (Codec::JpegTiles) ----
+
+/// A tile part's tiles and how many of them it codes.
+fn tiles_coded(part: &[u8]) -> (usize, usize) {
+    let u16_at = |at: usize| usize::from(u16::from_le_bytes([part[at], part[at + 1]]));
+    let mut at = 1;
+    if part[0] & 1 != 0 {
+        at += 2 + u16_at(1) + 4;
+    }
+    let tiles = u16_at(at);
+    let mask = &part[at + 2..at + 2 + tiles.div_ceil(8)];
+    let coded = mask.iter().map(|b| b.count_ones() as usize).sum();
+    (tiles, coded)
+}
+
+/// Reads frames in tiles from `stream` until `frames` are complete: per
+/// frame, its tiles, the tiles it codes and its bytes.
+fn read_tiles(stream: &mut TcpStream, frames: usize) -> Vec<(usize, usize, usize)> {
+    let mut arrived = Vec::new();
+    let mut frame = (0, 0, 0);
+    while arrived.len() < frames {
+        match proto::read_message(stream) {
+            Ok(Some(Message::VideoPart(part))) => {
+                assert!(part.tiles, "a part not in tiles");
+                let (tiles, coded) = tiles_coded(&part.data);
+                frame = (frame.0 + tiles, frame.1 + coded, frame.2 + part.data.len());
+                if part.last {
+                    arrived.push(std::mem::take(&mut frame));
+                }
+            }
+            Ok(Some(Message::Video(_))) => panic!("a frame arrived whole"),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => panic!("stream ended after {arrived:?}"),
+        }
+    }
+    arrived
+}
+
+fn tile_codecs() -> Vec<Codec> {
+    let mut codecs = released_receiver_codecs();
+    codecs.extend([Codec::JpegStrips, Codec::JpegTiles]);
+    codecs
+}
+
+#[test]
+fn a_receiver_that_takes_tiles_gets_only_what_changed_and_everything_after_a_resync() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "tiles");
+    let mut stream = hand_receiver(&sender, tile_codecs());
+
+    let start = engine::clock::now();
+    let push = |n: u32, seed: u32| push_noise(&sender, seed, start + u64::from(n) * 16_666_667);
+    push(0, 1);
+    let first = read_tiles(&mut stream, 1)[0];
+    assert_eq!(first.0, first.1, "the first frame codes every tile");
+    push(1, 1);
+    let still = read_tiles(&mut stream, 1)[0];
+    assert_eq!(still.1, 0, "a frame like the last codes no tile");
+    assert!(still.2 < first.2 / 50, "{still:?} against {first:?}");
+
+    proto::write_message(&mut stream, &Message::TileResync).unwrap();
+    // The sender reads the request on another thread.
+    std::thread::sleep(Duration::from_millis(200));
+    push(2, 1);
+    let resent = read_tiles(&mut stream, 1)[0];
+    assert_eq!(resent.0, resent.1, "a resync codes every tile");
+    push(3, 1);
+    assert_eq!(read_tiles(&mut stream, 1)[0].1, 0);
+}
+
+#[test]
+fn beside_receivers_of_strips_or_whole_frames_one_that_takes_tiles_gets_every_tile() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "tiles-and-others");
+    let mut tiles = hand_receiver(&sender, tile_codecs());
+    let mut codecs = released_receiver_codecs();
+    codecs.push(Codec::JpegStrips);
+    let mut strips = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    let mut whole = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+    for (stream, codecs) in [
+        (&mut strips, codecs),
+        (&mut whole, released_receiver_codecs()),
+    ] {
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let hello = Hello {
+            protocol: proto::PROTOCOL_VERSION,
+            plugin_version: "hand".into(),
+            id: "hand".into(),
+            name: "hand".into(),
+            codecs,
+            auth: proto::announce::Auth::Open,
+        };
+        proto::write_message(stream, &Message::Hello(hello)).unwrap();
+        assert!(matches!(
+            proto::read_message(stream).unwrap(),
+            Some(Message::Hello(_))
+        ));
+        proto::write_message(stream, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
+    }
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() < 3 {
+        assert!(Instant::now() < deadline, "never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    for i in 0..3u8 {
+        // The same picture twice, then another.
+        push_frame(&sender, 60 + 60 * (i / 2), engine::clock::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // One coding serves every receiver: the tiles one gets every tile.
+    let frames = read_tiles(&mut tiles, 3);
+    assert!(frames.iter().all(|f| f.0 == f.1), "{frames:?}");
+    for (name, stream) in [("strips", &mut strips), ("whole", &mut whole)] {
+        let arrived = read_video(stream, 3, WAIT);
+        assert_eq!(arrived.len(), 3, "{name}: {arrived:?}");
+        for (i, (_, arrival)) in arrived.iter().enumerate() {
+            let jpeg = match arrival {
+                Arrival::Parts(_, jpeg) if name == "strips" => jpeg,
+                Arrival::Whole(jpeg) if name == "whole" => jpeg,
+                _ => panic!("{name}: frame {i} arrived as {arrival:?}"),
+            };
+            let luma = i32::from(first_luma(jpeg));
+            let want = 60 + 60 * (i as i32 / 2);
+            assert!((luma - want).abs() <= 2, "{name}: frame {i}: luma {luma}");
+        }
+    }
+}
+
+/// A peer that lists tiles but takes no video holds no reference, and must
+/// not make the sender code every tile for the receivers that do.
+#[test]
+fn a_peer_that_lists_tiles_but_takes_no_video_does_not_force_every_tile() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "tiles-and-audio-only");
+    let mut stream = hand_receiver(&sender, tile_codecs());
+    let _audio = subscribed_hand_receiver_listing(
+        &sender,
+        proto::Subscribe {
+            video: false,
+            tracks: 1,
+        },
+        tile_codecs(),
+    );
+    let start = engine::clock::now();
+    for n in 0..3u32 {
+        push_noise(&sender, 1, start + u64::from(n) * 16_666_667);
+        let frame = read_tiles(&mut stream, 1)[0];
+        if n == 0 {
+            assert_eq!(frame.0, frame.1, "the first frame codes every tile");
+        } else {
+            assert_eq!(frame.1, 0, "frame {n} like the last codes {frame:?}");
+        }
+    }
+}
+
+/// Frame `i` of a 960×544 I420 scene: four flat 128-pixel columns on the
+/// left as in frame `columns` (column `c` changes every `c + 1` frames,
+/// its luma is [`column_luma`]), and noise to the right that changes every
+/// frame, so each frame codes large.
+fn push_columns(sender: &Sender, i: usize, columns: usize, timestamp_ns: u64) {
+    let (w, h) = (960usize, 544usize);
+    let mut state = (i as u32).wrapping_mul(2_654_435_761) | 1;
+    let mut y = vec![0u8; w * h];
+    for row in y.chunks_mut(w) {
+        for (x, s) in row.iter_mut().enumerate() {
+            *s = if x < 512 {
+                column_luma(x / 128, columns)
+            } else {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            };
+        }
+    }
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&frame, timestamp_ns, &color());
+}
+
+/// The luma of flat column `c` in frame `i` of [`push_columns`].
+fn column_luma(c: usize, i: usize) -> u8 {
+    40 + 12 * ((i / (c + 1)) % 16) as u8
+}
+
+/// Decodes a frame in tiles with `decoder`; its luma plane and row length.
+fn decode_tiles(
+    decoder: &mut engine::media::jpeg::TileDecoder,
+    parts: Vec<proto::VideoPart>,
+) -> Result<(Vec<u8>, usize), engine::media::jpeg::Error> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut parts = parts.into_iter();
+    let first = parts.next().unwrap();
+    let frame = decoder.start(
+        first.data,
+        first.last,
+        Some(OwnedFrame::new()),
+        move |f, r| {
+            let _ = tx.send((f, r));
+        },
+    );
+    if let Some(mut frame) = frame {
+        for part in parts {
+            frame.add(part.index, part.last, part.data).unwrap();
+        }
+    }
+    let (frame, result) = rx.recv_timeout(WAIT).unwrap();
+    result?;
+    let frame = frame.unwrap();
+    let plane = frame.plane(0).unwrap();
+    Ok((plane.data.to_vec(), plane.linesize))
+}
+
+/// The sender's queue drops frames for a receiver of tiles that falls
+/// behind: the frames it then takes code the tiles it missed, so each
+/// decodes from its reference to the picture pushed.
+#[test]
+fn after_the_sender_drops_frames_in_tiles_the_next_codes_what_was_missed() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "tiles-dropped");
+    let mut stream = hand_receiver(&sender, tile_codecs());
+    // Not reading, as in a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one.
+    let start = engine::clock::now();
+    let stamp = |i: usize| start + i as u64 * 16_666_667;
+    let dropped = || sender.receivers().first().map_or(0, |r| r.dropped_frames);
+    let mut pushed = 0;
+    while pushed < 240 && dropped() == 0 {
+        push_columns(&sender, pushed, pushed, stamp(pushed));
+        pushed += 1;
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    assert!(dropped() > 0, "the receiver never fell behind");
+    // The frames after the drop keep the columns of the last frame pushed,
+    // dropped as the receiver lagged: they change nothing there, so only
+    // the receiver's mask makes them code what it missed.
+    let held = pushed - 1;
+    let columns = |i: usize| i.min(held);
+    let mut decoder = engine::media::jpeg::TileDecoder::new().unwrap();
+    let mut checked = Vec::new();
+    // Reads the next frame, or None after `quiet` without one.
+    let read_frame = |stream: &mut TcpStream, quiet: Duration| {
+        stream.set_read_timeout(Some(quiet)).unwrap();
+        let mut parts = Vec::new();
+        loop {
+            match proto::read_message(stream) {
+                Ok(Some(Message::VideoPart(part))) => {
+                    assert!(part.tiles);
+                    let last = part.last;
+                    parts.push(part);
+                    if last {
+                        return Some(parts);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    assert!(parts.is_empty(), "a frame ended without its last part");
+                    return None;
+                }
+            }
+        }
+    };
+    let mut check = |frame: Vec<proto::VideoPart>, checked: &mut Vec<usize>| {
+        let i = ((frame[0].timestamp_ns - start + MS) / 16_666_667) as usize;
+        let (luma, linesize) =
+            decode_tiles(&mut decoder, frame).unwrap_or_else(|e| panic!("frame {i}: {e}"));
+        for c in 0..4 {
+            let shown = luma[100 * linesize + c * 128 + 64];
+            let want = column_luma(c, columns(i));
+            assert!(
+                shown.abs_diff(want) <= 2,
+                "frame {i}: column {c} shows {shown}, pushed {want}"
+            );
+        }
+        checked.push(i);
+    };
+    // What the sender queued, then frames after the drop, one at a time.
+    while let Some(frame) = read_frame(&mut stream, Duration::from_millis(300)) {
+        check(frame, &mut checked);
+    }
+    for _ in 0..10 {
+        push_columns(&sender, pushed, held, stamp(pushed));
+        pushed += 1;
+        let frame = read_frame(&mut stream, WAIT).expect("a frame after the drop");
+        check(frame, &mut checked);
+    }
+    let skipped = checked.windows(2).filter(|w| w[1] > w[0] + 1).count();
+    assert!(skipped > 0, "no frame was dropped between {checked:?}");
+    assert!(checked.len() > 10, "{checked:?}");
+}
+
+/// A 256×64 I420 frame whose left half has luma `left` and right half
+/// `right`: two tiles of 128 pixels.
+fn push_halves(sender: &Sender, left: u8, right: u8, timestamp_ns: u64) {
+    let (w, h) = (256usize, 64usize);
+    let y: Vec<u8> = (0..w * h)
+        .map(|i| if i % w < w / 2 { left } else { right })
+        .collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    sender.push_video(&frame, timestamp_ns, &color());
+}
+
+#[test]
+fn a_receiver_that_takes_tiles_shows_the_unchanged_tiles_it_holds() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "tiles-shown");
+    let sink = Arc::new(Recorder::default());
+    let started = Instant::now();
+    let _receiver = receiver(&discovery, sender.port(), sink.clone());
+    wait_connected(&sender, &[&sink]);
+    wait_clock_settled(&sender, started);
+
+    let start = engine::clock::now();
+    let frames = 8u8;
+    for i in 0..frames {
+        // The left tile stays; the right one changes every frame.
+        push_halves(&sender, 50, 40 + 20 * i, start + u64::from(i) * 16_666_667);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let events = sink.wait_for("the last frame", |events| {
+        events.iter().any(|e| matches!(e, Event::Video { end_luma, .. } if end_luma.abs_diff(40 + 20 * (frames - 1)) <= 2))
+    });
+    let shown: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Video {
+                timestamp_ns,
+                luma,
+                end_luma,
+                ..
+            } => Some((*timestamp_ns, *luma, *end_luma)),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.len() > 1, "{shown:?}");
+    for &(timestamp_ns, left, right) in &shown {
+        let i = ((timestamp_ns + 8 * MS - start) / 16_666_667) as u8;
+        assert!(left.abs_diff(50) <= 2, "frame {i}: left {left}");
+        assert!(right.abs_diff(40 + 20 * i) <= 2, "frame {i}: right {right}");
+    }
+}
+
+/// A `w`×`h` I420 frame of luma noise coded in tiles with every tile
+/// coded, as (index, last, bytes) parts.
+fn noise_tiles(w: usize, h: usize, seed: u32) -> Vec<(u16, bool, Vec<u8>)> {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    let y: Vec<u8> = (0..w * h)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let planes = [
+        Plane {
+            data: &y,
+            linesize: w,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+        Plane {
+            data: &uv,
+            linesize: w / 2,
+        },
+    ];
+    let frame = FrameRef::new(PixelFormat::I420, w as u32, h as u32, &planes).unwrap();
+    let mut parts = Vec::new();
+    engine::media::jpeg::Encoder::new()
+        .unwrap()
+        .encode_tiles(
+            &frame,
+            95,
+            engine::media::jpeg::TILE_WIDTH,
+            None,
+            None,
+            &mut engine::media::jpeg::TileMask::new(),
+            None,
+            &mut |t| parts.push((t.index, t.last, t.tiles.to_vec())),
+        )
+        .unwrap();
+    parts
+}
+
+fn send_tile_parts(
+    stream: &Mutex<TcpStream>,
+    timestamp_ns: u64,
+    parts: &[(u16, bool, Vec<u8>)],
+) -> bool {
+    let mut stream = stream.lock().unwrap();
+    parts.iter().all(|(index, last, data)| {
+        let part = proto::VideoPart {
+            timestamp_ns,
+            index: *index,
+            last: *last,
+            tiles: true,
+            data: data.clone(),
+        };
+        proto::write_message(&mut *stream, &Message::VideoPart(part)).is_ok()
+    })
+}
+
+/// Frames in tiles arriving far faster than the receiver decodes them:
+/// as with plain strips (docs/DESIGN.md §8), it drops frames rather than
+/// queue decode work without end, so a frame sent after the burst is
+/// shown promptly instead of behind every frame of it.
+#[test]
+fn a_receiver_of_tiles_that_cannot_keep_up_drops_frames_and_stays_current() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, receiver, ..) = hand_sender_for(
+        &sink,
+        true,
+        engine::AudioWanted::Track(AUDIO_TRACK),
+        vec![Codec::Jpeg],
+    );
+    // Every tile coded, so any frame the receiver takes can be shown.
+    let parts = noise_tiles(960, 544, 7);
+    let writer = Mutex::new(stream.try_clone().unwrap());
+    let done = AtomicBool::new(false);
+    let resyncs = AtomicUsize::new(0);
+    let (sent, delay) = std::thread::scope(|scope| {
+        // Stops the reader even when an assertion below fails.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let stop = Stop(&done);
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                match proto::read_message(&mut stream) {
+                    Ok(Some(Message::Ping(ping))) => {
+                        let now = engine::clock::now();
+                        let pong = Message::Pong(proto::Pong {
+                            t1: ping.t1,
+                            t2: now,
+                            t3: now,
+                        });
+                        let _ = proto::write_message(&mut *writer.lock().unwrap(), &pong);
+                    }
+                    Ok(Some(Message::TileResync)) => {
+                        resyncs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => return,
+                }
+            }
+        });
+        // A second of frames as fast as the receiver reads them.
+        let burst = Instant::now();
+        let mut sent = 0;
+        while burst.elapsed() < Duration::from_secs(1) {
+            assert!(send_tile_parts(&writer, engine::clock::now(), &parts));
+            sent += 1;
+        }
+        // Then a frame every 50 ms until one of them is shown.
+        let first = engine::clock::now();
+        let asked = Instant::now();
+        let deadline = asked + WAIT;
+        let shown = |events: &[Event]| {
+            Recorder::videos(events)
+                .iter()
+                .any(|&(timestamp_ns, _)| timestamp_ns >= first)
+        };
+        let mut timestamp_ns = first;
+        loop {
+            assert!(send_tile_parts(&writer, timestamp_ns, &parts));
+            std::thread::sleep(Duration::from_millis(50));
+            if shown(&sink.events.lock().unwrap()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no frame after the burst shown");
+            timestamp_ns = engine::clock::now();
+        }
+        let delay = asked.elapsed();
+        drop(stop);
+        (sent, delay)
+    });
+    let dropped = receiver.stats().map_or(0, |s| s.dropped_frames);
+    eprintln!(
+        "{sent} frames in the burst, {dropped} dropped, {} resyncs; shown {delay:?} after it",
+        resyncs.load(Ordering::Relaxed)
+    );
+    assert!(
+        delay < Duration::from_secs(1),
+        "shown {delay:?} after the burst"
+    );
+}
+
 #[test]
 fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
     let discovery = Arc::new(Discovery::new().unwrap());
@@ -1997,6 +2581,7 @@ fn send_parts(stream: &mut TcpStream, timestamp_ns: u64, parts: &[(u16, bool, Ve
                 timestamp_ns,
                 index: *index,
                 last: *last,
+                tiles: false,
                 data: data.clone(),
             }),
         )
@@ -2349,6 +2934,16 @@ fn an_audio_only_receiver_gets_its_track_and_no_video_beside_a_video_receiver() 
 
 /// A receiver written by hand that subscribes before its first Ping.
 fn subscribed_hand_receiver(sender: &Sender, subscribe: proto::Subscribe) -> TcpStream {
+    subscribed_hand_receiver_listing(sender, subscribe, released_receiver_codecs())
+}
+
+/// [`subscribed_hand_receiver`] that lists `codecs` in its Hello.
+fn subscribed_hand_receiver_listing(
+    sender: &Sender,
+    subscribe: proto::Subscribe,
+    codecs: Vec<Codec>,
+) -> TcpStream {
+    let before = sender.receiver_count();
     let mut stream = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     proto::write_message(
@@ -2358,7 +2953,7 @@ fn subscribed_hand_receiver(sender: &Sender, subscribe: proto::Subscribe) -> Tcp
             plugin_version: "hand".into(),
             id: "hand".into(),
             name: "hand".into(),
-            codecs: released_receiver_codecs(),
+            codecs,
             auth: proto::announce::Auth::Open,
         }),
     )
@@ -2370,7 +2965,7 @@ fn subscribed_hand_receiver(sender: &Sender, subscribe: proto::Subscribe) -> Tcp
     proto::write_message(&mut stream, &Message::Subscribe(subscribe)).unwrap();
     proto::write_message(&mut stream, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
     let deadline = Instant::now() + WAIT;
-    while sender.receiver_count() == 0 {
+    while sender.receiver_count() == before {
         assert!(Instant::now() < deadline, "never registered");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2974,6 +3569,88 @@ fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
         stop.store(true, Ordering::Release);
     });
     drop(receiver);
+}
+
+/// Frames in tiles across a failover: the left tile changes every tenth
+/// frame, the right one every frame, so most frames skip the left one. The
+/// connection over the new path starts from a frame of every tile, and
+/// every frame shown on either side of the move holds both tiles as pushed.
+#[test]
+fn a_receiver_of_tiles_that_fails_over_shows_every_tile_as_pushed() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = path_sender("tiles-failover-paths", "tiles failover", false);
+    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sink = Arc::new(Recorder::default());
+    let id = "tiles-failover-paths";
+    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    wait_connected(&sender, &[&sink]);
+    let _others = announce_other_paths(&discovery, id, sender.port());
+
+    let pushed = Mutex::new(Vec::<(u64, u8, u8)>::new());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                let left = 60 + 40 * ((i / 10) % 4) as u8;
+                let right = 40 + 4 * (i % 50) as u8;
+                let now = engine::clock::now();
+                push_halves(&sender, left, right, now);
+                pushed.lock().unwrap().push((now, left, right));
+                i += 1;
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+        wait_for_frame_since(&sink, engine::clock::now());
+        std::thread::sleep(Duration::from_millis(500));
+        wired.set_silent(true);
+        wait_for_frame_over_connection(&sink, 2);
+        // A second of frames over the new path, through several changes of
+        // the left tile.
+        std::thread::sleep(Duration::from_secs(1));
+        wired.set_silent(false);
+        let deadline = Instant::now() + WAIT;
+        while sender.receiver_count() != 1 {
+            assert!(Instant::now() < deadline, "the old connection never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    let events = sink.events.lock().unwrap().clone();
+    drop(receiver);
+    let pushed = pushed.into_inner().unwrap();
+    let (mut connected, mut after_move) = (0, 0);
+    for event in &events {
+        let (timestamp_ns, left, right) = match event {
+            Event::Status(Status::Connected { .. }) => {
+                connected += 1;
+                continue;
+            }
+            Event::Video {
+                timestamp_ns,
+                luma,
+                end_luma,
+                ..
+            } => (*timestamp_ns, *luma, *end_luma),
+            _ => continue,
+        };
+        after_move += usize::from(connected >= 2);
+        // The frame pushed nearest the time it is stamped with.
+        let &(at, want_left, want_right) = pushed
+            .iter()
+            .min_by_key(|p| p.0.abs_diff(timestamp_ns))
+            .unwrap();
+        assert!(
+            at.abs_diff(timestamp_ns) < 5 * MS,
+            "no frame pushed near {timestamp_ns}"
+        );
+        assert!(
+            left.abs_diff(want_left) <= 2 && right.abs_diff(want_right) <= 2,
+            "connection {connected}: shown ({left}, {right}), pushed ({want_left}, {want_right})"
+        );
+    }
+    assert!(after_move > 20, "{after_move} frames after the move");
 }
 
 #[test]

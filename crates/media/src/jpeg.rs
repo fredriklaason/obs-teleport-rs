@@ -24,6 +24,7 @@
 
 mod parts;
 mod planar;
+mod tiles;
 pub use parts::{Canceller, Done, PartDecoder, PartedFrame, shutdown};
 use std::ffi::c_int;
 use std::fmt;
@@ -32,6 +33,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(test)]
 use std::time::Duration;
+pub use tiles::{
+    TILE_WIDTH, TileCanceller, TileDecoder, TileDone, TileEmit, TileFrame, TileGrid, TileMask,
+    codes_every_tile,
+};
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};
 
@@ -77,6 +82,9 @@ pub enum Error {
     BadPart,
     /// The frame was given up before all its parts decoded.
     Abandoned,
+    /// A frame in tiles skips a tile the receiver's reference does not
+    /// hold: the sender must code every tile again.
+    Stale,
 }
 
 impl fmt::Display for Error {
@@ -113,6 +121,7 @@ impl fmt::Display for Error {
             Error::AlphaMismatch => f.write_str("alpha JPEG does not match the colour image"),
             Error::BadPart => f.write_str("JPEG part out of order or malformed"),
             Error::Abandoned => f.write_str("frame abandoned before all its parts decoded"),
+            Error::Stale => f.write_str("frame in tiles needs a tile the reference lacks"),
         }
     }
 }
@@ -208,6 +217,8 @@ pub struct Encoder {
     scratch: Scratch,
     /// Alpha gathered from packed RGBA/BGRA.
     alpha: Vec<u8>,
+    /// Memory between frames in tiles.
+    tiles: tiles::EncoderTiles,
 }
 
 /// Compresses one strip.
@@ -219,6 +230,8 @@ struct Lane {
     chroma: Chroma,
     /// How coding the strip went, until the caller joins it.
     result: Result<(), Error>,
+    /// This strip's work for a frame in tiles.
+    tile: tiles::LaneTiles,
 }
 
 // SAFETY: `output` is an owned libjpeg-turbo allocation that only this lane
@@ -242,6 +255,7 @@ impl Lane {
             planar: planar::Encoder::default(),
             chroma: Chroma::default(),
             result: Ok(()),
+            tile: tiles::LaneTiles::default(),
         })
     }
 }
@@ -504,6 +518,7 @@ impl Encoder {
             strips: Vec::new(),
             scratch: Scratch::default(),
             alpha: Vec::new(),
+            tiles: tiles::EncoderTiles::default(),
         })
     }
 

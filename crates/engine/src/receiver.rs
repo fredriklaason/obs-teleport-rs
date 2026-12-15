@@ -301,6 +301,9 @@ struct Shared {
     /// Set by the video decoder after an error; the ping thread sends a
     /// KeyframeRequest.
     keyframe_wanted: Arc<AtomicBool>,
+    /// Set when the reference for frames in tiles lost tiles; the ping
+    /// thread sends a TileResync within 50 ms.
+    tile_resync: AtomicBool,
     /// Bumped on every (re)connect; frames from an older connection are dropped.
     generation: AtomicU64,
     /// The generation whose H.264/HEVC decoder has caught up: decoded a
@@ -405,6 +408,11 @@ impl Shared {
         lock(&self.stats).dropped_behind(capture);
         self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
         self.behind.hit(&self.config.name);
+    }
+
+    /// Asks the sender to code every tile of its next frame for us.
+    fn want_tile_resync(&self) {
+        self.tile_resync.store(true, Ordering::Relaxed);
     }
 
     /// Whether to skip a frame when a newer one is already waiting.
@@ -689,6 +697,7 @@ impl Receiver {
             socket: Mutex::new(None),
             stream: Mutex::new(Stream::default()),
             keyframe_wanted: Arc::new(AtomicBool::new(false)),
+            tile_resync: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             stream_started: AtomicU64::new(0),
             decode_errors: Episode::new("dropping corrupt frames"),
@@ -855,6 +864,7 @@ fn connection_loop(shared: &Arc<Shared>, decoders: Decoders) {
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&shared.stream) = Stream::default();
         shared.keyframe_wanted.store(false, Ordering::Relaxed);
+        shared.tile_resync.store(false, Ordering::Relaxed);
         // A connection that takes over from a quiet one, or moves to a
         // better path, keeps the shared estimate of the sender's clock
         // alive (docs/DESIGN.md §7): it is settled, and the next session
@@ -1528,9 +1538,15 @@ fn stream(
             };
             let mut report_next = false;
             while !done.load(Ordering::Acquire) {
-                let probe = liveness.wait_for_probe(&done, interval);
+                let probe = liveness.wait_for_probe(&done, &shared.tile_resync, interval);
                 if done.load(Ordering::Acquire) {
                     return;
+                }
+                if shared.tile_resync.swap(false, Ordering::Relaxed) {
+                    if proto::write_message(&mut writer, &Message::TileResync).is_err() {
+                        return;
+                    }
+                    continue;
                 }
                 // A probe for the watcher always gets a ping right away.
                 if report_next && !probe {
@@ -1638,7 +1654,9 @@ impl Liveness {
 
     /// Waits for the next regular ping or report, or returns early on
     /// shutdown. Returns true if the path watcher asks for a ping now.
-    fn wait_for_probe(&self, done: &AtomicBool, interval: Duration) -> bool {
+    /// Returns false early, without waiting out `interval`, once `urgent`
+    /// is set: a message the pinger sends besides pings.
+    fn wait_for_probe(&self, done: &AtomicBool, urgent: &AtomicBool, interval: Duration) -> bool {
         let deadline = Instant::now() + interval;
         let mut asked = lock(&self.probe);
         loop {
@@ -1646,7 +1664,7 @@ impl Liveness {
                 return true;
             }
             let now = Instant::now();
-            if now >= deadline || done.load(Ordering::Acquire) {
+            if now >= deadline || done.load(Ordering::Acquire) || urgent.load(Ordering::Relaxed) {
                 return false;
             }
             // `done` is not signalled here: look again every 50 ms.
@@ -1984,6 +2002,10 @@ struct StandbyState {
     handed: AtomicBool,
     /// The connection ended.
     dead: AtomicBool,
+    /// The pinger asks the sender for every tile (Message::TileResync).
+    resync: AtomicBool,
+    /// When it last did.
+    resync_asked: Mutex<Option<Instant>>,
     /// The pinger stops.
     quiet: AtomicBool,
     kept: Mutex<Kept>,
@@ -1996,6 +2018,8 @@ struct Kept {
     bytes: usize,
     /// Format at the start of the replay. Later changes stay in wire order.
     info: Option<StreamInfo>,
+    /// The latest video came in tiles.
+    tiles: bool,
 }
 
 struct KeptMessage {
@@ -2016,9 +2040,20 @@ impl Kept {
         }
         let start = match &message {
             Message::Video(v) => v.keyframe,
+            // A frame in tiles decodes alone only if it codes every tile.
+            Message::VideoPart(p) if p.tiles => {
+                let whole = media::jpeg::codes_every_tile(&p.data);
+                if p.index != 0 && !whole {
+                    self.not_alone(p.timestamp_ns);
+                }
+                p.index == 0 && whole
+            }
             Message::VideoPart(p) => p.index == 0,
             _ => false,
         };
+        if is_video(&message) {
+            self.tiles = matches!(&message, Message::VideoPart(p) if p.tiles);
+        }
         self.bytes += kept_bytes(&message);
         self.messages.push_back(KeptMessage {
             at: now,
@@ -2030,11 +2065,23 @@ impl Kept {
         };
         // From the latest start old enough on, so what is kept begins
         // where a frame can be decoded and reaches back that far.
-        let from = self
+        let mut from = self
             .messages
             .iter()
             .rposition(|m| m.start && m.at <= cutoff)
             .unwrap_or(0);
+        // Frames in tiles start rarely. One shown already is decoded again
+        // and kept from the sink only while within TIMESTAMP_RESTART_NS of
+        // the newest shown, so a later start replaces a start that old.
+        if self.tiles
+            && self
+                .messages
+                .get(from)
+                .is_some_and(|m| m.start && now.duration_since(m.at) > STANDBY_KEEP * 2)
+            && let Some(later) = self.messages.iter().skip(from + 1).position(|m| m.start)
+        {
+            from += 1 + later;
+        }
         let mut dropped: Vec<KeptMessage> = self.messages.drain(..from).collect();
         // With no start (audio alone), by age.
         while self.messages.front().is_some_and(|m| {
@@ -2055,6 +2102,15 @@ impl Kept {
                 }
             }
             self.bytes = 0;
+        }
+    }
+
+    /// The frame in tiles at `timestamp_ns` skips some tile: it is no start.
+    fn not_alone(&mut self, timestamp_ns: u64) {
+        if let Some(first) = self.messages.iter_mut().rev().find(|m| {
+            m.start && matches!(&m.message, Message::VideoPart(p) if p.timestamp_ns == timestamp_ns)
+        }) {
+            first.start = false;
         }
     }
 
@@ -2132,9 +2188,13 @@ impl Standby {
                 .spawn(move || {
                     let pinged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         while !state.quiet.load(Ordering::Acquire) {
-                            sleep_unless(&state.quiet, PING_INTERVAL);
+                            liveness.wait_for_probe(&state.quiet, &state.resync, PING_INTERVAL);
                             if state.quiet.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if state.resync.swap(false, Ordering::Relaxed) {
+                                proto::write_message(&mut writer, &Message::TileResync)?;
+                                continue;
                             }
                             let t1 = clock::now();
                             liveness.ping_sent(t1);
@@ -2182,14 +2242,31 @@ impl Standby {
         self.state.handed.load(Ordering::Acquire)
     }
 
-    /// Settled, carrying media, and holding a frame to go on from.
+    /// Settled, carrying media, and holding a frame to go on from. Frames
+    /// in tiles mostly code only what changed: settled without one to go on
+    /// from, it asks the sender for every tile.
     fn ready(&self) -> bool {
         let now = clock::now();
         let media = self.liveness.media_ns.load(Ordering::Relaxed);
-        self.started.elapsed() >= STANDBY_SETTLE
-            && media != 0
-            && now.saturating_sub(media) < STANDBY_KEEP.as_nanos() as u64
-            && lock(&self.state.kept).ready(Instant::now())
+        if self.started.elapsed() < STANDBY_SETTLE
+            || media == 0
+            || now.saturating_sub(media) >= STANDBY_KEEP.as_nanos() as u64
+        {
+            return false;
+        }
+        let kept = lock(&self.state.kept);
+        let instant = Instant::now();
+        if kept.ready(instant) {
+            return true;
+        }
+        if kept.tiles {
+            let mut asked = lock(&self.state.resync_asked);
+            if asked.is_none_or(|at| instant.duration_since(at) >= STANDBY_KEEP) {
+                *asked = Some(instant);
+                self.state.resync.store(true, Ordering::Relaxed);
+            }
+        }
+        false
     }
 
     fn hand_over(&self) {
@@ -2272,7 +2349,8 @@ fn read_standby(
 /// path kept, then the rest as it arrives, without what the session before
 /// handed the sink already, so the decoders spend no time on it. Video at or
 /// before the last frame shown is left out (JPEG) or decoded and not shown
-/// (H.264/HEVC, from the first keyframe on, as later frames need it); so is
+/// (H.264/HEVC from the first keyframe on, and JPEG in tiles, as later frames
+/// need it); so is
 /// audio at or before the last packet played. Once a newer frame passes,
 /// the rest is read as it comes.
 struct Resume<R> {
@@ -2331,6 +2409,13 @@ impl<R: Read> Resume<R> {
                     self.caught_up = true;
                 }
             }
+            // Frames in tiles build on the one before, so even those
+            // shown already are decoded (and not shown again).
+            Message::VideoPart(VideoPart {
+                timestamp_ns,
+                tiles: true,
+                ..
+            }) => self.caught_up |= !at_or_before(*timestamp_ns, shown),
             Message::Video(Video { timestamp_ns, .. })
             | Message::VideoPart(VideoPart { timestamp_ns, .. }) => {
                 if at_or_before(*timestamp_ns, shown) {
@@ -2762,6 +2847,7 @@ fn read_messages(
                     Codec::Jpeg => &decoders.jpeg,
                     Codec::H264 | Codec::Hevc => &decoders.stream,
                     Codec::JpegStrips
+                    | Codec::JpegTiles
                     | Codec::Subscribe
                     | Codec::Reports
                     | Codec::NoVideo
@@ -2865,6 +2951,7 @@ fn read_messages(
             Message::Hello(_)
             | Message::Ping(_)
             | Message::KeyframeRequest
+            | Message::TileResync
             | Message::Subscribe(_)
             | Message::ReceiverReport(_) => {}
         }
@@ -2911,8 +2998,17 @@ fn decodable() -> Vec<Codec> {
         }
     };
     codecs.push(Codec::JpegStrips);
+    if tiles_enabled() {
+        codecs.push(Codec::JpegTiles);
+    }
     codecs.push(Codec::AudioTiming);
     codecs
+}
+
+/// Whether to take JPEG frames in tiles (docs/DESIGN.md §6): on unless
+/// `TELEPORT_TILES=0`, for comparing with and without.
+pub(crate) fn tiles_enabled() -> bool {
+    std::env::var_os("TELEPORT_TILES").is_none_or(|v| v != "0")
 }
 
 /// BT.709 limited range, used only if a sender sends video before StreamInfo.
@@ -2969,6 +3065,7 @@ mod watch_tests {
             timestamp_ns: 5,
             index: 0,
             last: true,
+            tiles: false,
             data: (0..200_000u32).map(|i| i as u8).collect(),
         });
         let mut messages = vec![pong.clone(); 100];
@@ -3033,6 +3130,7 @@ mod race_tests {
                 timestamp_ns,
                 index: 0,
                 last: true,
+                tiles: false,
                 data: vec![1],
             })
         };
@@ -3048,6 +3146,57 @@ mod race_tests {
         assert_eq!(kept.info, Some(info(true)));
         assert_eq!(kept.messages[0].message, frame(2));
         assert_eq!(kept.bytes, 2);
+    }
+
+    #[test]
+    fn standby_in_tiles_goes_on_only_from_a_frame_that_codes_every_tile() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // A strip of two tiles, both coded or neither.
+        let part = |timestamp_ns, index, last, every| {
+            let data = if every {
+                vec![0, 2, 0, 0b11, 1, 0, 0, 0, 0xAA]
+            } else {
+                vec![0, 2, 0, 0]
+            };
+            Message::VideoPart(proto::VideoPart {
+                timestamp_ns,
+                index,
+                last,
+                tiles: true,
+                data,
+            })
+        };
+        let starts = |kept: &Kept| -> Vec<u64> {
+            kept.messages
+                .iter()
+                .filter_map(|m| match &m.message {
+                    Message::VideoPart(p) if m.start => Some(p.timestamp_ns),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut kept = Kept::default();
+        kept.keep(part(1, 0, false, true), start);
+        kept.keep(part(1, 1, true, true), start);
+        kept.keep(part(2, 0, false, false), start + ms(10));
+        kept.keep(part(2, 1, true, false), start + ms(10));
+        // Every tile in its first part, not in its last: no start.
+        kept.keep(part(3, 0, false, true), start + ms(20));
+        kept.keep(part(3, 1, true, false), start + ms(20));
+        assert!(kept.tiles);
+        assert_eq!(starts(&kept), [1]);
+        // Long past the only start, nothing to go on from lately.
+        let later = start + STANDBY_KEEP * 3;
+        kept.keep(part(4, 0, true, false), later);
+        assert_eq!(starts(&kept), [1]);
+        assert!(!kept.ready(later));
+        // A frame of every tile: what is kept begins there, not a start
+        // so old that the frames after it would show again.
+        kept.keep(part(5, 0, false, true), later + ms(10));
+        kept.keep(part(5, 1, true, true), later + ms(10));
+        assert_eq!(kept.messages[0].message, part(5, 0, false, true));
+        assert!(kept.ready(later + ms(20)));
     }
 
     #[test]

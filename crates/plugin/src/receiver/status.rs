@@ -254,6 +254,7 @@ fn codec_name(codec: &Codec) -> &'static str {
         // A sender names only stream codecs; the capability is JPEG anyway.
         Codec::Jpeg
         | Codec::JpegStrips
+        | Codec::JpegTiles
         | Codec::Subscribe
         | Codec::Reports
         | Codec::NoVideo

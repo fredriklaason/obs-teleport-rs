@@ -268,6 +268,72 @@ impl Decoder {
     }
 }
 
+impl Decoder {
+    /// Decodes one JPEG (header written by `header`, borrowed `entropy`)
+    /// straight into `pointers`. `tables` identifies the header's tables:
+    /// while it matches the last successful decode's, `header` is asked for
+    /// the 33-byte mini header (`full` false) and libjpeg keeps its tables.
+    ///
+    /// # Safety
+    ///
+    /// Each `pointers[i]` must address `rows[i]` rows `strides[i]` bytes
+    /// apart, each with room for the plane's width in whole blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn decode_into(
+        &mut self,
+        tables: &[u8],
+        header: &dyn Fn(bool, &mut Vec<u8>),
+        entropy: &[u8],
+        count: usize,
+        pointers: [*mut u8; 3],
+        strides: [usize; 3],
+        rows: [usize; 3],
+    ) -> DecodeOutcome {
+        if count != 1 && count != 3 {
+            return DecodeOutcome::Err(Error::Codec("unsupported plane count".into()));
+        }
+        let cache_hit = self.handle.is_some() && self.cached_header == tables;
+        if !cache_hit {
+            self.cached_header.clear();
+            // SAFETY: no preconditions. A null result owns nothing.
+            self.handle = NonNull::new(unsafe { teleport_planar_decoder_new() }).map(DecoderHandle);
+        }
+        header(!cache_hit, &mut self.work_header);
+        let Some(handle) = &self.handle else {
+            return DecodeOutcome::Err(Error::Codec("could not create a planar decoder".into()));
+        };
+        // SAFETY: the caller vouches for the planes; C checks the header's
+        // plane sizes against `strides` and `rows` before writing.
+        let status = unsafe {
+            teleport_planar_decode(
+                handle.0.as_ptr(),
+                self.work_header.as_ptr(),
+                self.work_header.len(),
+                entropy.as_ptr(),
+                entropy.len(),
+                count as c_uint,
+                pointers.as_ptr(),
+                strides.as_ptr(),
+                rows.as_ptr(),
+            )
+        };
+        match status {
+            0 => {
+                if !cache_hit {
+                    self.cached_header.extend_from_slice(tables);
+                }
+                DecodeOutcome::Ok
+            }
+            -2 => DecodeOutcome::Fallback,
+            _ => {
+                self.handle = None;
+                self.cached_header.clear();
+                DecodeOutcome::Err(Error::Codec("planar JPEG decode failed".into()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

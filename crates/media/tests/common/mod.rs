@@ -64,12 +64,83 @@ pub fn rgb(x: usize, y: usize, w: usize, h: usize) -> [u8; 3] {
 /// A gradient source; each plane's linesize is its row size plus `padding`.
 pub fn gradient(format: PixelFormat, width: u32, height: u32, padding: usize) -> Source {
     let pixel = |x: usize, y: usize| rgb(x, y, width as usize, height as usize);
-    build(format, width, height, padding, &pixel)
+    build(format, width, height, padding, &pixel, false)
 }
 
-/// A source where every pixel is `color` (R, G, B); RGB formats only.
+/// A source whose pixels `pixel` gives as (R, G, B), in any format: YUV
+/// formats take JFIF's matrix of them, chroma from each block's top-left
+/// pixel.
+pub fn painted(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    pixel: &dyn Fn(usize, usize) -> [u8; 3],
+) -> Source {
+    build(format, width, height, 0, pixel, true)
+}
+
+/// A source where every pixel is `color` (R, G, B).
 pub fn solid_rgb(format: PixelFormat, width: u32, height: u32, color: [u8; 3]) -> Source {
-    build(format, width, height, 0, &|_, _| color)
+    build(format, width, height, 0, &|_, _| color, true)
+}
+
+/// Where a source's samples come from.
+struct Paint<'a> {
+    pixel: &'a dyn Fn(usize, usize) -> [u8; 3],
+    /// YUV samples from `pixel` too, else the gradient's [`luma`], [`cb`]
+    /// and [`cr`].
+    yuv: bool,
+    w: usize,
+    h: usize,
+}
+
+impl Paint<'_> {
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        (self.pixel)(x, y)
+    }
+
+    /// JFIF's Y, Cb, Cr of the pixel at (x, y).
+    fn ycc(&self, x: usize, y: usize) -> [u8; 3] {
+        let [r, g, b] = self.rgb(x, y).map(f64::from);
+        [
+            0.299 * r + 0.587 * g + 0.114 * b,
+            128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b,
+            128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b,
+        ]
+        .map(|v| v.round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// The pixel under chroma sample (x, y) of a `cw`×`ch` grid.
+    fn under(&self, x: usize, y: usize, cw: usize, ch: usize) -> (usize, usize) {
+        let at = |v: usize, n: usize, full: usize| (v * full.div_ceil(n)).min(full - 1);
+        (at(x, cw, self.w), at(y, ch, self.h))
+    }
+
+    fn luma(&self, x: usize, y: usize) -> u8 {
+        if self.yuv {
+            self.ycc(x, y)[0]
+        } else {
+            luma(x, y, self.w, self.h)
+        }
+    }
+
+    fn cb(&self, x: usize, y: usize, cw: usize, ch: usize) -> u8 {
+        if self.yuv {
+            let (px, py) = self.under(x, y, cw, ch);
+            self.ycc(px, py)[1]
+        } else {
+            cb(x, y, cw, ch)
+        }
+    }
+
+    fn cr(&self, x: usize, y: usize, cw: usize, ch: usize) -> u8 {
+        if self.yuv {
+            let (px, py) = self.under(x, y, cw, ch);
+            self.ycc(px, py)[2]
+        } else {
+            cr(x, y, cw, ch)
+        }
+    }
 }
 
 fn build(
@@ -78,8 +149,10 @@ fn build(
     height: u32,
     padding: usize,
     pixel: &dyn Fn(usize, usize) -> [u8; 3],
+    yuv: bool,
 ) -> Source {
     let (w, h) = (width as usize, height as usize);
+    let paint = Paint { pixel, yuv, w, h };
     let (cw2, ch2) = (w.div_ceil(2), h.div_ceil(2));
     let mut planes = Vec::new();
     let mut linesizes = Vec::new();
@@ -92,7 +165,7 @@ fn build(
             .collect();
         for y in 0..rows {
             let row = &mut data[y * linesize..y * linesize + row_bytes];
-            fill_row(format, plane, row, y, w, h, cw2, ch2, pixel);
+            fill_row(format, plane, row, y, w, h, cw2, ch2, &paint);
         }
         planes.push(data);
         linesizes.push(linesize);
@@ -116,7 +189,7 @@ fn fill_row(
     h: usize,
     cw2: usize,
     ch2: usize,
-    pixel: &dyn Fn(usize, usize) -> [u8; 3],
+    paint: &Paint<'_>,
 ) {
     use PixelFormat::*;
     match (format, plane) {
@@ -131,41 +204,41 @@ fn fill_row(
                 I42a => I422,
                 _ => I444,
             };
-            fill_row(colour, plane, row, y, w, h, cw2, ch2, pixel);
+            fill_row(colour, plane, row, y, w, h, cw2, ch2, paint);
         }
         (I420 | I422 | I444 | Nv12 | Y800, 0) => {
             for (x, s) in row.iter_mut().enumerate() {
-                *s = luma(x, y, w, h);
+                *s = paint.luma(x, y);
             }
         }
         (I420, 1) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cb(x, y, cw2, ch2)),
+            .for_each(|(x, s)| *s = paint.cb(x, y, cw2, ch2)),
         (I420, 2) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cr(x, y, cw2, ch2)),
+            .for_each(|(x, s)| *s = paint.cr(x, y, cw2, ch2)),
         (I422, 1) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cb(x, y, cw2, h)),
+            .for_each(|(x, s)| *s = paint.cb(x, y, cw2, h)),
         (I422, 2) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cr(x, y, cw2, h)),
+            .for_each(|(x, s)| *s = paint.cr(x, y, cw2, h)),
         (I444, 1) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cb(x, y, w, h)),
+            .for_each(|(x, s)| *s = paint.cb(x, y, w, h)),
         (I444, 2) => row
             .iter_mut()
             .enumerate()
-            .for_each(|(x, s)| *s = cr(x, y, w, h)),
+            .for_each(|(x, s)| *s = paint.cr(x, y, w, h)),
         (Nv12, 1) => {
             for (x, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                pair[0] = cb(x, y, cw2, ch2);
-                pair[1] = cr(x, y, cw2, ch2);
+                pair[0] = paint.cb(x, y, cw2, ch2);
+                pair[1] = paint.cr(x, y, cw2, ch2);
             }
         }
         (Yuy2 | Uyvy | Yvyu, 0) => {
@@ -176,12 +249,12 @@ fn fill_row(
                 _ => [0, 3, 2, 1],
             };
             for (k, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[y0] = luma(2 * k, y, w, h);
+                px[y0] = paint.luma(2 * k, y);
                 if 2 * k + 1 < w {
-                    px[y1] = luma(2 * k + 1, y, w, h);
+                    px[y1] = paint.luma(2 * k + 1, y);
                 }
-                px[u] = cb(k, y, cw2, h);
-                px[v] = cr(k, y, cw2, h);
+                px[u] = paint.cb(k, y, cw2, h);
+                px[v] = paint.cr(k, y, cw2, h);
             }
         }
         (Rgba | Bgra | Bgrx | BgrxJfif | Bgr3, 0) => {
@@ -191,7 +264,7 @@ fn fill_row(
                 _ => (4, [2, 1, 0]),
             };
             for (x, px) in row.chunks_exact_mut(size).enumerate() {
-                let [pr, pg, pb] = pixel(x, y);
+                let [pr, pg, pb] = paint.rgb(x, y);
                 px[r] = pr;
                 px[g] = pg;
                 px[b] = pb;
@@ -204,22 +277,22 @@ fn fill_row(
         (P010 | I010, 0) => {
             let shift = if format == P010 { 8 } else { 2 };
             for (x, s) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                *s = (u16::from(luma(x, y, w, h)) << shift).to_le_bytes();
+                *s = (u16::from(paint.luma(x, y)) << shift).to_le_bytes();
             }
         }
         (P010, 1) => {
             for (x, s) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let [b0, b1] = (u16::from(cb(x, y, cw2, ch2)) << 8).to_le_bytes();
-                let [r0, r1] = (u16::from(cr(x, y, cw2, ch2)) << 8).to_le_bytes();
+                let [b0, b1] = (u16::from(paint.cb(x, y, cw2, ch2)) << 8).to_le_bytes();
+                let [r0, r1] = (u16::from(paint.cr(x, y, cw2, ch2)) << 8).to_le_bytes();
                 *s = [b0, b1, r0, r1];
             }
         }
         (I010, 1 | 2) => {
             for (x, s) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let v = if plane == 1 {
-                    cb(x, y, cw2, ch2)
+                    paint.cb(x, y, cw2, ch2)
                 } else {
-                    cr(x, y, cw2, ch2)
+                    paint.cr(x, y, cw2, ch2)
                 };
                 *s = (u16::from(v) << 2).to_le_bytes();
             }
