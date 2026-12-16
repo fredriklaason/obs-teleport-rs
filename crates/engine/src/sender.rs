@@ -47,7 +47,10 @@ use crate::clock;
 use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor, Load};
 use crate::tcpinfo::{self, TcpLog};
-use crate::util::{Episode, STATS_LOG_INTERVAL_NS, duration, hang_up, lock, read_lock, write_lock};
+use crate::util::{
+    Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, duration, hang_up, lock,
+    read_lock, timed_out, write_lock,
+};
 
 /// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -1300,7 +1303,14 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         log::warn!("{context}: {addr}: {e}");
         return;
     }
-    let (mut reader, writer) = match secure(shared, &mut socket, &hello, ours) {
+    let read = match ReadHandle::new(&socket, HANDSHAKE_TIMEOUT) {
+        Ok(read) => read,
+        Err(e) => {
+            log::warn!("{context}: {addr}: {e}");
+            return;
+        }
+    };
+    let (mut reader, writer) = match secure(shared, &mut socket, read.clone(), &hello, ours) {
         Ok(halves) => halves,
         Err(e) => {
             log::warn!("{context}: {addr} ('{}'): {e}", hello.name);
@@ -1333,7 +1343,13 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
             }
         }
     };
-    let _ = socket.set_read_timeout(None);
+    // The handshake is over. From here the receiver pings every 500 ms, so
+    // one not heard from for SILENCE_TIMEOUT has hung, or its path carries
+    // nothing: the read below gives up and the connection ends.
+    if let Err(e) = read.set_timeout(SILENCE_TIMEOUT) {
+        log::warn!("{context}: {addr}: {e}");
+        return;
+    }
     if let Some((_, deadline)) = lock(&shared.sockets).get_mut(&key) {
         *deadline = None;
     }
@@ -1404,7 +1420,8 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         let message = proto::read_message(&mut reader);
         // Only a message is word from the receiver. The read returns when
         // the connection ends too, and over a path that carries nothing
-        // it is this sender's own write timeout that ends it.
+        // it is this read's timeout or this sender's write timeout that
+        // ends it, whichever comes first.
         let now = clock::now();
         if matches!(message, Ok(Some(_))) {
             conn.heard_ns.store(now, Ordering::Relaxed);
@@ -1430,6 +1447,13 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
                 stale.resyncs += 1;
             }
             Ok(Some(_)) => continue,
+            Err(proto::ReadError::Io(e)) if timed_out(&e) => {
+                log::info!(
+                    "{context}: nothing from {addr} for {} s, ending its connection",
+                    SILENCE_TIMEOUT.as_secs()
+                );
+                break;
+            }
             Err(_) => break,
         }
     }
@@ -1461,21 +1485,23 @@ type Halves = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 
 /// The read and write halves of a connection after the Hello exchange: in
 /// Paired mode through the Noise handshake, keyed by the pairing code with
-/// both Hellos as prologue (docs/DESIGN.md §10).
+/// both Hellos as prologue (docs/DESIGN.md §10). The read half reads
+/// through `read`.
 fn secure(
     shared: &Shared,
     socket: &mut TcpStream,
+    read: ReadHandle,
     theirs: &Hello,
     ours: Hello,
 ) -> Result<Halves, String> {
     let clone = |socket: &TcpStream| socket.try_clone().map_err(|e| e.to_string());
     let Some(code) = &shared.config.pairing else {
-        return Ok((Box::new(clone(socket)?), Box::new(clone(socket)?)));
+        return Ok((Box::new(read), Box::new(clone(socket)?)));
     };
     let prologue = crate::util::prologue(theirs, &ours);
     let session = Session::respond(socket, code, &prologue).map_err(|e| e.to_string())?;
     Ok((
-        Box::new(session.reader(clone(socket)?)),
+        Box::new(session.reader(read)),
         Box::new(session.writer(clone(socket)?)),
     ))
 }

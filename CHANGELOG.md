@@ -5,6 +5,12 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- A sender or receiver now ends a connection after 5 s with nothing from the
+  other PC, the same on every system. On Windows both did after 2 s, and a
+  Mac or Linux sender only once its writes backed up.
+
 ## 1.9.0 (2026-12-15)
 
 - Lower delay: picture and sound now play about 37 ms after capture at
