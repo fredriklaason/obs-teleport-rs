@@ -305,8 +305,9 @@ for it with a Hello capability, as `VideoPart` is.
   link recovers from can also end in a switch: whichever answers first
   while the old connection is still quiet. With no other address, the 5 s
   silence timeout below applies as before. The sender serves the new
-  connection at once; the old one ends on its write timeout once the
-  socket buffers fill, or when the path carries the receiver's close. It
+  connection at once; the old one ends once the sender has heard nothing
+  over it for 5 s, sooner if its write timeout passes with the socket
+  buffers full, or when the path carries the receiver's close. It
   is not ended by receiver id: duplicated sources share one. Its backed-up
   queue does not lower the JPEG quality (§8): the sender counts a queue
   that backed up, or video dropped for a receiver, only once that
@@ -338,18 +339,26 @@ for it with a Hello capability, as `VideoPart` is.
   and tries it alongside what discovery has. Manual `host:port` entries take
   precedence, as upstream does.
 - Every socket operation has a timeout: connect 1 s; handshake reads and
-  writes 2 s, 5 s for the whole handshake; sender writes 2 s; a receiver
-  gives up after 5 s with nothing from its sender, which pongs every 500 ms. Shutdown
+  writes 2 s, 5 s for the whole handshake; sender writes 2 s; each end
+  gives a connection up after 5 s with nothing from the other (a receiver
+  pings every 500 ms and a sender answers each ping). Shutdown
   closes sockets to unblock readers, so destroy never waits on the network.
+- The 5 s is a read timeout, set through the handle the connection is read
+  through (`util::ReadHandle`). On Unix a read timeout belongs to the
+  socket; on Windows each handle of it (`try_clone`) keeps its own, so one
+  set through another handle never reaches the reader. Set that way, both
+  ends kept their handshake's 2 s on Windows for as long as a connection
+  lasted, and a sender elsewhere read with no limit, ending a silent
+  receiver's connection only when its own writes backed up.
 - Ending a connection from a thread other than its reader (a stop, a
   failover or a move to another path, a sender's write timeout) shuts
   its socket down (`util::hang_up`). That wakes the read waiting on it on
   Unix. On Windows it does not: the read stays until something arrives or
   its timeout passes, and over a path that carries nothing (a pulled
-  cable) nothing arrives, so a receiver waited out its 5 s there and a
-  sender, which reads with no timeout, until keepalive gave the
-  connection up. There the waiting read is cancelled too (`CancelIoEx`);
-  the socket, shut down first, refuses the read after it.
+  cable) nothing arrives, so a receiver waited out its read timeout there
+  and a sender until keepalive gave the connection up. There the waiting
+  read is cancelled too (`CancelIoEx`); the socket, shut down first,
+  refuses the read after it.
 
 ## 6. Media (`crates/media`)
 

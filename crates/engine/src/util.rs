@@ -1,5 +1,7 @@
+use std::io::{self, Read};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Locks, ignoring poisoning: a panicked worker must not wedge shutdown.
@@ -108,6 +110,53 @@ pub(crate) fn tune_recv_buffer(stream: &std::net::TcpStream) {
     }
     #[cfg(not(windows))]
     let _ = stream;
+}
+
+/// How long each end of a connection waits with nothing from the other
+/// before it ends the connection. A receiver pings every 500 ms and a sender
+/// answers each ping ahead of its media, so an end silent for this long has
+/// hung, or the path to it carries nothing.
+pub(crate) const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The handle a connection is read through, shared with whoever sets how
+/// long a read on it may wait.
+///
+/// On Unix a read timeout belongs to the socket: set through any handle of
+/// it (`TcpStream::try_clone`), every handle has it. On Windows each handle
+/// keeps its own, copied from the handle it was cloned from, so a timeout
+/// set through another handle never reaches the reader. Connections there
+/// kept their handshake's 2 s for as long as they lasted. Set through this
+/// handle, a timeout is the reader's on both.
+#[derive(Clone)]
+pub(crate) struct ReadHandle(Arc<TcpStream>);
+
+impl ReadHandle {
+    /// Another handle of `socket`, whose reads wait `timeout` at most.
+    pub(crate) fn new(socket: &TcpStream, timeout: Duration) -> io::Result<ReadHandle> {
+        let handle = ReadHandle(Arc::new(socket.try_clone()?));
+        handle.set_timeout(timeout)?;
+        Ok(handle)
+    }
+
+    /// From the next read on, a read waits `timeout` at most.
+    pub(crate) fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.0.set_read_timeout(Some(timeout))
+    }
+}
+
+impl Read for ReadHandle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+/// Whether a read ended because nothing arrived within its timeout:
+/// `WouldBlock` on Unix, `TimedOut` on Windows.
+pub(crate) fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// Ends a connection from a thread other than the one reading it: shuts
@@ -280,5 +329,39 @@ pub(crate) fn keep_running(what: &str, mut worker: impl FnMut()) {
         log::error!("the {what} stopped after a panic; starting it again");
         // An item that panics every time costs a pause, not a busy core.
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// The timeout a reader has is the one set last through its handle, and
+    /// not the one its socket had when the handle was made (which is what a
+    /// Windows handle keeps when a timeout is set through another).
+    #[test]
+    fn a_timeout_set_through_the_read_handle_is_the_readers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let handle = ReadHandle::new(&socket, Duration::from_secs(1)).unwrap();
+        let mut reader = handle.clone();
+        handle.set_timeout(Duration::from_secs(3)).unwrap();
+
+        let started = Instant::now();
+        let read = reader.read(&mut [0u8; 1]);
+        let took = started.elapsed();
+        assert!(
+            read.as_ref().is_err_and(timed_out),
+            "read returned {read:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(2900),
+            "a read waited {took:?} where 3 s was set"
+        );
     }
 }

@@ -1229,6 +1229,108 @@ fn a_peer_counts_as_a_receiver_only_after_its_first_ping() {
     assert_eq!(answer.t1, 1);
 }
 
+/// Whether a read gave up waiting: `WouldBlock` on Unix, `TimedOut` on
+/// Windows.
+fn gave_up_waiting(e: &proto::ReadError) -> bool {
+    matches!(
+        e,
+        proto::ReadError::Io(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    )
+}
+
+/// A receiver pings twice a second, so a sender that has heard nothing from
+/// one for five seconds ends its connection: the receiver hung, or the path
+/// to it carries nothing. No sooner, and on every system: a sender on
+/// Windows did after two seconds (the handshake's read timeout stayed on
+/// the handle it read from), one elsewhere only once its writes backed up.
+#[test]
+fn a_sender_ends_the_connection_of_a_receiver_silent_for_five_seconds_and_keeps_one_that_pings() {
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = sender(&discovery, "silent-receiver");
+    // Taken before its only Ping: the five seconds start no earlier.
+    let connecting = Instant::now();
+    let mut silent = hand_receiver(&sender, vec![Codec::Jpeg]);
+    let mut pinging = hand_receiver(&sender, vec![Codec::Jpeg]);
+    let _pinger = Pinger::new(&pinging);
+    let deadline = Instant::now() + WAIT;
+    while sender.receiver_count() < 2 {
+        assert!(Instant::now() < deadline, "the second never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Nothing is pushed, so the sender's writes never back up: only what
+    // it reads can end the connection. Its stats arrive every second
+    // meanwhile, so the clock is read with each message too.
+    let ended = loop {
+        let read = proto::read_message(&mut silent);
+        let waited = connecting.elapsed();
+        match read {
+            Ok(Some(_)) if waited < WAIT => {}
+            Ok(None) => break waited,
+            Err(e) if !gave_up_waiting(&e) => break waited,
+            _ => panic!("the sender kept a receiver it had not heard from for {waited:?}"),
+        }
+    };
+    eprintln!("the sender ended the silent receiver's connection after {ended:?}");
+    assert!(
+        ended >= Duration::from_millis(4900),
+        "ended after {ended:?}, sooner than the 5 s a receiver may be silent"
+    );
+    assert_eq!(sender.receiver_count(), 1, "only the silent receiver goes");
+
+    // The one that pings is past its five seconds too, and still answered.
+    std::thread::sleep(Duration::from_millis(600));
+    pinging
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut pongs = 0;
+    loop {
+        match proto::read_message(&mut pinging) {
+            Ok(Some(Message::Pong(_))) => pongs += 1,
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the sender closed the connection of a receiver that pings"),
+            Err(e) if gave_up_waiting(&e) => break,
+            Err(e) => panic!("the connection of a receiver that pings ended: {e:?}"),
+        }
+    }
+    assert!(pongs >= 8, "{pongs} pongs in more than five seconds");
+    assert_eq!(sender.receiver_count(), 1);
+}
+
+/// A sender answers every ping, so a receiver that has had nothing from its
+/// sender for five seconds gives the connection up and looks again. No
+/// sooner: a receiver on Windows did after two seconds, for the same reason
+/// as the sender above.
+#[test]
+fn a_receiver_gives_up_a_sender_silent_for_five_seconds_and_no_sooner() {
+    let sink = Arc::new(Recorder::default());
+    // Taken before the hand sender's last word, its first Pong: the five
+    // seconds start no earlier.
+    let connecting = Instant::now();
+    // It says nothing more and leaves the connection open.
+    let (stream, receiver, _) = hand_sender(&sink);
+    let events = sink.wait_for("the receiver to give up", disconnected);
+    let gave_up = connecting.elapsed();
+    eprintln!("the receiver gave up its silent sender after {gave_up:?}");
+    let why = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Status(Status::Disconnected(why)) => Some(why.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(why.contains("stopped answering"), "gave up because: {why}");
+    assert!(
+        gave_up >= Duration::from_millis(4900),
+        "gave up after {gave_up:?}, sooner than the 5 s a sender may be silent"
+    );
+    drop(receiver);
+    drop(stream);
+}
+
 /// (keyframe, access unit) pairs from fixtures/media (see its README): frame
 /// `n` has luma `16 + 20n`, keyframes at 0 and 5.
 fn fixture_packets(name: &str) -> Vec<(bool, Vec<u8>)> {
@@ -2246,10 +2348,9 @@ struct TileModel {
 }
 
 /// Pings the sender twice a second until dropped, as a receiver does. A
-/// sender on Windows ends a connection it has heard nothing from for two
-/// seconds (there the handshake's read timeout stays on the handle it
-/// reads from), so a receiver that only reads loses its connection in a
-/// test longer than that.
+/// sender ends a connection it has heard nothing from for five seconds, so
+/// a receiver that only reads loses its connection in a test longer than
+/// that.
 struct Pinger {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -4692,11 +4793,11 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(sender.quality(), 90, "lowered before the path went silent");
 
-        // The path stays silent, as a pulled cable does: the connection
-        // over it is left to the sender's write timeout, 2 s after the
-        // socket buffers fill. How long they take to fill is the
-        // machine's: under 5 s in all on macOS and Windows, more on CI's
-        // x86-64 Linux. The quality is watched for as long as it lasts.
+        // The path stays silent, as a pulled cable does: the sender ends
+        // the connection over it once it has heard nothing for 5 s, or
+        // sooner on its write timeout, 2 s after the socket buffers fill
+        // (how long they take to fill is the machine's). The quality is
+        // watched for as long as it lasts.
         let silent_at = Instant::now();
         wired.set_silent(true);
         let mut lowest = sender.quality();

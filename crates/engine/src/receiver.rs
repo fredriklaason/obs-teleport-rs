@@ -36,7 +36,10 @@ use crate::clock;
 use crate::discovery::{Discovery, is_link_local};
 use crate::netinfo::{self, Link, Medium};
 use crate::stats::{Recorder, Stats};
-use crate::util::{Episode, STATS_LOG_INTERVAL_NS, hang_up, lock, sleep_unless};
+use crate::util::{
+    Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, hang_up, lock, sleep_unless,
+    timed_out,
+};
 
 /// A JPEG frame this much older than the newest shown is a restarted source
 /// clock (a device reopened), not a late frame, and is shown.
@@ -58,8 +61,6 @@ const QUICK_RETRY_FOR: Duration = Duration::from_secs(5);
 /// Retry after a pairing failure; a new code restarts the receiver anyway.
 const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
-/// How long a connected sender may send nothing at all, pongs included.
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The buffer between a connection's socket and its reader (see `handshake`).
 const READ_BUFFER: usize = 8 * 1024;
 /// A connection is quiet when its reader has waited this long with nothing
@@ -1336,6 +1337,9 @@ impl Asks {
 /// stream.
 struct Handshaken {
     socket: TcpStream,
+    /// The handle `reader` reads through: how long its reads wait is set
+    /// through this.
+    read: ReadHandle,
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     liveness: Arc<Liveness>,
@@ -1387,9 +1391,8 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
     }
     let encrypted = sender.auth == Auth::Paired;
     let liveness = Arc::new(Liveness::default());
-    let watched = |socket: &TcpStream| -> io::Result<BufReader<Watched<TcpStream>>> {
-        Ok(watch(socket.try_clone()?, &liveness))
-    };
+    let read = ReadHandle::new(&socket, HANDSHAKE_TIMEOUT)?;
+    let watched = || watch(read.clone(), &liveness);
     let (mut reader, mut writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match (
         &asks.pairing,
         encrypted,
@@ -1406,7 +1409,7 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
                         .into(),
                 )));
         }
-        (None, false) => (Box::new(watched(&socket)?), Box::new(socket.try_clone()?)),
+        (None, false) => (Box::new(watched()), Box::new(socket.try_clone()?)),
         (Some(code), true) => {
             let prologue = crate::util::prologue(ours, &sender);
             let session = match Session::initiate(&mut socket, code, &prologue) {
@@ -1420,7 +1423,7 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
                 Err(HandshakeError::Io(e)) => return Err(e.into()),
             };
             (
-                Box::new(session.reader(watched(&socket)?)),
+                Box::new(session.reader(watched())),
                 Box::new(session.writer(socket.try_clone()?)),
             )
         }
@@ -1452,6 +1455,7 @@ fn handshake(asks: &Asks, stream: TcpStream) -> Result<Handshaken, Ended> {
     };
     Ok(Handshaken {
         socket,
+        read,
         reader,
         writer,
         liveness,
@@ -1475,6 +1479,7 @@ fn stream(
 ) -> Result<Option<Handover>, Ended> {
     let Handshaken {
         socket,
+        read,
         mut reader,
         mut writer,
         liveness,
@@ -1498,7 +1503,7 @@ fn stream(
     // The sender answers a ping every PING_INTERVAL ahead of its media, so
     // silence this long means it hung with the connection still open:
     // end it and reconnect rather than show "Connected" forever.
-    socket.set_read_timeout(Some(SILENCE_TIMEOUT))?;
+    read.set_timeout(SILENCE_TIMEOUT)?;
     log::info!(
         "{}: connected to '{}' at {addr} ({})",
         shared.config.name,
@@ -1985,6 +1990,7 @@ struct Standby {
     link: Link,
     started: Instant,
     socket: TcpStream,
+    read: ReadHandle,
     liveness: Arc<Liveness>,
     sender: Hello,
     encrypted: bool,
@@ -2147,6 +2153,7 @@ impl Standby {
         } = answer;
         let Handshaken {
             socket,
+            read,
             mut reader,
             mut writer,
             liveness,
@@ -2156,7 +2163,7 @@ impl Standby {
             info,
             replay: _,
         } = conn;
-        socket.set_read_timeout(Some(SILENCE_TIMEOUT))?;
+        read.set_timeout(SILENCE_TIMEOUT)?;
         let state = Arc::new(StandbyState::default());
         lock(&state.kept).info = info;
         let reading = {
@@ -2224,6 +2231,7 @@ impl Standby {
             link,
             started: Instant::now(),
             socket,
+            read,
             liveness,
             sender,
             encrypted,
@@ -2283,6 +2291,7 @@ impl Standby {
         let kept = std::mem::take(&mut *lock(&self.state.kept));
         Some(Handshaken {
             socket,
+            read: self.read.clone(),
             reader,
             writer,
             liveness: self.liveness.clone(),
@@ -2974,12 +2983,7 @@ fn read_messages(
 
 fn read_error(e: proto::ReadError) -> io::Error {
     match e {
-        proto::ReadError::Io(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
+        proto::ReadError::Io(e) if timed_out(&e) => {
             io::Error::new(io::ErrorKind::TimedOut, "the sender stopped answering")
         }
         proto::ReadError::Io(e) => e,
