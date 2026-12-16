@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 pub use tiles::{
     TILE_WIDTH, TileCanceller, TileCounts, TileDecoder, TileDone, TileEmit, TileFrame, TileGrid,
-    TileMask, Tolerance, codes_every_tile,
+    TileMask, Tolerance, codes_every_tile, tile_part_counts,
 };
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, OutputBuf, Subsamp, YuvPlanesImage};

@@ -1024,6 +1024,34 @@ pub fn codes_every_tile(part: &[u8]) -> bool {
     parse(part).is_some_and(|p| p.coded.iter().all(|&c| c))
 }
 
+/// `(tiles, coded)` for a part of a frame in tiles, without allocating.
+/// Returns `None` if the header or tile bitmap is truncated or out of range.
+pub fn tile_part_counts(part: &[u8]) -> Option<(usize, usize)> {
+    let mut at = 1;
+    if *part.first()? & 1 != 0 {
+        let n = read_u16(part, &mut at)?;
+        part.get(at..at + n)?;
+        at += n;
+        read_u16(part, &mut at)?;
+        read_u16(part, &mut at)?;
+    }
+    let count = read_u16(part, &mut at)?;
+    if count == 0 || count > MAX_COLS {
+        return None;
+    }
+    let mask = part.get(at..at + count.div_ceil(8))?;
+    let full_bytes = count / 8;
+    let rem_bits = count % 8;
+    let mut coded: usize = mask[..full_bytes]
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum();
+    if rem_bits > 0 {
+        coded += (mask[full_bytes] & ((1u8 << rem_bits) - 1)).count_ones() as usize;
+    }
+    Some((count, coded))
+}
+
 /// A frame header from part 0, ready to be cut down to a run's size.
 #[derive(Debug, Clone)]
 struct RunHeader {
