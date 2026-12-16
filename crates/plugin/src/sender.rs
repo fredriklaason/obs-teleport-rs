@@ -129,6 +129,9 @@ fn jpeg_properties_with_hint<S: 'static>(props: &mut Properties<S>, has_full_chr
         .long_description(
             "Temporarily steps JPEG quality down (as low as 70, or your setting if lower) when the network backs up, then climbs back once clear. One slow video receiver lowers quality for all receivers.",
         );
+}
+
+pub fn advanced_jpeg_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_bool(SKIP_NOISE, "Skip still areas that only flicker (experimental)")
         .long_description(
@@ -694,10 +697,15 @@ impl Filter for SenderFilter {
         // filter's settings, only saves them for the next start.
         crate::version_header(props);
         stream_properties(props, self, |s| s.sender.receivers_text(), None);
-        if self.kind.has_video() {
+        let has_video = self.kind.has_video();
+        if has_video {
             props.add_group(c"video-settings", "Video", jpeg_properties);
         }
-        advanced_properties(props, |_| {});
+        advanced_properties(props, |props| {
+            if has_video {
+                advanced_jpeg_properties(props);
+            }
+        });
         crate::help_link(props);
     }
 

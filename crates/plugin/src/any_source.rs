@@ -184,7 +184,7 @@ impl ViewFilter for AnySourceFilter {
                     "Sends the alpha channel alongside JPEG so transparent overlays composite cleanly on the receiver. Uses more CPU and bandwidth, and disables strip streaming.",
                 );
         });
-        sender::advanced_properties(props, |_| {});
+        sender::advanced_properties(props, sender::advanced_jpeg_properties);
         crate::help_link(props);
     }
 
