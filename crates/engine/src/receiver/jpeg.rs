@@ -104,6 +104,23 @@ struct Tally {
     bytes: usize,
     /// When its first part arrived.
     first_at: u64,
+    /// Whether this frame travels in tiles, and tile counts accumulated across
+    /// its parts so sparse frames do not skew link-capacity dispersion.
+    tiled: bool,
+    tiles: usize,
+    coded_tiles: usize,
+}
+
+impl Tally {
+    /// Whether this frame's part-to-part spread reflects link capacity.
+    /// Non-tiled strips always do; tiled frames only do when at least 3/4 of
+    /// their tiles were coded, so empty-strip scanning gaps on mostly still
+    /// scenes do not understate the link rate.
+    fn full_train(&self) -> bool {
+        !self.tiled
+            || (self.tiles > 0
+                && self.coded_tiles.saturating_mul(4) >= self.tiles.saturating_mul(3))
+    }
 }
 
 struct Incoming {
@@ -191,16 +208,31 @@ impl Parts {
 
     pub(super) fn add(&mut self, shared: &Arc<Shared>, part: VideoPart) {
         let now = clock::now();
+        let part_tiles = part
+            .tiles
+            .then(|| media::jpeg::tile_part_counts(&part.data))
+            .flatten();
         match &mut self.tally {
             Some(tally) if tally.timestamp_ns == part.timestamp_ns => {
                 tally.bytes += part.data.len();
+                if part.tiles {
+                    tally.tiled = true;
+                    if let Some((tiles, coded)) = part_tiles {
+                        tally.tiles += tiles;
+                        tally.coded_tiles += coded;
+                    }
+                }
             }
             tally => {
+                let (tiles, coded_tiles) = part_tiles.unwrap_or((0, 0));
                 *tally = Some(Tally {
                     timestamp_ns: part.timestamp_ns,
                     first_bytes: part.data.len(),
                     bytes: part.data.len(),
                     first_at: now,
+                    tiled: part.tiles,
+                    tiles,
+                    coded_tiles,
                 });
                 shared.first_part(now, part.timestamp_ns);
             }
@@ -209,11 +241,13 @@ impl Parts {
             && let Some(tally) = self.tally.take()
         {
             lock(&shared.stats).arrived(now, tally.bytes);
-            lock(&shared.stats).train(
-                now,
-                tally.bytes - tally.first_bytes,
-                now.saturating_sub(tally.first_at),
-            );
+            if tally.full_train() {
+                lock(&shared.stats).train(
+                    now,
+                    tally.bytes - tally.first_bytes,
+                    now.saturating_sub(tally.first_at),
+                );
+            }
         }
         if part.index == 0 {
             if part.tiles {
@@ -466,5 +500,32 @@ impl Parts {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tally;
+
+    fn tally(tiled: bool, tiles: usize, coded_tiles: usize) -> Tally {
+        Tally {
+            timestamp_ns: 0,
+            first_bytes: 1_000,
+            bytes: 100_000,
+            first_at: 0,
+            tiled,
+            tiles,
+            coded_tiles,
+        }
+    }
+
+    #[test]
+    fn sparse_tiled_frames_do_not_feed_link_capacity_train() {
+        assert!(tally(false, 0, 0).full_train());
+        assert!(tally(true, 100, 100).full_train());
+        assert!(tally(true, 100, 75).full_train());
+        assert!(!tally(true, 100, 74).full_train());
+        assert!(!tally(true, 100, 10).full_train());
+        assert!(!tally(true, 0, 0).full_train());
     }
 }

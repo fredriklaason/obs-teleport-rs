@@ -199,7 +199,9 @@ packet-train dispersion: a frame leaves the
 sender as a burst of parts, so the bytes after its first part divided by
 the time from its first part's arrival to its last is the bottleneck rate.
 The report gives the 80th percentile over the last 3 s of frames whose
-later parts carry at least 32 KiB. It needs frames in parts, so it stays 0
+later parts carry at least 32 KiB; for frames in tiles, only frames that
+coded at least three quarters of their tiles count, so empty-strip scan
+gaps on mostly still scenes do not understate the link. It needs frames in parts, so it stays 0
 for codec streams and frames with alpha, and on a link faster than the
 encoder makes parts it reads low (a lower bound). Over the harness relay it
 lands within 3 % of 940 and 2350 Mbit/s. The sender keeps the latest

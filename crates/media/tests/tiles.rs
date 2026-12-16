@@ -843,3 +843,48 @@ fn every_way_of_coding_tiles_again_drops_their_held_copies() {
 fn encoder_tiles(frame: &common::Source) -> usize {
     Encoder::tile_grid(&frame.frame(), TILE).unwrap().tiles()
 }
+
+#[test]
+fn tile_part_counts_matches_encoded_tiles_and_rejects_malformed() {
+    let base = scene(PixelFormat::Nv12, 1280, 720, 0);
+    let mut partial = scene(PixelFormat::Nv12, 1280, 720, 0);
+    // Change a single 128x16 region in the top-left corner.
+    let stride = partial.planes[0].len() / 720;
+    for row in 0..16 {
+        for x in 0..128 {
+            partial.planes[0][row * stride + x] ^= 0x55;
+        }
+    }
+
+    let mut encoder = Tiled::new();
+    let full = code(&mut encoder, &base, None, false);
+    let (mut total, mut coded) = (0, 0);
+    for (_, _, part) in &full.tiles {
+        let (t, c) = media::jpeg::tile_part_counts(part).expect("valid full tile part");
+        total += t;
+        coded += c;
+    }
+    assert_eq!((total, coded), (full.counts.tiles, full.counts.coded));
+    assert_eq!(total, coded);
+
+    let sparse = code(&mut encoder, &partial, None, false);
+    let (mut total, mut coded) = (0, 0);
+    for (_, _, part) in &sparse.tiles {
+        let (t, c) = media::jpeg::tile_part_counts(part).expect("valid sparse tile part");
+        total += t;
+        coded += c;
+    }
+    assert_eq!((total, coded), (sparse.counts.tiles, sparse.counts.coded));
+    assert!(coded > 0 && coded < total);
+
+    // Non-multiple-of-8 tile count (10 tiles = 2 bitmap bytes): upper 6 unused
+    // bits of byte 1 must be ignored.
+    let synthetic = [0u8, 10, 0, 0b0000_0101, 0b1111_1101];
+    assert_eq!(media::jpeg::tile_part_counts(&synthetic), Some((10, 3)));
+
+    // Truncated / empty / zero-count parts return None.
+    assert_eq!(media::jpeg::tile_part_counts(&[]), None);
+    assert_eq!(media::jpeg::tile_part_counts(&[0, 0, 0]), None);
+    assert_eq!(media::jpeg::tile_part_counts(&[0, 10, 0, 0xff]), None);
+    assert_eq!(media::jpeg::tile_part_counts(&[1, 5, 0, 1, 2]), None);
+}

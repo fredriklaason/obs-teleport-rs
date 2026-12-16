@@ -4995,3 +4995,196 @@ fn sender_reports_persistent_audio_buffering_only_to_capable_receivers() {
     assert!(legacy_audio > 0, "legacy client still received audio");
     drop(receiver);
 }
+
+#[test]
+fn sparse_tiled_frames_do_not_report_link_capacity() {
+    let sink = Arc::new(Recorder::default());
+    let (mut stream, receiver, _, _) = hand_sender_with(
+        &sink,
+        true,
+        engine::AudioWanted::None,
+        vec![
+            Codec::Jpeg,
+            Codec::JpegStrips,
+            Codec::JpegTiles,
+            Codec::Reports,
+        ],
+        Duration::ZERO,
+    );
+    proto::write_message(
+        &mut stream,
+        &Message::StreamInfo(proto::StreamInfo {
+            codec: Codec::Jpeg,
+            video: Some(proto::VideoInfo {
+                width: 1920,
+                height: 1080,
+                color: ColorInfo {
+                    matrix: [0.0; 16],
+                    range_min: [0.0; 3],
+                    range_max: [1.0; 3],
+                    full_range: false,
+                },
+                transfer: proto::Transfer::Sdr,
+                extradata: Vec::new(),
+            }),
+            audio_tracks: 0,
+        }),
+    )
+    .unwrap();
+
+    // Paint a noisy 1920×1080 NV12 frame so even a few changed strips carry >32 KiB.
+    let (w, h) = (1920usize, 1080usize);
+    let mut y0 = vec![0u8; w * h];
+    let mut uv0 = vec![128u8; w * (h / 2)];
+    for (i, px) in y0.iter_mut().enumerate() {
+        *px = ((i.wrapping_mul(2654435761) >> 16) & 0xff) as u8;
+    }
+    for (i, px) in uv0.iter_mut().enumerate() {
+        *px = ((i.wrapping_mul(1597334677) >> 16) & 0xff) as u8;
+    }
+    let frame0 = FrameRef::new(
+        PixelFormat::Nv12,
+        w as u32,
+        h as u32,
+        &[
+            Plane {
+                data: &y0,
+                linesize: w,
+            },
+            Plane {
+                data: &uv0,
+                linesize: w,
+            },
+        ],
+    )
+    .unwrap();
+
+    // Second frame changes only the bottom ~15% of rows (still >32 KiB of coded
+    // tiles, but well under 75% of tiles).
+    let mut y1 = y0.clone();
+    let mut uv1 = uv0.clone();
+    for px in &mut y1[w * (h - 160)..] {
+        *px = px.wrapping_add(37);
+    }
+    for px in &mut uv1[w * ((h - 160) / 2)..] {
+        *px = px.wrapping_sub(29);
+    }
+    let frame1 = FrameRef::new(
+        PixelFormat::Nv12,
+        w as u32,
+        h as u32,
+        &[
+            Plane {
+                data: &y1,
+                linesize: w,
+            },
+            Plane {
+                data: &uv1,
+                linesize: w,
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut enc = engine::media::jpeg::Encoder::new().unwrap();
+    let mut changed = engine::media::jpeg::TileMask::new();
+    let mut full_parts = Vec::new();
+    enc.encode_tiles(
+        &frame0,
+        90,
+        engine::media::jpeg::TILE_WIDTH,
+        None,
+        &engine::media::jpeg::Tolerance::EXACT,
+        None,
+        &mut changed,
+        None,
+        &mut |t| full_parts.push((t.index, t.last, t.tiles.to_vec())),
+    )
+    .unwrap();
+    let mut sparse_parts = Vec::new();
+    let counts = enc
+        .encode_tiles(
+            &frame1,
+            90,
+            engine::media::jpeg::TILE_WIDTH,
+            Some(&frame0),
+            &engine::media::jpeg::Tolerance::EXACT,
+            None,
+            &mut changed,
+            None,
+            &mut |t| sparse_parts.push((t.index, t.last, t.tiles.to_vec())),
+        )
+        .unwrap();
+    let sparse_later_bytes: usize = sparse_parts[1..].iter().map(|p| p.2.len()).sum();
+    assert!(
+        counts.coded * 4 < counts.tiles * 3 && sparse_later_bytes >= 32 * 1024,
+        "test setup needs a sparse frame >= 32 KiB: coded={}/{}, bytes={sparse_later_bytes}",
+        counts.coded,
+        counts.tiles
+    );
+
+    let send_tiled = |stream: &mut TcpStream, ts: u64, parts: &[(u16, bool, Vec<u8>)]| {
+        for (i, (index, last, data)) in parts.iter().enumerate() {
+            if i == parts.len() - 1 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            proto::write_message(
+                stream,
+                &Message::VideoPart(proto::VideoPart {
+                    timestamp_ns: ts,
+                    index: *index,
+                    last: *last,
+                    tiles: true,
+                    data: data.clone(),
+                }),
+            )
+            .unwrap();
+        }
+    };
+
+    let next_report = |stream: &mut TcpStream| -> proto::ReceiverReport {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            match proto::read_message(stream).unwrap() {
+                Some(Message::Ping(ping)) => {
+                    let now = engine::clock::now();
+                    proto::write_message(
+                        stream,
+                        &Message::Pong(proto::Pong {
+                            t1: ping.t1,
+                            t2: now,
+                            t3: now,
+                        }),
+                    )
+                    .unwrap();
+                }
+                Some(Message::ReceiverReport(report)) => return report,
+                Some(_) => {}
+                None => panic!("receiver closed before report"),
+            }
+        }
+        panic!("timed out waiting for ReceiverReport");
+    };
+
+    // Send only sparse tiled frames first: capacity_kbps must stay 0.
+    let ts1 = engine::clock::now();
+    send_tiled(&mut stream, ts1, &sparse_parts);
+    let report_sparse = next_report(&mut stream);
+    assert_eq!(
+        report_sparse.capacity_kbps, 0,
+        "sparse tiled frame should not feed link capacity: {report_sparse:?}"
+    );
+
+    // Now send a full tiled frame: capacity_kbps must become non-zero.
+    let ts2 = engine::clock::now();
+    send_tiled(&mut stream, ts2, &full_parts);
+    let mut report_full = next_report(&mut stream);
+    if report_full.capacity_kbps == 0 {
+        report_full = next_report(&mut stream);
+    }
+    assert!(
+        report_full.capacity_kbps > 0,
+        "full tiled frame should feed link capacity: {report_full:?}"
+    );
+    drop(receiver);
+}
