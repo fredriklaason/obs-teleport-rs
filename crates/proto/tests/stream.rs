@@ -374,3 +374,24 @@ fn the_audio_timing_capability_travels_as_codec_id_nine() {
         Some(Message::Hello(hello))
     );
 }
+
+/// The audio-silence capability is codec id 10; a sender that predates it
+/// reads `Unknown(10)` and sends full PCM.
+#[test]
+fn the_audio_silence_capability_travels_as_codec_id_ten() {
+    let Message::Hello(mut hello) = support::hello() else {
+        unreachable!()
+    };
+    hello.codecs.push(proto::Codec::AudioSilence);
+    let bytes = support::encoded(&Message::Hello(hello.clone()));
+    let strings = [&hello.plugin_version, &hello.id, &hello.name]
+        .iter()
+        .map(|s| 2 + s.len())
+        .sum::<usize>();
+    let codecs = 8 + 2 + strings;
+    assert_eq!(&bytes[codecs..codecs + 4], [3, 1, 5, 10]);
+    assert_eq!(
+        read_message(&mut bytes.as_slice()).unwrap(),
+        Some(Message::Hello(hello))
+    );
+}

@@ -258,7 +258,8 @@ fn codec_name(codec: &Codec) -> &'static str {
         | Codec::Subscribe
         | Codec::Reports
         | Codec::NoVideo
-        | Codec::AudioTiming => "JPEG",
+        | Codec::AudioTiming
+        | Codec::AudioSilence => "JPEG",
         Codec::H264 => "H.264",
         Codec::Hevc => "HEVC",
         Codec::Unknown(_) => "unknown codec",

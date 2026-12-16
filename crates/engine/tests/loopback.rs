@@ -3849,7 +3849,13 @@ fn an_audio_only_receiver_subscribes_before_its_ping_and_never_lists_strips() {
     );
     assert_eq!(
         hello.codecs,
-        [Codec::Hevc, Codec::H264, Codec::Jpeg, Codec::AudioTiming]
+        [
+            Codec::Hevc,
+            Codec::H264,
+            Codec::Jpeg,
+            Codec::AudioTiming,
+            Codec::AudioSilence,
+        ]
     );
     assert_eq!(
         before_ping,
@@ -5186,5 +5192,156 @@ fn sparse_tiled_frames_do_not_report_link_capacity() {
         report_full.capacity_kbps > 0,
         "full tiled frame should feed link capacity: {report_full:?}"
     );
+    drop(receiver);
+}
+
+#[test]
+fn silent_audio_travels_as_header_only_for_capable_receivers_and_full_pcm_for_legacy() {
+    use std::io::Read;
+
+    let discovery = Arc::new(Discovery::new().unwrap());
+    let sender = Sender::start(
+        SenderConfig {
+            id: "audio-silence-sender".into(),
+            name: "audio silence sender".into(),
+            port: 0,
+            bind: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            pairing: None,
+            codec: Codec::Jpeg,
+            quality: 90,
+            adaptive_quality: false,
+            tile_tolerance: engine::media::jpeg::Tolerance::EXACT,
+            has_video: false,
+            audio_tracks: 0b01,
+        },
+        &discovery,
+        |_| {},
+    )
+    .expect("sender starts");
+
+    // 1. Real modern audio-only receiver (advertises Codec::AudioSilence).
+    let sink = Arc::new(Recorder::default());
+    let receiver = Receiver::start(
+        ReceiverConfig {
+            id: "modern-audio-rx".into(),
+            name: "modern audio rx".into(),
+            target: Target::Manual(format!("127.0.0.1:{}", sender.port())),
+            bind: None,
+            pairing: None,
+            video: false,
+            audio: engine::AudioWanted::Only(0),
+            hold: HOLD,
+        },
+        sink.clone(),
+        discovery.clone(),
+    )
+    .expect("receiver starts");
+    wait_connected(&sender, &[&sink]);
+
+    // 2. Raw capable client (inspects exact wire frame types & payload sizes).
+    let connect_raw = |codecs: Vec<Codec>| -> TcpStream {
+        let mut s = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], sender.port()))).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        proto::write_message(
+            &mut s,
+            &Message::Hello(Hello {
+                protocol: proto::PROTOCOL_VERSION,
+                plugin_version: "1.9.0".into(),
+                id: "raw-rx".into(),
+                name: "raw rx".into(),
+                codecs,
+                auth: proto::announce::Auth::Open,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            proto::read_message(&mut s).unwrap(),
+            Some(Message::Hello(_))
+        ));
+        proto::write_message(
+            &mut s,
+            &Message::Subscribe(proto::Subscribe {
+                video: false,
+                tracks: 0b01,
+            }),
+        )
+        .unwrap();
+        proto::write_message(&mut s, &Message::Ping(proto::Ping { t1: 1 })).unwrap();
+        s
+    };
+
+    let mut capable = connect_raw(vec![Codec::Jpeg, Codec::AudioSilence]);
+    let mut legacy = connect_raw(vec![Codec::Jpeg]);
+    // Wait until sender sees all three audio receivers.
+    let deadline = Instant::now() + WAIT;
+    while sender.receivers().len() < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sender.receivers().len(), 3);
+
+    let zeros = [0.0f32; 1024];
+    let neg_zeros = [-0.0f32; 1024];
+    let tone = [0.5f32; 1024];
+    let t0 = engine::clock::now();
+    sender.push_audio(0, &[&zeros, &zeros], 1024, 48_000, t0);
+    sender.push_audio(0, &[&neg_zeros, &zeros], 1024, 48_000, t0 + 21_333_333);
+    sender.push_audio(0, &[&tone, &tone], 1024, 48_000, t0 + 42_666_667);
+
+    // Real receiver gets all three packets reconstructed bit-identically.
+    let events = sink.wait_for("3 audio packets", |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Audio { .. }))
+            .count()
+            >= 3
+    });
+    let audios: Vec<&[u8]> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Audio { data, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audios[0], vec![0u8; 2 * 1024 * 4]);
+    // -0.0 must not be collapsed into +0.0.
+    assert_eq!(
+        u32::from_le_bytes(audios[1][0..4].try_into().unwrap()),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(
+        f32::from_le_bytes(audios[2][0..4].try_into().unwrap()),
+        0.5f32
+    );
+
+    // Inspect raw wire headers on both raw connections.
+    let read_audio_headers = |s: &mut TcpStream| -> Vec<(u16, u32)> {
+        let mut found = Vec::new();
+        while found.len() < 3 {
+            let mut hdr = [0u8; 8];
+            s.read_exact(&mut hdr).unwrap();
+            let ty = u16::from_le_bytes([hdr[0], hdr[1]]);
+            let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let mut body = vec![0u8; len as usize];
+            s.read_exact(&mut body).unwrap();
+            if ty == 4 || ty == 15 {
+                found.push((ty, len));
+            }
+        }
+        found
+    };
+
+    let cap_headers = read_audio_headers(&mut capable);
+    assert_eq!(
+        cap_headers,
+        vec![(15, 19), (4, 19 + 8192), (4, 19 + 8192)],
+        "capable peer should get 19-byte AudioSilence only for exact +0.0 blocks"
+    );
+    let leg_headers = read_audio_headers(&mut legacy);
+    assert_eq!(
+        leg_headers,
+        vec![(4, 19 + 8192), (4, 19 + 8192), (4, 19 + 8192)],
+        "legacy peer without AudioSilence must always get full TYPE_AUDIO"
+    );
+
     drop(receiver);
 }

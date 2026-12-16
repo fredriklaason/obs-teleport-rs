@@ -20,9 +20,9 @@ pub mod pairing;
 pub mod secure;
 
 pub use frame::{
-    EncodeError, ReadError, encode, encode_audio, encode_tile_part, encode_video,
-    encode_video_part, read_hello, read_message, read_message_with, set_video_catch_up,
-    write_message,
+    EncodeError, ReadError, encode, encode_audio, encode_audio_silence, encode_tile_part,
+    encode_video, encode_video_part, read_hello, read_message, read_message_with,
+    set_video_catch_up, write_message,
 };
 pub use message::{
     Audio, AudioTiming, Bye, ByeReason, Codec, ColorInfo, Hello, Message, Ping, Pong,

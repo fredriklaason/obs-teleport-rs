@@ -292,3 +292,63 @@ fn a_video_announcing_more_than_arrives_is_truncated() {
     let result = read_message(&mut bytes.as_slice());
     assert!(matches!(result, Err(ReadError::Truncated)), "{result:?}");
 }
+
+#[test]
+fn audio_silence_encodes_header_only_and_reconstructs_zero_pcm() {
+    let mut bytes = Vec::new();
+    proto::encode_audio_silence(&mut bytes, 1_234_567_890_555, 2, 48_000, 2, 1_024).unwrap();
+    // 8-byte frame header + 19-byte audio header, no PCM payload.
+    assert_eq!(bytes.len(), 27);
+    assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 15);
+    assert_eq!(
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        19
+    );
+
+    let decoded = read_message(&mut bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded,
+        Some(Message::Audio(proto::Audio {
+            timestamp_ns: 1_234_567_890_555,
+            track: 2,
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 1_024,
+            data: vec![0u8; 2 * 1_024 * 4],
+        }))
+    );
+
+    // Rejects invalid track or oversized expanded PCM before writing/allocating.
+    let mut out = vec![7u8];
+    assert!(matches!(
+        proto::encode_audio_silence(&mut out, 1, 6, 48_000, 2, 1_024),
+        Err(EncodeError::Invalid(_))
+    ));
+    assert!(matches!(
+        proto::encode_audio_silence(&mut out, 1, 0, 48_000, 2, 1_000_000),
+        Err(EncodeError::TooLarge { .. })
+    ));
+    assert_eq!(out, [7u8]);
+
+    // Malformed on wire: oversized frames, trailing byte, or invalid track.
+    let mut huge = bytes.clone();
+    huge[23..27].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        read_message(&mut huge.as_slice()),
+        Err(ReadError::Malformed { .. })
+    ));
+
+    let mut trailing = support::frame(15, 20, &[&bytes[8..], &[0]].concat());
+    assert!(matches!(
+        read_message(&mut trailing.as_slice()),
+        Err(ReadError::Malformed { .. })
+    ));
+    trailing.clear();
+
+    let mut bad_track = bytes.clone();
+    bad_track[16] = 6;
+    assert!(matches!(
+        read_message(&mut bad_track.as_slice()),
+        Err(ReadError::Malformed { .. })
+    ));
+}

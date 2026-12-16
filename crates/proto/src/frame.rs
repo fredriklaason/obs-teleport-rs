@@ -31,6 +31,9 @@
 //! - `Audio`: timestamp_ns u64, track u8 (0..6), sample_rate u32,
 //!   channels u16, frames u32,
 //!   data (rest of payload, exactly channels × frames × 4 bytes).
+//! - `AudioSilence`: same 19-byte header as `Audio`, no PCM payload. Sent only
+//!   to receivers that list `Codec::AudioSilence` when every sample is exact
+//!   `+0.0`; readers reconstruct a zero-filled `Message::Audio`.
 //! - `Bye`: reason u16.
 //!
 //! Control payloads must be consumed exactly; trailing bytes are malformed.
@@ -72,6 +75,7 @@ const TYPE_SUBSCRIBE: u16 = 11;
 const TYPE_RECEIVER_REPORT: u16 = 12;
 const TYPE_AUDIO_TIMING: u16 = 13;
 const TYPE_TILE_RESYNC: u16 = 14;
+const TYPE_AUDIO_SILENCE: u16 = 15;
 
 /// Payload cap for a message type (see [`limits`]).
 fn max_payload(message_type: u16) -> u32 {
@@ -86,7 +90,8 @@ fn max_payload(message_type: u16) -> u32 {
         | TYPE_SUBSCRIBE
         | TYPE_RECEIVER_REPORT
         | TYPE_AUDIO_TIMING
-        | TYPE_TILE_RESYNC => limits::CONTROL,
+        | TYPE_TILE_RESYNC
+        | TYPE_AUDIO_SILENCE => limits::CONTROL,
         TYPE_VIDEO | TYPE_VIDEO_PART => limits::VIDEO,
         TYPE_AUDIO => limits::AUDIO,
         _ => limits::UNKNOWN,
@@ -342,6 +347,43 @@ pub fn encode_audio(
     })
 }
 
+/// Appends a silent audio block (header only, no PCM payload) for receivers
+/// that list [`Codec::AudioSilence`]. Readers reconstruct an identical
+/// zero-filled [`Message::Audio`] after checking the expanded length against
+/// [`limits::AUDIO`]. On error `out` is left as it was.
+pub fn encode_audio_silence(
+    out: &mut Vec<u8>,
+    timestamp_ns: u64,
+    track: u8,
+    sample_rate: u32,
+    channels: u16,
+    frames: u32,
+) -> Result<(), EncodeError> {
+    let head = Audio {
+        timestamp_ns,
+        track,
+        sample_rate,
+        channels,
+        frames,
+        data: Vec::new(),
+    };
+    let expanded = head.expected_len().ok_or(EncodeError::Invalid(
+        "audio data length is not channels * frames * 4",
+    ))?;
+    if head.track >= MAX_AUDIO_TRACKS {
+        return Err(EncodeError::Invalid("audio track over 6"));
+    }
+    check_size(AUDIO_PREFIX + expanded, TYPE_AUDIO)?;
+    framed(out, AUDIO_PREFIX, |out| {
+        out.extend_from_slice(&head.timestamp_ns.to_le_bytes());
+        out.push(head.track);
+        out.extend_from_slice(&head.sample_rate.to_le_bytes());
+        put_u16(out, head.channels);
+        out.extend_from_slice(&head.frames.to_le_bytes());
+        Ok(TYPE_AUDIO_SILENCE)
+    })
+}
+
 /// Appends an `Audio` message with `head`'s fields, its `data` aside, and
 /// the `data_len` bytes of data that `data` writes.
 fn encode_audio_with(
@@ -453,11 +495,15 @@ pub fn read_message_with<R: Read + ?Sized>(
                 | TYPE_RECEIVER_REPORT
                 | TYPE_AUDIO_TIMING
                 | TYPE_TILE_RESYNC
+                | TYPE_AUDIO_SILENCE
         ) {
             skip(reader, len)?;
             continue;
         }
-        if matches!(message_type, TYPE_VIDEO | TYPE_VIDEO_PART | TYPE_AUDIO) {
+        if matches!(
+            message_type,
+            TYPE_VIDEO | TYPE_VIDEO_PART | TYPE_AUDIO | TYPE_AUDIO_SILENCE
+        ) {
             return read_media(reader, message_type, len as usize, alloc).map(Some);
         }
         let payload = read_payload(reader, len as usize)?;
@@ -638,6 +684,42 @@ fn read_media<R: Read + ?Sized>(
                 return Err(bad("audio data length is not channels * frames * 4"));
             }
             audio.data = read_payload_with(reader, prefix.rest(), alloc)?;
+            Ok(Message::Audio(audio))
+        }
+        TYPE_AUDIO_SILENCE => {
+            let mut cur = prefix.read(reader, AUDIO_PREFIX)?;
+            let timestamp_ns = cur.u64().map_err(bad)?;
+            let track = cur.u8().map_err(bad)?;
+            if track >= MAX_AUDIO_TRACKS {
+                return Err(bad("audio track over 6"));
+            }
+            let sample_rate = cur.u32().map_err(bad)?;
+            let channels = cur.u16().map_err(bad)?;
+            let frames = cur.u32().map_err(bad)?;
+            if prefix.rest() != 0 {
+                return Err(bad("trailing bytes in audio silence"));
+            }
+            let mut audio = Audio {
+                timestamp_ns,
+                track,
+                sample_rate,
+                channels,
+                frames,
+                data: Vec::new(),
+            };
+            let Some(expected) = audio.expected_len() else {
+                return Err(bad("audio data length is not channels * frames * 4"));
+            };
+            if AUDIO_PREFIX
+                .checked_add(expected)
+                .is_none_or(|n| n > limits::AUDIO as usize)
+            {
+                return Err(bad("audio silence exceeds audio payload limit"));
+            }
+            let mut data = alloc(expected);
+            data.clear();
+            data.resize(expected, 0);
+            audio.data = data;
             Ok(Message::Audio(audio))
         }
         _ => unreachable!("read_message sends only media types here"),
