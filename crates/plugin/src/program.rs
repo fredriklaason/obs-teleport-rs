@@ -119,6 +119,8 @@ struct Video {
     /// OBS's raw output until the Faster Frame Capture settings change or
     /// no receiver takes video.
     stalled: bool,
+    /// Why Faster Frame Capture fell back to OBS's raw output, if it did.
+    fallback_reason: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,6 +151,7 @@ impl Route {
                 readback: None,
                 readback_id: 0,
                 stalled: false,
+                fallback_reason: None,
             }),
             encoding: Mutex::new(None),
             stream: Mutex::new(None),
@@ -195,6 +198,7 @@ impl Route {
             if video.fast != fast {
                 video.readback = None;
                 video.stalled = false;
+                video.fallback_reason = None;
             }
             video.codec = codec;
             video.fast = fast;
@@ -234,8 +238,12 @@ impl Route {
         // A stall may have been a passing one: the next receiver tries again.
         if !video.on {
             video.stalled = false;
+            video.fallback_reason = None;
         }
         let jpeg = video.codec == Codec::Jpeg;
+        if !jpeg || video.fast.is_none() {
+            video.fallback_reason = None;
+        }
         let readback = video.on && jpeg && video.fast.is_some() && !video.stalled;
         if !readback {
             // Joins its thread, which may be pushing a frame: nothing it
@@ -264,6 +272,7 @@ impl Route {
                         fast.after.as_millis()
                     );
                     video.readback = Some(started);
+                    video.fallback_reason = None;
                 }
                 Err(why) => {
                     obs::log!(
@@ -271,6 +280,7 @@ impl Route {
                         "{}: faster frame capture is unavailable ({why}); using OBS's raw output",
                         self.key
                     );
+                    video.fallback_reason = Some(why);
                     raw = true;
                 }
             }
@@ -331,6 +341,7 @@ impl Route {
         );
         video.readback = None;
         video.stalled |= reason == obs::READBACK_STALLED;
+        video.fallback_reason = Some(reason.to_owned());
         let raw = video.on && video.codec == Codec::Jpeg;
         capture(&self.key, self.raw, &self.raw_capturing, raw);
     }
@@ -506,6 +517,20 @@ fn receivers_text() -> String {
     }
     for route in routes {
         route.sender.add_receivers(&mut table);
+        if route.key == PROGRAM {
+            let video = lock(&route.video);
+            if video.on
+                && video.codec == Codec::Jpeg
+                && let (Some(fast), Some(reason)) = (video.fast, video.fallback_reason.as_deref())
+            {
+                let mut note =
+                    format!("Normal OBS capture (Faster Frame Capture fell back: {reason})");
+                if fast.full_chroma {
+                    note.push_str("; Full colour (4:4:4) inactive");
+                }
+                table.row("Capture", &[&note]);
+            }
+        }
         if *lock(&route.encoded_capturing)
             && let Some(stream) = lock(&route.stream).as_ref()
             && let Some(rate) = &stream.rate
@@ -779,6 +804,7 @@ impl SettingsSource for SettingsDialog {
         }
         sender::advanced_properties(props, |props| {
             encoding::keyframe_property(props);
+            sender::advanced_jpeg_properties(props);
             props
                 .add_bool(FAST_CAPTURE, "Faster Frame Capture")
                 .long_description(

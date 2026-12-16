@@ -108,6 +108,14 @@ best suited to 2.5 GbE. If OBS's own output format is already I444,
 Faster Frame Capture preserves 4:4:4 automatically. Changing these
 settings takes effect when you click OK.
 
+**Skip still areas that only flicker (experimental)** (in **Show Advanced**,
+off by default, JPEG only) skips tiles that changed by at most 2 brightness
+levels and refreshes them roughly every 2 seconds. Areas that are completely
+unchanged are always skipped automatically; turning this on saves additional
+bandwidth and CPU on static-camera games (such as MOBAs and strategy games)
+where capture or anti-aliasing noise flickers by a level, at the cost of
+slowly moving soft gradients trailing by one brightness level.
+
 ### Receive a stream
 
 Add a "Teleport RS" source and pick the sender under Stream.

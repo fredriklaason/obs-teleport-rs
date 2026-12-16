@@ -120,9 +120,9 @@ pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
     );
 }
 
-/// Shows the settings that apply: JPEG quality, its adapting and skipping flicker for JPEG; encoder, bitrate
-/// and adaptive bitrate, then under Show Advanced, keyframe interval for HEVC and H.264; under Show Advanced,
-/// Faster Frame Capture for JPEG (the program dialog's only).
+/// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
+/// and adaptive bitrate, then under Show Advanced: keyframe interval for HEVC and H.264,
+/// skipping flicker and Faster Frame Capture for JPEG (the program dialog's only).
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
     for (name, visible) in [
