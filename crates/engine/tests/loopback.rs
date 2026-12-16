@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,34 @@ use engine::{
 };
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// These tests run several at a time, on as many threads as the machine has
+/// cores: three on CI's macOS machines, four on its others. Some keep the
+/// cores busy, to make an end fall behind, and some judge how the engine
+/// keeps time. Side by side, the first starve the second: beside
+/// a_receiver_of_tiles_that_cannot_keep_up_drops_frames_and_stays_current,
+/// which takes three cores for a second, the receiver of
+/// a_connection_left_behind_by_a_failover_does_not_lower_the_quality dropped
+/// frames and its sender lowered the quality for it, in a third of the runs
+/// on CI's macOS machines.
+///
+/// So a test of the first kind holds this alone ([`busy_cores`]) and one of
+/// the second holds it with others of its kind ([`steady_cores`]): neither
+/// starts while one of the other kind runs.
+static CORES: RwLock<()> = RwLock::new(());
+
+/// For a test that, run alone, keeps more than one core busy, or one for a
+/// second or more. Held from its first line to its end.
+fn busy_cores() -> RwLockWriteGuard<'static, ()> {
+    // A test that failed holding it is no reason for the next to fail.
+    CORES.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For a test that judges how an end keeps time, or what the sender makes
+/// of a receiver's reports. Held from its first line to its end.
+fn steady_cores() -> RwLockReadGuard<'static, ()> {
+    CORES.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Event {
@@ -619,6 +647,7 @@ fn dropped_in_a_burst(sender: &Sender, stream: &mut TcpStream) -> Option<u64> {
 /// for the frame the next is compared with.
 #[test]
 fn a_burst_of_frames_fills_four_frames_and_one_more_only_for_tiles() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let strips = sender(&discovery, "frames-in-flight");
     let mut codecs = released_receiver_codecs();
@@ -1881,6 +1910,7 @@ fn push_noise(sender: &Sender, seed: u32, timestamp_ns: u64) {
 
 #[test]
 fn a_receiver_that_falls_behind_loses_whole_frames_never_parts_of_one() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "lagging-parts");
     let mut codecs = released_receiver_codecs();
@@ -2150,6 +2180,7 @@ fn decode_tiles(
 /// decodes from its reference to the picture pushed.
 #[test]
 fn after_the_sender_drops_frames_in_tiles_the_next_codes_what_was_missed() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "tiles-dropped");
     let mut stream = hand_receiver(&sender, tile_codecs());
@@ -2643,6 +2674,7 @@ fn with_a_tolerance_a_receiver_that_stalls_ends_up_holding_exactly_what_the_othe
 
 #[test]
 fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_moves() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = tolerant_sender(&discovery, "tolerant-join", false);
     let mut first = TileModel::new(hand_receiver(&sender, tile_codecs()));
@@ -2957,6 +2989,7 @@ fn send_tile_parts(
 /// shown promptly instead of behind every frame of it.
 #[test]
 fn a_receiver_of_tiles_that_cannot_keep_up_drops_frames_and_stays_current() {
+    let _cores = busy_cores();
     let sink = Arc::new(Recorder::default());
     let (mut stream, receiver, ..) = hand_sender_for(
         &sink,
@@ -3041,6 +3074,7 @@ fn a_receiver_of_tiles_that_cannot_keep_up_drops_frames_and_stays_current() {
 
 #[test]
 fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "audio-first");
     let mut codecs = released_receiver_codecs();
@@ -3106,6 +3140,7 @@ fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
 
 #[test]
 fn a_receiver_that_falls_behind_loses_video_stamped_apart_from_its_audio() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = sender(&discovery, "lagging-apart");
     // Whole frames, so each is one message with audio queued between them.
@@ -3135,6 +3170,7 @@ fn a_receiver_that_falls_behind_loses_video_stamped_apart_from_its_audio() {
 
 #[test]
 fn the_queue_reads_as_long_as_what_waits_in_it_with_video_stamped_apart_from_audio() {
+    let _cores = busy_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     // Video ten seconds behind its audio as above, then ten seconds ahead.
     let apart = 10_000 * MS;
@@ -4610,6 +4646,7 @@ fn engine_log(names: &[&str]) -> String {
 
 #[test]
 fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
+    let _cores = steady_cores();
     keep_engine_log();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = path_sender("comes-back-paths", "comes back", false);
@@ -4738,6 +4775,7 @@ fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
 
 #[test]
 fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
+    let _cores = steady_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = path_sender("left-behind-paths", "left behind", true);
     let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
