@@ -129,6 +129,9 @@ struct Shared {
     /// return on OBS's real-time threads.
     video_receivers: AtomicUsize,
     audio_tracks_wanted: AtomicU8,
+    /// Tracks wanted by at least one receiver with / without `AudioSilence`.
+    audio_silence_tracks: AtomicU8,
+    audio_legacy_tracks: AtomicU8,
     /// Every accepted socket until its connection thread ends, so `Drop` can
     /// shut down sockets still in the handshake. A socket that is still
     /// handshaking carries its deadline; the accept loop shuts it down when
@@ -246,6 +249,8 @@ impl Sender {
             conns: RwLock::new(Vec::new()),
             video_receivers: AtomicUsize::new(0),
             audio_tracks_wanted: AtomicU8::new(0),
+            audio_silence_tracks: AtomicU8::new(0),
+            audio_legacy_tracks: AtomicU8::new(0),
             // Announces the configured audio tracks up front, so a receiver
             // knows which tracks exist before any audio arrives.
             stream: Mutex::new(Some(stream_info)),
@@ -461,13 +466,47 @@ impl Sender {
         timestamp_ns: u64,
     ) {
         let shared = &self.shared;
+        let bit = 1u8 << track;
         if track >= proto::MAX_AUDIO_TRACKS
-            || shared.config.audio_tracks & (1 << track) == 0
-            || shared.audio_tracks_wanted.load(Ordering::Relaxed) & (1 << track) == 0
+            || shared.config.audio_tracks & bit == 0
+            || shared.audio_tracks_wanted.load(Ordering::Relaxed) & bit == 0
         {
             return;
         }
         shared.note_audio_lag(clock::now(), timestamp_ns, frames, sample_rate);
+        if is_silent_audio(planes, frames as usize) {
+            let channels = u16::try_from(planes.len());
+            if let Ok(channels) = channels
+                && shared.audio_silence_tracks.load(Ordering::Relaxed) & bit != 0
+            {
+                let mut bytes = Vec::with_capacity(32);
+                if proto::encode_audio_silence(
+                    &mut bytes,
+                    timestamp_ns,
+                    track,
+                    sample_rate,
+                    channels,
+                    frames,
+                )
+                .is_ok()
+                {
+                    shared.broadcast_to(Item::audio(timestamp_ns, Arc::new(bytes)), |c| {
+                        c.wants(track) && c.audio_silence
+                    });
+                }
+            }
+            if shared.audio_legacy_tracks.load(Ordering::Relaxed) & bit != 0 {
+                let mut bytes = Vec::new();
+                if proto::encode_audio(&mut bytes, timestamp_ns, track, sample_rate, planes, frames)
+                    .is_ok()
+                {
+                    shared.broadcast_to(Item::audio(timestamp_ns, Arc::new(bytes)), |c| {
+                        c.wants(track) && !c.audio_silence
+                    });
+                }
+            }
+            return;
+        }
         let mut bytes = Vec::new();
         if proto::encode_audio(&mut bytes, timestamp_ns, track, sample_rate, planes, frames).is_ok()
         {
@@ -512,9 +551,19 @@ impl Shared {
     /// Updates lock-free audience hints from `conns`. Caller holds `conns` write lock.
     fn refresh_audience(&self, conns: &[Arc<Conn>]) {
         let video = conns.iter().filter(|c| c.video).count();
-        let tracks = conns.iter().fold(0u8, |mask, c| mask | c.tracks);
+        let (mut tracks, mut silence, mut legacy) = (0u8, 0u8, 0u8);
+        for c in conns {
+            tracks |= c.tracks;
+            if c.audio_silence {
+                silence |= c.tracks;
+            } else {
+                legacy |= c.tracks;
+            }
+        }
         self.video_receivers.store(video, Ordering::Release);
         self.audio_tracks_wanted.store(tracks, Ordering::Release);
+        self.audio_silence_tracks.store(silence, Ordering::Release);
+        self.audio_legacy_tracks.store(legacy, Ordering::Release);
     }
 
     /// Reports the current counts. Serialized and read inside the lock, so
@@ -1360,6 +1409,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         socket.try_clone().ok(),
         (takes_parts(&hello), takes_tiles(&hello)),
         hello.codecs.contains(&Codec::AudioTiming),
+        hello.codecs.contains(&Codec::AudioSilence),
         subscribe,
     ));
     conn.answer_ping(first_ping.0, first_ping.1);
@@ -1654,6 +1704,8 @@ struct Conn {
     took: AtomicBool,
     /// Takes sender `AudioTiming` telemetry messages.
     audio_timing: bool,
+    /// Takes silent audio headers without zero PCM bytes.
+    audio_silence: bool,
     /// Takes video, and these audio tracks (bit n is mix n + 1).
     video: bool,
     tracks: u8,
@@ -1740,6 +1792,7 @@ impl Conn {
         socket: Option<TcpStream>,
         (parts, tiles): (bool, bool),
         audio_timing: bool,
+        audio_silence: bool,
         subscribe: Subscribe,
     ) -> Conn {
         Conn {
@@ -1751,6 +1804,7 @@ impl Conn {
             frame_resyncs: AtomicU64::new(0),
             took: AtomicBool::new(false),
             audio_timing,
+            audio_silence,
             video: subscribe.video,
             tracks: subscribe.tracks,
             queue: Mutex::new(Queue::default()),
@@ -2148,6 +2202,14 @@ fn write_all_vectored(stream: &mut dyn Write, batch: &[Item]) -> io::Result<()> 
     Ok(())
 }
 
+/// Whether every sample in the first `samples` of each plane is bit-exact
+/// `+0.0`, so reconstructing zero-filled bytes on the receiver is bit-exact.
+fn is_silent_audio(planes: &[&[f32]], samples: usize) -> bool {
+    planes
+        .iter()
+        .all(|plane| plane.len() >= samples && plane[..samples].iter().all(|s| s.to_bits() == 0))
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
@@ -2295,6 +2357,7 @@ mod tests {
             None,
             (true, false),
             true,
+            true,
             Subscribe {
                 video: true,
                 tracks: 1,
@@ -2313,6 +2376,7 @@ mod tests {
             "test".into(),
             None,
             kinds,
+            true,
             true,
             Subscribe { video, tracks: 1 },
         )

@@ -1316,7 +1316,13 @@ impl Asks {
                     // Every codec a sender may send, so it admits an
                     // audio-only receiver whatever it sends; video is never
                     // decoded.
-                    vec![Codec::Hevc, Codec::H264, Codec::Jpeg, Codec::AudioTiming]
+                    vec![
+                        Codec::Hevc,
+                        Codec::H264,
+                        Codec::Jpeg,
+                        Codec::AudioTiming,
+                        Codec::AudioSilence,
+                    ]
                 },
                 auth: if config.pairing.is_some() {
                     Auth::Paired
@@ -2861,6 +2867,7 @@ fn read_messages(
                     | Codec::Reports
                     | Codec::NoVideo
                     | Codec::AudioTiming
+                    | Codec::AudioSilence
                     | Codec::Unknown(_) => {
                         continue;
                     }
@@ -3006,6 +3013,7 @@ fn decodable() -> Vec<Codec> {
         codecs.push(Codec::JpegTiles);
     }
     codecs.push(Codec::AudioTiming);
+    codecs.push(Codec::AudioSilence);
     codecs
 }
 

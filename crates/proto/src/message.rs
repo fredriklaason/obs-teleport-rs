@@ -38,6 +38,11 @@ pub enum Codec {
     /// [`Message::TileResync`]. Senders before it read it as `Unknown` and
     /// ignore it.
     JpegTiles,
+    /// Not a stream codec but a receiver capability: listed in a receiver's
+    /// `Hello`, it takes silent audio blocks without their zero PCM bytes
+    /// (reconstructed to identical zero PCM on read). Senders before it read
+    /// it as `Unknown` and ignore it.
+    AudioSilence,
     /// A codec id not listed above.
     Unknown(u8),
 }
@@ -54,6 +59,7 @@ impl Codec {
             7 => Codec::JpegTiles,
             8 => Codec::NoVideo,
             9 => Codec::AudioTiming,
+            10 => Codec::AudioSilence,
             other => Codec::Unknown(other),
         }
     }
@@ -69,6 +75,7 @@ impl Codec {
             Codec::JpegTiles => 7,
             Codec::NoVideo => 8,
             Codec::AudioTiming => 9,
+            Codec::AudioSilence => 10,
             Codec::Unknown(id) => id,
         }
     }
@@ -86,6 +93,7 @@ impl Codec {
             | Codec::JpegTiles
             | Codec::NoVideo
             | Codec::AudioTiming
+            | Codec::AudioSilence
             | Codec::Unknown(_) => None,
         }
     }

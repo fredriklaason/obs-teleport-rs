@@ -122,7 +122,7 @@ size. Framing sits above that, so the reader sees one continuous byte stream.
 | `StreamInfo` | S→R | chosen codec, codec extradata (SPS/PPS/VPS), width, height, colour matrix/range, transfer, bitmask of audio tracks |
 | `Video` | S→R | capture timestamp (sender clock, ns), keyframe flag, payload (JPEG, or Annex-B access unit); JPEG greyscale alpha plane when flag bit 2 is set (§6) |
 | `VideoPart` | S→R | one strip of a JPEG frame: capture timestamp, part index, last flag, bytes; flag bit 1 marks a strip of a frame in tiles; only to receivers that ask (below) |
-| `Audio` | S→R | capture timestamp, track index, rate, channels, frames, planar f32 PCM |
+| `Audio` | S→R | capture timestamp, track index, rate, channels, frames, planar f32 PCM (or header-only `AudioSilence`, type 15, when every sample is `+0.0` and the receiver lists `Codec::AudioSilence`, id 10) |
 | `Ping` / `Pong` | both | NTP-style t1..t4 for clock sync |
 | `KeyframeRequest` | R→S | used after decode errors; see §6 |
 | `Subscribe` | R→S | video wanted, audio tracks wanted; once, before the first `Ping`, only to senders that ask (below) |
