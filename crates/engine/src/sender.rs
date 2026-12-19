@@ -22,6 +22,7 @@
 
 mod bitrate;
 mod filler;
+mod pacing;
 pub use bitrate::Bitrate;
 
 use std::collections::{HashMap, VecDeque};
@@ -76,7 +77,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const AUTO_PORT_TRIES: usize = 16;
 /// How often each receiver gets a `SenderStats`.
 const STATS_INTERVAL_NS: u64 = 1_000_000_000;
-/// A receiver's link capacity paces strip coding for this long after its
+/// A receiver's link capacity paces strip coding and writing for this long after its
 /// report (receivers report about every 500 ms).
 const LINK_RATE_FRESH_NS: u64 = 3_000_000_000;
 
@@ -880,12 +881,7 @@ fn parts_link_bps<'a>(conns: impl IntoIterator<Item = &'a Conn>, now: u64) -> Op
         if !conn.parts {
             return None;
         }
-        let queue = lock(&conn.queue);
-        let fresh = now.saturating_sub(queue.report_at) < LINK_RATE_FRESH_NS;
-        let kbps = queue
-            .report
-            .map(|r| r.capacity_kbps)
-            .filter(|&kbps| fresh && kbps > 0)?;
+        let kbps = lock(&conn.queue).link_kbps(now)?;
         fastest = fastest.max(Some(u64::from(kbps) * 1_000));
     }
     fastest
@@ -1750,12 +1746,19 @@ struct Queue {
     /// Queued parts after the first of their frame, which do not count
     /// toward [`MAX_QUEUED_MESSAGES`].
     continuations: usize,
+    /// The writer has video to send but is leaving space for sound.
+    pacing: bool,
     /// The frame whose parts are being queued, by timestamp: its first part
     /// was kept, so every later one is too.
     taking: Option<u64>,
 }
 
 impl Queue {
+    fn link_kbps(&self, now: u64) -> Option<u32> {
+        let kbps = self.report?.capacity_kbps;
+        (kbps > 0 && now.saturating_sub(self.report_at) < LINK_RATE_FRESH_NS).then_some(kbps)
+    }
+
     /// Capture time between the oldest and the newest queued item of a
     /// kind. Each kind by its own timestamps: audio's may run ahead of or
     /// behind video's (a source whose clock restarted).
@@ -1771,7 +1774,8 @@ impl Queue {
 
     /// Where an audio packet joins the queue: after the control messages
     /// and audio already in it, ahead of the video queued behind them, but
-    /// never between a frame's parts. A packet is a few kilobytes beside
+    /// never inserted between a frame's parts. While pacing those parts
+    /// the writer can take this packet early. A packet is a few kilobytes beside
     /// video's megabytes, so going first costs video almost nothing, while
     /// behind a link too slow for the video it would wait as long as the
     /// video does, and a receiver's OBS would then move that source's sound
@@ -1787,6 +1791,17 @@ impl Queue {
             at += 1;
         }
         at
+    }
+
+    /// Send only the audio immediately behind a frame already under way.
+    /// A control message or a new frame stays in order.
+    fn take_waiting_audio(&mut self) -> Option<Item> {
+        let at = self.items.iter().position(|i| !i.continues())?;
+        if self.items[at].kind == Kind::Audio {
+            self.items.remove(at)
+        } else {
+            None
+        }
     }
 }
 
@@ -1888,7 +1903,9 @@ impl Conn {
                 }
                 queue.continuations += 1;
                 queue.items.push_back(item);
-                self.ready.notify_one();
+                if !queue.pacing {
+                    self.ready.notify_one();
+                }
                 return true;
             }
             return false;
@@ -2022,6 +2039,8 @@ impl Conn {
         // Reusable batch for draining already-queued items without adding wait.
         const MAX_BATCH_BYTES: usize = 65_519; // Fits one Noise transport chunk.
         let mut batch: Vec<Item> = Vec::with_capacity(MAX_BATCH_ITEMS);
+        let with_sound = self.parts && self.tracks & shared.config.audio_tracks != 0;
+        let mut pacer = pacing::Pacer::default();
         loop {
             // Pongs first: t3 is stamped now, so queued media cannot skew it.
             while let Some((t1, t2)) = lock(&self.pongs).pop_front() {
@@ -2111,6 +2130,24 @@ impl Conn {
                     if !lock(&self.pongs).is_empty() {
                         break;
                     }
+                    if with_sound && let Some(wait) = pacer.delay(clock::now(), &queue) {
+                        if let Some(packet) = queue.take_waiting_audio() {
+                            batch.push(packet);
+                            break;
+                        }
+                        // The timeout releases the queue lock. Audio, pings,
+                        // close and the next frame can all wake us sooner.
+                        queue.pacing = true;
+                        let start = clock::now();
+                        queue = self
+                            .ready
+                            .wait_timeout(queue, wait)
+                            .unwrap_or_else(|p| p.into_inner())
+                            .0;
+                        queue.pacing = false;
+                        pacer.woke(clock::now().saturating_sub(start), wait);
+                        continue;
+                    }
                     if let Some(first) = queue.items.pop_front() {
                         if first.continues() {
                             queue.continuations -= 1;
@@ -2131,6 +2168,9 @@ impl Conn {
                             }
                             total += item.bytes.len();
                             batch.push(item);
+                        }
+                        if with_sound {
+                            pacer.sending(clock::now(), &batch, &queue);
                         }
                         break;
                     }
@@ -2338,7 +2378,7 @@ mod tests {
 
     use super::{
         AudioLagTracker, Conn, Item, Kind, LINK_RATE_FRESH_NS, Load, governor, link_text, lock,
-        pack_audio_timing, parts_link_bps, tiles_text, unpack_audio_timing,
+        pacing::Pacer, pack_audio_timing, parts_link_bps, tiles_text, unpack_audio_timing,
     };
     use media::jpeg::Tolerance;
 
@@ -2591,6 +2631,85 @@ mod tests {
             queued(&conn),
             ["V1.1", "A12", "V2", "C", "A13", "A14", "V3", "V4.0", "V4.1"]
         );
+    }
+
+    #[test]
+    fn paced_writes_can_take_sound_between_strips_without_passing_control() {
+        let conn = video_conn();
+        let bytes = || Arc::new(Vec::new());
+        let push = |item: Item| assert!(conn.push(item, "test"));
+        conn.reported(
+            ReceiverReport {
+                capacity_kbps: 940_000,
+                ..Default::default()
+            },
+            INTERVAL,
+            MS,
+            false,
+        );
+        push(Item::part(1, 0, false, Arc::new(vec![0; 256_000])));
+        push(Item::part(1, 1, false, bytes()));
+        push(Item::part(1, 2, true, bytes()));
+        let mut pacer = Pacer::default();
+        {
+            let mut queue = lock(&conn.queue);
+            assert!(pacer.delay(MS, &queue).is_none());
+            let first = queue.items.pop_front().unwrap();
+            pacer.sending(MS, &[first], &queue);
+        }
+        push(Item::audio(10, bytes()));
+        push(Item::audio(11, bytes()));
+        push(Item::control(bytes()));
+        push(Item::audio(12, bytes()));
+        {
+            let mut queue = lock(&conn.queue);
+            assert!(pacer.delay(MS, &queue).is_some());
+            for timestamp in [10, 11] {
+                assert_eq!(queue.take_waiting_audio().unwrap().timestamp_ns, timestamp);
+            }
+            assert!(queue.take_waiting_audio().is_none());
+            assert_eq!(queue.continuations, 2);
+            // Once the bytes have drained we can write the remaining strips.
+            assert!(pacer.delay(4 * MS, &queue).is_none());
+        }
+        assert_eq!(queued(&conn), ["V1.1", "V1.2", "C", "A12"]);
+        push(Item::part(2, 0, false, bytes()));
+        push(Item::control(bytes()));
+        assert!(pacer.delay(2 * MS, &lock(&conn.queue)).is_none());
+    }
+
+    #[test]
+    fn a_bad_link_estimate_or_coarse_timer_cannot_pace_a_connection_indefinitely() {
+        let conn = video_conn();
+        let first = [Item::part(1, 0, false, Arc::new(vec![0; 4096]))];
+        let mut queue = lock(&conn.queue);
+        queue
+            .items
+            .push_back(Item::part(1, 1, true, Arc::new(Vec::new())));
+        let mut pacer = Pacer::default();
+        let report = |kbps| ReceiverReport {
+            capacity_kbps: kbps,
+            ..Default::default()
+        };
+        for (rate, now) in [(None, 0), (Some(0), 0), (Some(1), LINK_RATE_FRESH_NS)] {
+            queue.report = rate.map(report);
+            pacer.sending(now, &first, &queue);
+            assert!(pacer.delay(now, &queue).is_none());
+        }
+        queue.report = Some(report(1));
+        pacer.sending(0, &first, &queue);
+        assert!(pacer.delay(INTERVAL, &queue).is_none());
+        // A single late wake releases the rest of that frame. Two in
+        // succession turn pacing off, even if the estimate stays fresh.
+        for now in [INTERVAL, 2 * INTERVAL] {
+            pacer.sending(now, &first, &queue);
+            let delay = pacer.delay(now, &queue).unwrap();
+            assert!(delay.as_nanos() <= u128::from(MS));
+            pacer.woke(5 * MS, delay);
+            assert!(pacer.delay(now + 5 * MS, &queue).is_none());
+        }
+        pacer.sending(3 * INTERVAL, &first, &queue);
+        assert!(pacer.delay(3 * INTERVAL, &queue).is_none());
     }
 
     #[test]
