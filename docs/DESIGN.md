@@ -970,10 +970,11 @@ their true colour on the receiver.
   changed) never blanks; the plugin blanks only when the new settings
   show another sender or none. After a connection that streamed for a
   second or more ends, the receiver retries every 200 ms for 5 s, so a
-  sender restarting its output is back within moments. A new connection's
-  video still reaches OBS only after it has streamed for a second (§ OBS
-  around Teleport RS in docs/PERFORMANCE.md), or about a quarter of one
-  after a failover; meanwhile OBS shows the held frame.
+  sender restarting its output is back within moments. With buffered
+  playback, OBS keeps showing the held frame while the next connection
+  settles. This normally takes 600 ms on JPEG with a precise clock,
+  1 s otherwise, or about a quarter of a second after a failover at
+  60 fps. A startup burst can extend the wait (§7).
 
 ## 8. Backpressure
 
