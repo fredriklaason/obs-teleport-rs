@@ -7,6 +7,70 @@ the frame on, p95. CPU is both ends together in % of the whole machine
 (all 18 cores), as Task Manager shows it. Add a row for each change that moves a number, and keep
 the old rows.
 
+## JPEG 90 in 1.9.1
+
+On a 1440p60 pan, Teleport used about a quarter less CPU and got
+sound through sooner. Video took the same time to arrive. Most of that
+time was the frame crossing the gigabit link. The faster codec leaves
+more CPU for the game and OBS.
+
+### Delivery
+
+Measured on 2026-12-19, M5 Pro, release builds, one busy core. Five
+pairs of runs, alternating which build went first. Each run used eight
+seconds per scene, the defaults and a 940 Mbit/s relay. Both builds
+used the same [relay](HARNESS.md#what-it-does). For the control, use
+v1.9.0 with just `crates/harness/src/link.rs` from 1.9.1. The old
+relay spent CPU waiting, and that would have counted as a saving in
+the plugin.
+
+Each cell gives the median of the five runs for 1.9.0 → 1.9.1. CPU
+includes both ends and the relay, as a share of the whole machine.
+The times cover delivery to the receiver, before OBS playback.
+
+| Scene, 60 fps | CPU | Video p95 (ms) | Audio p95 (ms) |
+|---|---:|---:|---:|
+| 1080p pan | 3.08 → 2.41 % | 6.25 → 6.29 | 3.61 → 1.99 |
+| 1440p pan | 4.85 → 3.67 % | 9.55 → 9.54 | 5.45 → 2.10 |
+| 1440p test card | 3.45 → 2.68 % | 7.05 → 6.95 | 3.95 → 1.98 |
+| 4K pan | 9.19 → 7.10 % | 19.95 → 20.12 | 10.92 → 5.12 |
+
+Each build delivered 9,600 of 9,600 frames and 7,500 of 7,500 audio
+packets, sample-exact. At 1440p the pan used 17–25 % less CPU in the
+individual pairs. Its median audio p99 fell from 6.14 to 2.24 ms,
+though one run still reached 6.71 ms. At 4K the picture still takes
+more than a frame interval on gigabit. Use 2.5 GbE for headroom.
+
+```sh
+cargo harness --seconds 8 --load 1 --link 940 --check \
+  --only game-1080p60 --only game-1440p60 --only jpeg-1440p60 --only game-4k60
+```
+
+### Detail and bandwidth
+
+The [full-frame test](HARNESS.md#test-harness) encodes every strip.
+The detailed 1440p pan rose from 494 to 502 Mbit/s. Minimum RGB PSNR
+on the three sampled frames rose from 37.15 to 37.91 dB, and minimum
+luma SSIM from 0.9658 to 0.9702. The [race crops](../README.md#picture)
+use the same source frames as before. RGB PSNR rose 0.62 dB on the
+timer, 0.50 dB on the kart and 0.43 dB on the trees.
+
+We also ran the same seven game recordings through both versions of
+the production encoder and decoder with default tile skipping. The
+private test set has one 1440p race and six 1080p clips, 480 NV12
+frames each. Total video bytes fell 0.9 %. Individual rates ranged
+from 4.0 % lower to 1.1 % higher. The mean gain in PSNR was 0.77 dB
+on luma, 0.36 dB on Cb and 0.33 dB on Cr.
+
+To check how much survives streaming, we compared each final encode
+against the original recording scaled to 1080p. We used the same
+Lanczos scaler and x264 veryfast at 8 Mbit/s CBR, one thread, one
+second of buffer and a two-second keyframe interval. Mean VMAF rose
+0.83 points across the seven clips, with gains from 0.06 to 1.47.
+These are small changes. Before that last encode, one game lost
+0.02 VMAF points. The recordings and test programs are separate from
+the repository.
+
 ## The target moves only for lasting changes (1.9)
 
 The 1.9 candidate below raised its target after 1.5 s of late frames and

@@ -343,7 +343,7 @@ at quality 90 (~630 Mbit/s) preserves much more colour detail than raising
 link.
 
 [Compare gameplay screenshots](../README.md#picture) or
-[see the timing and picture quality measurements](PERFORMANCE.md#jpeg-quality-in-185).
+[see the timing and picture quality measurements](PERFORMANCE.md#jpeg-90-in-191).
 
 ## Troubleshooting
 
