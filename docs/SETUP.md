@@ -103,7 +103,7 @@ turn it off. A choice saved before 1.9 is kept.
 When **Faster Frame Capture** is on, **Full colour (4:4:4)** (off by
 default) captures and sends full chroma resolution instead of 4:2:0,
 keeping small coloured HUD text and thin UI lines noticeably sharper. It
-uses around 640 Mbit/s at 1440p60 JPEG 90 in our detailed pan, so it is
+uses around 630 Mbit/s at 1440p60 JPEG 90 in our detailed pan, so it is
 best suited to 2.5 GbE. If OBS's own output format is already I444,
 Faster Frame Capture preserves 4:4:4 automatically. Changing these
 settings takes effect when you click OK.
@@ -323,21 +323,22 @@ and check for dropped frames during a busy scene. At 1440p60, **100**
 used 1,408 Mbit/s in our test, almost twice as much as 95. Use 2.5 GbE
 if you want to try it at that resolution.
 
-The table shows average video bandwidth for the same detailed pan at
-60 fps. Allow extra room for audio, network overhead and other traffic.
+We measured the same detailed pan in 1.9.1 at 60 fps for eight seconds,
+sending every strip of every frame. These rates are averages for video
+alone. Allow extra room for audio, network overhead and other traffic.
 
 | Stream | Quality 90 | Quality 95 | Quality 100 |
 |---|---:|---:|---:|
-| 1080p60 | 317 Mbit/s | 466 Mbit/s | 854 Mbit/s |
-| 1440p60 | 494 Mbit/s | 752 Mbit/s | 1,408 Mbit/s |
-| 4K60 | 916 Mbit/s | 1,467 Mbit/s | 2,849 Mbit/s |
+| 1080p60 | 324 Mbit/s | 473 Mbit/s | 854 Mbit/s |
+| 1440p60 | 502 Mbit/s | 761 Mbit/s | 1,408 Mbit/s |
+| 4K60 | 921 Mbit/s | 1,479 Mbit/s | 2,849 Mbit/s |
 
 At quality 100, only 1080p60 fit on gigabit Ethernet in this test.
 At 4K60, even 2.5 GbE was too slow for quality 100.
 
 On **2.5 GbE at 1440p60**, if coloured HUD text or thin UI outlines are
 what look soft, turning on **Faster Frame Capture → Full colour (4:4:4)**
-at quality 90 (~640 Mbit/s) preserves much more colour detail than raising
+at quality 90 (~630 Mbit/s) preserves much more colour detail than raising
 4:2:0 quality to 100 (1,408 Mbit/s), while staying under a third of the
 link.
 
@@ -373,7 +374,7 @@ and 10.0.0.2, no gateway), and pick the cable under Network Interface on
 the sender (Show Advanced).
 
 **Stutter or dropped frames.** Try wired gigabit Ethernet. In our
-detailed pan, JPEG 90 averaged 317 Mbit/s at 1080p60 and 494 Mbit/s at
+detailed pan, JPEG 90 averaged 324 Mbit/s at 1080p60 and 502 Mbit/s at
 1440p60. The rate changes with the scene.
 For 4K60, prefer 2.5 GbE (see [Which network?](#which-network)). If the
 sender's OBS log says "receiver lagging", the link or the receiving PC

@@ -90,7 +90,7 @@ without sending them back to the stream.
 
 ## Picture
 
-These close-ups come from two frames of a 1440p60 race at JPEG 90.
+These close-ups show two frames of a 1440p60 race at JPEG 90 in 1.9.1.
 Open a crop to inspect it at its original size. The last column amplifies
 the difference eight times. Black means the pixels match.
 
@@ -110,19 +110,18 @@ and saved the [full frame](assets/readme/stk-1440p-received.png), crops and diff
 
 | What you play at | Where to start | Measured JPEG 90 video rate |
 |---|---|---|
-| 1080p60 | Gigabit Ethernet | 317 Mbit/s |
-| 1440p60 | Gigabit Ethernet | 170 Mbit/s in the race, 494 Mbit/s in a detailed pan |
-| 4K60 | 2.5 GbE | 916 Mbit/s |
+| 1080p60 | Gigabit Ethernet | 324 Mbit/s |
+| 1440p60 | Gigabit Ethernet | 161 Mbit/s in the race, 502 Mbit/s in a detailed pan |
+| 4K60 | 2.5 GbE | 921 Mbit/s |
 
-These are eight-second averages for video alone. We tested the same
-detailed pan at all three resolutions in 1.8.5. The race is a separate
-1.8.0 test. Leave room for audio, network overhead and busier scenes.
-Since 1.9, parts of the picture that don't change are not sent again, so
-a desktop or a still scene needs far less: a 1440p desktop clip fell from
-308 to 76 Mbit/s.
+We measured eight seconds of video in 1.9.1. The detailed pan uses
+the same scene at all three resolutions. The race and a 1440p desktop
+clip (78 Mbit/s) use the default setting that skips unchanged areas.
+Leave room for audio, network overhead and busier scenes.
+
 A direct Ethernet cable between the PCs works too. On 2.5 GbE at 1440p60,
 you can also turn on **Full colour (4:4:4)** under **Faster Frame Capture**
-for sharper coloured HUD text (~640 Mbit/s at JPEG 90).
+for sharper coloured HUD text (~630 Mbit/s at JPEG 90).
 
 On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 8 Mbps on
 a busy link and try 16 Mbps if playback stays smooth.
