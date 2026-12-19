@@ -122,6 +122,37 @@ The picture is sampled once per 16.7 ms render tick. All three gaps
 fell below one tick. Brief breaks still occurred as the sender changed
 its buffer. Automatic compensation stops at 250 ms.
 
+### Short sound dropouts after an earlier stall
+
+OBS needs 1,024 samples to mix a block. At 48 kHz, getting the last few
+samples late can silence 21.3 ms even if every packet arrives in order.
+The receiver used to count a previous missed block again after the sound
+had caught up. A second short pause several seconds later could then
+cost three fresh packets and leave about 64 ms of silence.
+
+We fed a continuous sample counter through two OBS processes on the
+same Mac at 1440p60, JPEG 90, through a 940 Mbit/s relay. We held one
+audio packet every six seconds, seven times per run. With a normal
+clock, the original 1.9.1 candidate lost 21 or 64 ms on affected
+blocks. The fixed Mac package lost one 21.3 ms block at each pause.
+It submitted every audio packet to OBS and the mix stayed continuous
+between pauses.
+
+We also repeated a ten-minute run with a −500 ppm clock offset in the
+relay and 60 and 150 ms stalls at 200 and 400 seconds. The original
+candidate had two extra interruptions, 63.9 and 21.3 ms. In the fixed
+package the only interruptions were at the two stalls, 42.7 and 151.1 ms.
+We measured median picture and sound delays of 38.4 and 38.7 ms. The two
+runs had different host load and mixer timing. They do not predict how
+often a dropout will occur between two physical PCs.
+
+The receiver cannot fill a block OBS has already mixed. In a separate
+run of the original candidate under CPU load with no deliberate network
+stall, a packet reached OBS about 7 ms after the mixer had finished.
+It left one silent block with no packet loss. The
+[OBS log](SETUP.md#troubleshooting) now reports a short audio queue
+separately from gaps in incoming packet timestamps.
+
 ### Returning to a better network path
 
 After a move back to a better connection, 1.9.0 kept a copy of the

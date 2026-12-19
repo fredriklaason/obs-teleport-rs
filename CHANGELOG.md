@@ -13,10 +13,12 @@ the commit message. -->
   0.4 seconds sooner.
 - Sound gets through sooner during busy scenes. Separate audio tracks
   stay closer to the picture when OBS buffers sound on the sender.
+- Fixed a dropout that could stretch from 21 to 64 ms after an earlier
+  stall. The OBS log now shows when the mixer runs short of sound.
 - Switching back to a better network connection frees the queued video
   as it plays, saving about 45 MiB in our 1440p60 test.
-- In a clock-drift stress test on one Mac, we measured 21–64 ms gaps
-  in the OBS audio mix even when the receiver reported no missing packets.
+- Update the receiving PC for the dropout fix. Update both PCs for all
+  improvements. You can upgrade from 1.9.0 in either order.
 
 ## 1.9.0 (2026-12-16)
 
