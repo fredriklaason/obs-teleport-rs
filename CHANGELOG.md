@@ -5,6 +5,15 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.9.1 (2026-12-19)
+
+- JPEG 90 keeps more detail in motion. At 1440p60, sending and receiving
+  together used about a quarter less CPU on our test Mac.
+- On a fast local connection, JPEG picture and sound start about
+  0.4 seconds sooner.
+- Sound gets through sooner during busy scenes. Separate audio tracks
+  stay closer to the picture when OBS buffers sound on the sender.
+
 ## 1.9.0 (2026-12-16)
 
 - Lower delay: picture and sound now play about 37 ms after capture at

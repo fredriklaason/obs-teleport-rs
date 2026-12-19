@@ -30,16 +30,17 @@ The times cover delivery to the receiver, before OBS playback.
 
 | Scene, 60 fps | CPU | Video p95 (ms) | Audio p95 (ms) |
 |---|---:|---:|---:|
-| 1080p pan | 3.08 → 2.41 % | 6.25 → 6.29 | 3.61 → 1.99 |
-| 1440p pan | 4.85 → 3.67 % | 9.55 → 9.54 | 5.45 → 2.10 |
-| 1440p test card | 3.45 → 2.68 % | 7.05 → 6.95 | 3.95 → 1.98 |
-| 4K pan | 9.19 → 7.10 % | 19.95 → 20.12 | 10.92 → 5.12 |
+| 1080p pan | 3.07 → 2.35 % | 6.24 → 6.28 | 3.60 → 1.70 |
+| 1440p pan | 4.83 → 3.60 % | 9.50 → 9.53 | 5.48 → 1.82 |
+| 1440p test card | 3.41 → 2.54 % | 7.03 → 6.93 | 3.85 → 1.75 |
+| 4K pan | 9.18 → 6.84 % | 19.76 → 20.06 | 10.99 → 4.83 |
 
 Each build delivered 9,600 of 9,600 frames and 7,500 of 7,500 audio
-packets, sample-exact. At 1440p the pan used 17–25 % less CPU in the
-individual pairs. Its median audio p99 fell from 6.14 to 2.24 ms,
-though one run still reached 6.71 ms. At 4K the picture still takes
-more than a frame interval on gigabit. Use 2.5 GbE for headroom.
+packets, sample-exact. At 1440p the pan used 24–28 % less CPU in the
+individual pairs. Its median audio p99 fell from 6.86 to 1.97 ms.
+The five p99s for 1.9.1 ranged between 1.96 and 2.05 ms. At 4K
+the picture still takes more than a frame interval on gigabit.
+Use 2.5 GbE for headroom.
 
 ```sh
 cargo harness --seconds 8 --load 1 --link 940 --check \
@@ -70,6 +71,39 @@ second of buffer and a two-second keyframe interval. Mean VMAF rose
 These are small changes. Before that last encode, one game lost
 0.02 VMAF points. The recordings and test programs are separate from
 the repository.
+
+We then tried six other eight-second excerpts from three of the
+recordings at the same settings. All six gained after x264, averaging
+0.38 VMAF points. Total picture bytes fell 4.0 %.
+
+### Starting and staying in sync
+
+Two OBS instances on this Mac sent and played a picture with a
+timestamp and sound with a sample counter. We read the marker on
+render ticks and the samples in the OBS mix. This includes OBS
+buffering and excludes the display and speakers.
+
+In eight pairs of starts under load, the first picture appeared a
+median 1,042 → 645 ms after connection. The first sound reached the
+mix in 1,026 → 641 ms. Both played the first two seconds without
+audio breaks. The shorter startup needs JPEG and an initial clock
+round trip of at most 2 ms. A burst can delay that start while the
+receiver measures again.
+
+We also ran a video-only source alongside a separate Teleport Audio
+Track. Another source in the sender made OBS add buffering while
+playing. We compared median delays for picture and sound over five
+seconds once the sender had settled.
+
+| Extra buffering on the sender | Gap in 1.9.0 | Gap in 1.9.1 |
+|---:|---:|---:|
+| 64 ms | 53.6 ms | 7.7 ms |
+| 106 ms | 92.9 ms | 5.6 ms |
+| 191 ms in steps | 193.1 ms | 0.5 ms |
+
+The picture is sampled once per 16.7 ms render tick. All three gaps
+fell below one tick. Brief breaks still occurred as the sender changed
+its buffer. Automatic compensation stops at 250 ms.
 
 ## The target moves only for lasting changes (1.9)
 
