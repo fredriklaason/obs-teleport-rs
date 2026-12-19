@@ -264,6 +264,38 @@ fn a_static_frame_sends_headers_only() {
 }
 
 #[test]
+fn queued_still_strips_finish_across_receivers_and_motion_resumes() {
+    let mut encoder = Tiled::new();
+    let mut decoders = std::array::from_fn::<_, 3, _>(|_| TileDecoder::new().unwrap());
+    let source = scene(PixelFormat::Nv12, 640, 360, 0);
+    let next = scene(PixelFormat::Nv12, 640, 360, 1);
+    let first = code(&mut encoder, &source, None, false);
+    let still = code(&mut encoder, &source, None, false);
+    let moving = code(&mut encoder, &next, None, false);
+    assert_eq!(still.changed.count(), 0);
+    assert!(moving.changed.count() > 0);
+    let picture = whole(&source);
+    let changed = whole(&next);
+    let mut pending = Vec::new();
+    for frame in [&first, &still, &still, &still, &moving] {
+        for decoder in &mut decoders {
+            let (_, rx) = feed(decoder, &frame.tiles, Some(OwnedFrame::new()));
+            pending.push(rx);
+        }
+    }
+    for (i, rx) in pending.into_iter().enumerate() {
+        let (output, result) = rx.recv_timeout(WAIT).unwrap();
+        result.unwrap();
+        let want = if i < 4 * decoders.len() {
+            &picture
+        } else {
+            &changed
+        };
+        assert_eq!(&decoded_samples(&output.unwrap()), want);
+    }
+}
+
+#[test]
 fn with_legacy_receivers_every_tile_is_coded_and_the_parts_match_encode_parts() {
     for format in FORMATS {
         let source = scene(format, 640, 360, 3);

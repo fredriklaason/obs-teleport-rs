@@ -435,8 +435,16 @@ impl DecodeThreads {
     pub(super) fn submit_job(task: Job) {
         match DecodeThreads::get() {
             Some(threads) => {
-                lock(&threads.queue).push_back(task);
-                threads.ready.notify_one();
+                let mut queue = lock(&threads.queue);
+                // Always wake a worker for an empty queue or actual JPEG
+                // work. For a burst of unchanged strips one awake worker
+                // can drain the copies without waking the whole pool.
+                let wake = queue.is_empty() || !matches!(&task, Job::Tile(t) if t.reused());
+                queue.push_back(task);
+                drop(queue);
+                if wake {
+                    threads.ready.notify_one();
+                }
             }
             None => {
                 thread_local! {
