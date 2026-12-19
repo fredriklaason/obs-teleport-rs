@@ -734,9 +734,20 @@ their true colour on the receiver.
   ahead of the tick, capped at half a frame interval. This leaves
   time for a late wake without adding to the delay. Audio normally
   follows this target, with late packets handled as described below.
-  The Timing row shows the target picked once per connection. Sampling
-  starts 500 ms in. After 1 s and at least 10 samples, take the second
-  largest capture-to-arrival time plus half its distance above the
+  The Timing row shows the target. Normally the receiver measures
+  arrivals from 500 ms to 1 s after the first packet. On JPEG, when
+  the first valid clock round trip is at most 2 ms, the clock error
+  from that exchange is at most 1 ms. There is no hardware decoder
+  to warm up, so measure from 100 to 600 ms instead.
+  If the second slowest frame is over 32 ms later than the fastest
+  during startup, or the same happens across at least five audio
+  packets, let the backlog drain for 425 ms and take one new sample
+  of both streams. A single stall would otherwise set a high delay for
+  the whole connection. The retry keeps the sender's reported audio
+  hold and the original three-second deadline. It does not apply to
+  immediate playback or a standby taking over.
+  After at least 10 frames, take the second largest capture-to-arrival
+  time plus half its distance above the
   median (half a second of a jumpy link undersamples its tail, so its
   spans later needed more and moved the target; a steady link's frames
   lie close to their median, and this adds next to nothing: about 1 ms
