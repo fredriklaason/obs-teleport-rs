@@ -194,10 +194,11 @@ from the handshake on, and a connection that takes over from a silent one
 (§5) is read only once the old session has ended, so its first frame can
 be more than 50 ms old already and is skipped for the next (§8). That is
 the change-over and not the link. The frame still counts in the
-receiver's own total of dropped frames. Capacity is
-packet-train dispersion: a frame leaves the
-sender as a burst of parts, so the bytes after its first part divided by
-the time from its first part's arrival to its last is the bottleneck rate.
+receiver's own total of dropped frames. The receiver estimates capacity
+from the spacing between parts. It divides the bytes after a frame's
+first part by the time from the first arrival to the last. A sender
+pacing its writes for audio (§8) aims above that estimate so a faster
+link can still be measured.
 The report gives the 80th percentile over the last 3 s of frames whose
 later parts carry at least 32 KiB; for frames in tiles, only frames that
 coded at least three quarters of their tiles count, so empty-strip scan
@@ -951,12 +952,21 @@ their true colour on the receiver.
   video apart from the audio beside it), not packet count. When it is exceeded:
   JPEG drops video frames and keeps audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
   cache. Logged once per episode, not per packet.
-- Pongs go first, then audio: a packet joins the queue after the control
-  messages and audio already in it, ahead of the video behind them, never
-  between one frame's parts. Behind a link too slow for the video, audio
-  would otherwise wait as long as the video, and the receiving OBS moves a
-  source's sound later for good when it arrives after its mixing window.
-  Everything else keeps its order.
+- Pongs go first. An audio packet joins the queue after control messages
+  and earlier audio, ahead of any whole video frames behind them. Once
+  video enters TCP, audio has to wait for it. A megabyte ahead of the
+  sound costs nearly 9 ms on gigabit and a late packet can move a source
+  later in the OBS mixer for the rest of the session.
+- For JPEG in parts with sound, each writer sends the first part at
+  once. With a capacity report less than 3 s old it budgets later parts
+  at 108% of that rate, starting afresh on each frame. When at least
+  1 ms ahead, it can send waiting audio between parts without passing
+  control messages. Otherwise it releases the queue lock for at most
+  1 ms. Audio, pings and the next frame can wake it sooner. Pacing ends
+  at 16 ms, when the next frame queues, or when a wait overshoots by
+  more than 1.5 ms. Two late waits in a row disable pacing on that
+  connection to guard against coarse timers. The encoder and other
+  connections do not wait for this writer.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`, checking atomic
   receiver/audio-track masks first so idle paths take no locks. The sender's
