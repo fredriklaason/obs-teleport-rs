@@ -48,6 +48,9 @@ pub const SKIP_FROM_NS: u64 = 40_000_000;
 /// a delay on every source in OBS for the rest of the session
 /// (`add_audio_buffering` in libobs), so such a packet is left out.
 pub const PLACE_AHEAD_NS: u64 = 2_000_000;
+/// Leave a placement margin before ordinary clock corrections can cross
+/// OBS's smoothing threshold on their own.
+const RESET_FROM_NS: u64 = OBS_SMOOTHING_NS - PLACE_AHEAD_NS;
 
 /// How far OBS's mixer has got: the end of the last window it mixed, and a
 /// window's length, both in ns on OBS's clock.
@@ -87,6 +90,18 @@ impl AudioTimeline {
         self.next.map_or(0, |next| {
             mixed.until.saturating_sub(next.saturating_add(self.late))
         })
+    }
+
+    /// Once the accumulated shift reaches the smoothing limit, a packet
+    /// can reset OBS's clock at the end of the queued sound. Keep it if
+    /// that point is still ahead of the mix and close to its target.
+    fn resume_at(&self, target: u64, mixed: Option<Mixed>) -> Option<u64> {
+        if self.late < RESET_FROM_NS {
+            return None;
+        }
+        // Three 44.1 kHz windows fall 0.34 ms short of a fresh placement.
+        let at = self.next?.checked_add(self.late.max(OBS_SMOOTHING_NS))?;
+        (at >= target && at - target < SKIP_FROM_NS && mixed?.can_place(at)).then_some(at)
     }
 
     /// For a packet of `frames` samples at `rate` stamped `timestamp` (ns,
@@ -137,10 +152,8 @@ impl AudioTimeline {
                 // `late` counts windows since OBS last placed a packet.
                 // Shortening packets catches playback up by advancing
                 // `next` less, without reducing that count. Skip only the
-                // remaining backlog. Also leave room below OBS's smoothing
-                // limit so clock drift cannot trigger a new placement long
-                // after the stall (three 44.1 kHz windows are 69.66 ms).
-                if self.late >= OBS_SMOOTHING_NS - PLACE_AHEAD_NS
+                // remaining backlog or request a fresh placement.
+                if self.late >= RESET_FROM_NS
                     || (self.late >= SKIP_FROM_NS
                         && (next + self.late).saturating_sub(timestamp) >= SKIP_FROM_NS)
                 {
@@ -486,7 +499,13 @@ impl Playout {
                 }
             }
         }
-        let step = self.timeline.adjust(stamp, frames, rate, clock.mixed);
+        let mut step = self.timeline.adjust(stamp, frames, rate, clock.mixed);
+        if step.is_none()
+            && let Some(at) = self.timeline.resume_at(stamp, clock.mixed)
+        {
+            stamp = at;
+            step = self.timeline.adjust(stamp, frames, rate, clock.mixed);
+        }
         if step.is_none()
             && let Some(misses) = &mut self.misses
         {
@@ -926,6 +945,41 @@ mod tests {
             playout.mixer_shortfall_ns(mix_clock(first + 1_000_000_000, 0, 0)),
             0
         );
+    }
+
+    #[test]
+    fn isolated_misses_can_reset_obs_timing_without_discarding_audio() {
+        // Each miss runs 10 ms into the next packet. By the time the
+        // packet arrives it can still complete the following mix.
+        for rate in [44_100, 48_000] {
+            let mut playout = Playout::default();
+            let window = 1_024_000_000_000 / u64::from(rate);
+            let first = 10_000_000_000;
+            let delay = 40_000_000;
+            let mut until = first + delay + 10_000_000 - 2 * window;
+            let mut now = first;
+            for i in 0..1500 {
+                let capture = first + i * window;
+                let late = i % 300 == 100;
+                now = now.max(capture + if late { 51_000_000 } else { 24_000_000 });
+                while until + window <= now {
+                    until += window;
+                }
+                let clock = AudioClock {
+                    now,
+                    mixed: Some(Mixed { until, window }),
+                    lag: 0,
+                };
+                let (stamp, _) = playout
+                    .schedule(capture, 1024, rate, delay, clock)
+                    .unwrap_or_else(|| panic!("{rate} Hz, dropped packet {i}"));
+                let target = capture + delay;
+                if stamp != target {
+                    assert!(stamp >= until + PLACE_AHEAD_NS);
+                    assert!((target..=target + window + 2_000_000).contains(&stamp));
+                }
+            }
+        }
     }
 
     /// One 1024-sample OBS mix at 48 kHz, observed `phase` ns after its

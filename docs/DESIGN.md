@@ -861,10 +861,14 @@ their true colour on the receiver.
   their end come earlier. The window count since OBS last placed a packet
   stays the same, so the receiver checks how far behind the current packet
   would actually play before dropping it. Two isolated misses can each
-  recover this way. It waits for fresh placement if at least 40 ms of
-  missed windows still leave it 40 ms behind, if three consecutive
-  undersized mixes may have cleared OBS's queue, or if the accumulated
-  shift is within 2 ms of the 70 ms smoothing limit.
+  recover this way. If the missed windows total at least 40 ms and sound
+  still trails its target by that much, it drops stale packets. Three
+  consecutive undersized mixes can clear OBS's queue, so the receiver
+  then waits for fresh placement. When the accumulated shift comes within
+  2 ms of OBS's 70 ms smoothing limit, the receiver can reset timing by
+  placing the current packet at the end of the queued sound. It does this
+  only if the new timestamp is ahead of the mix and less than 40 ms
+  behind the requested playback time.
 - **Late audio and A/V re-sync** (`engine::audio_timeline::Playout`, `engine::pacer::Timing`).
   OBS on the sender can increase its audio buffering (a one-way ratchet up to
   960 ms until OBS restarts) while video continues. Packet timestamps stay
