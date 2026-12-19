@@ -2970,17 +2970,7 @@ fn send_tile_parts(
     timestamp_ns: u64,
     parts: &[(u16, bool, Vec<u8>)],
 ) -> bool {
-    let mut stream = stream.lock().unwrap();
-    parts.iter().all(|(index, last, data)| {
-        let part = proto::VideoPart {
-            timestamp_ns,
-            index: *index,
-            last: *last,
-            tiles: true,
-            data: data.clone(),
-        };
-        proto::write_message(&mut *stream, &Message::VideoPart(part)).is_ok()
-    })
+    write_parts(&mut stream.lock().unwrap(), timestamp_ns, parts, true).is_ok()
 }
 
 /// Frames in tiles arriving far faster than the receiver decodes them:
@@ -3097,14 +3087,14 @@ fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
     let audio_at = start + u64::from(frames) * 16_666_667;
     sender.push_audio(0, &[&silence, &silence], 480, 48_000, audio_at);
 
-    // Every frame was queued before the packet; those still in the queue
-    // arrive after it, and each frame's parts still arrive together.
+    // Audio can pass the remaining strips of a frame that has started.
+    // Video must still arrive one complete frame at a time, in strip order.
     stream
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let mut audio_seen = false;
     let mut frames_after = 0;
-    let mut part_of: Option<u64> = None;
+    let mut next_part = None;
     let mut frames_read = 0;
     while frames_read < frames {
         let message = match proto::read_message(&mut stream) {
@@ -3114,16 +3104,16 @@ fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
         match message {
             Message::VideoPart(part) => {
                 if part.index == 0 {
-                    assert_eq!(part_of, None, "a frame began inside another");
+                    assert_eq!(next_part, None, "a frame began inside another");
                     frames_after += usize::from(audio_seen);
                 } else {
-                    assert_eq!(part_of, Some(part.timestamp_ns), "a frame in pieces");
+                    assert_eq!(next_part, Some((part.timestamp_ns, part.index)));
                 }
-                part_of = (!part.last).then_some(part.timestamp_ns);
+                next_part = (!part.last).then(|| (part.timestamp_ns, part.index + 1));
                 frames_read += u32::from(part.last);
             }
             Message::Audio(audio) => {
-                assert_eq!(part_of, None, "audio inside a frame's parts");
+                assert!(!audio_seen, "the audio arrived twice");
                 assert_eq!(audio.timestamp_ns, audio_at);
                 audio_seen = true;
             }
@@ -3131,6 +3121,7 @@ fn audio_overtakes_the_video_waiting_for_a_receiver_that_falls_behind() {
             _ => {}
         }
     }
+    assert_eq!(next_part, None, "the last frame was incomplete");
     assert!(audio_seen, "the audio never arrived");
     assert!(
         frames_after >= 6,
@@ -3336,6 +3327,15 @@ fn frame_parts(luma: u8) -> Vec<(u16, bool, Vec<u8>)> {
 }
 
 fn send_parts(stream: &mut TcpStream, timestamp_ns: u64, parts: &[(u16, bool, Vec<u8>)]) {
+    write_parts(stream, timestamp_ns, parts, false).unwrap();
+}
+
+fn write_parts(
+    stream: &mut TcpStream,
+    timestamp_ns: u64,
+    parts: &[(u16, bool, Vec<u8>)],
+    tiles: bool,
+) -> std::io::Result<()> {
     for (index, last, data) in parts {
         proto::write_message(
             stream,
@@ -3343,11 +3343,61 @@ fn send_parts(stream: &mut TcpStream, timestamp_ns: u64, parts: &[(u16, bool, Ve
                 timestamp_ns,
                 index: *index,
                 last: *last,
-                tiles: false,
+                tiles,
                 data: data.clone(),
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sound_reaches_the_sink_before_the_remaining_jpeg_strips() {
+    if !several_cores() {
+        return; // A single encoder lane can emit the entire frame as one part.
+    }
+    for tiles in [false, true] {
+        let sink = Arc::new(Recorder::default());
+        let (mut stream, _receiver, _) = hand_sender(&sink);
+        let parts = if tiles {
+            noise_tiles(640, 360, 7)
+        } else {
+            frame_parts(120)
+        };
+        assert!(parts.len() > 1);
+        proto::write_message(
+            &mut stream,
+            &Message::StreamInfo(proto::StreamInfo {
+                codec: Codec::Jpeg,
+                video: None,
+                audio_tracks: 1 << AUDIO_TRACK,
             }),
         )
         .unwrap();
+        let now = engine::clock::now();
+        write_parts(&mut stream, now, &parts[..1], tiles).unwrap();
+        proto::write_message(
+            &mut stream,
+            &Message::Audio(proto::Audio {
+                timestamp_ns: now,
+                track: AUDIO_TRACK,
+                sample_rate: 48_000,
+                channels: 1,
+                frames: 4,
+                data: 0.5f32.to_le_bytes().repeat(4),
+            }),
+        )
+        .unwrap();
+        // Withhold the rest until the receiver has delivered the audio.
+        // This checks the ordering without a timing or socket-buffer race.
+        let early = sink.wait_for("sound between strips", |e| !first_samples(e).is_empty());
+        assert_eq!(first_samples(&early), [0.5]);
+        assert_eq!(video_count(&early), 0);
+
+        write_parts(&mut stream, now, &parts[1..], tiles).unwrap();
+        let complete = sink.wait_for("the completed frame", |e| video_count(e) != 0);
+        assert_eq!(video_count(&complete), 1);
+        assert_eq!(first_samples(&complete), [0.5]);
     }
 }
 
