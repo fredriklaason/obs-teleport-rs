@@ -122,6 +122,27 @@ The picture is sampled once per 16.7 ms render tick. All three gaps
 fell below one tick. Brief breaks still occurred as the sender changed
 its buffer. Automatic compensation stops at 250 ms.
 
+### Returning to a better network path
+
+After a move back to a better connection, 1.9.0 kept a copy of the
+standby video for as long as that connection lasted. The receiver
+now hands those messages directly to the media loop and releases
+the queue as it catches up.
+
+We ran `cargo harness --scenario failover-under-load --seed 42 --check`
+four times per build on the same Mac with the same relay. Each run
+used the 1440p60 game pan at 940 Mbit/s. These are medians for the
+whole test process, measured by the Mac allocator.
+
+| Heap in use | After warm-up | After switching back |
+|---|---:|---:|
+| 1.9.0 | 138.2 MiB | 183.7 MiB |
+| 1.9.1 | 147.4 MiB | 143.9 MiB |
+
+The test measures live allocations. The allocator can keep freed pages
+resident. Four more runs of `path-flapping` on 1.9.1, with three
+outages per run, ended within 6 MiB of the warm-up reading.
+
 ## The target moves only for lasting changes (1.9)
 
 The 1.9 candidate below raised its target after 1.5 s of late frames and
