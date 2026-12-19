@@ -3867,6 +3867,37 @@ fn an_audio_only_receiver_subscribes_before_its_ping_and_never_lists_strips() {
 }
 
 #[test]
+fn jpeg_with_sound_reports_before_the_first_regular_ping() {
+    // Check wire order, independent of how fast the scheduler runs this test.
+    // The handshake ping and its answer have already passed.
+    for (video, audio, early) in [
+        (true, engine::AudioWanted::Track(0), true),
+        (true, engine::AudioWanted::None, false),
+        (false, engine::AudioWanted::Track(0), false),
+    ] {
+        let sink = Arc::new(Recorder::default());
+        let (mut stream, _receiver, _, _) = hand_sender_for(
+            &sink,
+            video,
+            audio,
+            vec![Codec::Jpeg, Codec::Subscribe, Codec::Reports],
+        );
+        if early {
+            let Some(Message::ReceiverReport(report)) = proto::read_message(&mut stream).unwrap()
+            else {
+                panic!("expected an early capacity report");
+            };
+            // No frames yet, so the sender must still wait for an estimate.
+            assert_eq!(report.capacity_kbps, 0);
+        }
+        assert!(matches!(
+            proto::read_message(&mut stream).unwrap(),
+            Some(Message::Ping(_))
+        ));
+    }
+}
+
+#[test]
 fn a_receiver_that_wants_everything_sends_no_subscribe() {
     let sink = Arc::new(Recorder::default());
     let (.., before_ping) = hand_sender_for(
