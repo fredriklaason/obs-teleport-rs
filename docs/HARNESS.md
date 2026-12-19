@@ -156,7 +156,9 @@ Ethernet. `--link <Mbit/s>` puts a relay between receiver and sender that
 passes the sender's bytes at that payload rate, as a NIC serialises them;
 gigabit Ethernet carries about 940 Mbit/s of TCP payload, 2.5 GbE about
 2350. Latency then includes wire time and audio waiting behind video. The
-relay spins to keep time, so CPU % is higher than without it. Each JPEG
+relay sleeps between chunks and catches up after a late wake. The CPU
+reading includes the relay, so use the same relay on both sides of a
+comparison. Earlier versions kept a core busy spinning. Each JPEG
 scenario's line ends with the link capacity the receiver's reports
 estimated ("link estimate 947 Mbit/s", `link_estimate_mbps` in
 report.json); over the relay it should read within a few percent of
@@ -426,10 +428,7 @@ and the baseline has them.
 
 ### `--sync <duration>`
 
-`cargo harness --scenario display-change --check # one fixed sequence at 1440p60
-cargo harness --overlap --chaos 5m --seed 13 --check
-cargo harness --simulate 1000000 --seed 42     # virtual time, no sockets or OBS
-cargo harness --sync 60s` streams the game scene at 1440p60 with audio
+`cargo harness --sync 60s` streams the game scene at 1440p60 with audio
 to two receivers through the `--link` relay (default 940 Mbit/s): one takes
 video and plays track 1, the other is audio-only and plays track 1 too.
 It fails (with `--check`) if any packet after the first 8 s is stamped
