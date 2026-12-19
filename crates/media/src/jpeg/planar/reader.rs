@@ -5,6 +5,7 @@
 
 use super::{Block, EMPTY, Huffman, ZIGZAG};
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 const LOOKAHEAD: usize = 12;
@@ -80,20 +81,22 @@ pub(super) unsafe extern "C" fn read_row(
 ) -> *mut Block {
     // SAFETY: see the lifetime and exclusivity requirements above.
     let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
-    if !tables.is_null() {
-        // SAFETY: copy_codes initializes all four tables including unused tails.
-        let tables = unsafe { &*tables.cast::<[Huffman; 4]>() };
-        if scan.reader.start(tables, scan.entropy).is_none() {
-            return ptr::null_mut();
+    // A panic must not leave the Rust callback. On any failure libjpeg
+    // starts from the original scan, and the next strip starts a new row
+    // buffer and bit reader. A table rebuild publishes its key last.
+    let read = || {
+        if !tables.is_null() {
+            // SAFETY: copy_codes initializes all four tables including unused tails.
+            let tables = unsafe { &*tables.cast::<[Huffman; 4]>() };
+            scan.reader.start(tables, scan.entropy)?;
         }
-    }
-    if scan
-        .row(luma as usize, columns as usize, last != 0)
-        .is_none()
-    {
-        return ptr::null_mut();
-    }
-    scan.reader.blocks.as_mut_ptr()
+        scan.row(luma as usize, columns as usize, last != 0)?;
+        Some(scan.reader.blocks.as_mut_ptr())
+    };
+    catch_unwind(AssertUnwindSafe(read))
+        .ok()
+        .flatten()
+        .unwrap_or(ptr::null_mut())
 }
 
 impl Scan<'_> {
