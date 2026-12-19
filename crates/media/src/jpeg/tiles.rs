@@ -1531,6 +1531,10 @@ pub(super) struct TileTask {
 }
 
 impl TileTask {
+    pub(super) fn reused(&self) -> bool {
+        self.work.as_ref().is_some_and(|w| w.runs.is_empty())
+    }
+
     pub(super) fn run(self, lane: &mut Option<DecodeLane>) {
         let TileTask {
             frame,

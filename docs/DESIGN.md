@@ -545,6 +545,10 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   with at most one helper. As soon as more than that fraction needs
   coding, the sender wakes the rest of the usual crew for the same
   frame. Full refreshes start with the usual crew.
+  On the receiver, a burst of unchanged strips only needs copies from
+  the reference picture. The first job wakes a worker on an empty
+  queue. Further copies can use the same worker. Each strip with
+  JPEG work still wakes a worker of its own.
   The sender compares each tile against the source pixels it last
   encoded for the receivers. With exact skipping those pixels are
   always in the previous frame. With “Skip still areas that only
