@@ -7,7 +7,50 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <jpeglib.h>
+
+/* Private kernel ABI of the pinned, statically linked libjpeg-turbo. The
+ * 8-bit SIMD build uses 16-bit DCT coefficients and multipliers. Keep the
+ * ordinary raw-data path for processors without the matching kernels. */
+#if LIBJPEG_TURBO_VERSION_NUMBER != 3001000 || !defined(WITH_SIMD)
+#error "Recheck the planar JPEG kernels against libjpeg-turbo's jsimddct.h"
+#endif
+extern int jsimd_can_idct_islow(void);
+extern void jsimd_idct_islow(j_decompress_ptr, jpeg_component_info *, JCOEFPTR,
+                             JSAMPARRAY, JDIMENSION);
+extern int jsimd_can_fdct_islow(void);
+extern int jsimd_can_quantize(void);
+
+int teleport_planar_simd(void)
+{
+    return jsimd_can_fdct_islow() && jsimd_can_quantize();
+}
+
+/* Rust reads only these copies, never the compressor's or decoder's private
+ * state. Clear the unused suffix: libjpeg need not have initialized it. */
+struct huffman {
+    unsigned char counts[16];
+    unsigned char values[256];
+};
+
+static int copy_codes(struct huffman out[4], JHUFF_TBL *const *dc, JHUFF_TBL *const *ac)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        const JHUFF_TBL *h = (i < 2 ? dc : ac)[i & 1];
+        if (!h)
+            return 0;
+        size_t used = 0;
+        for (unsigned k = 1; k <= 16; k++)
+            used += h->bits[k];
+        if (used > 256)
+            return 0;
+        memcpy(out[i].counts, h->bits + 1, 16);
+        memcpy(out[i].values, h->huffval, used);
+        memset(out[i].values + used, 0, 256 - used);
+    }
+    return 1;
+}
 
 struct encoder {
     struct jpeg_compress_struct jpeg;
@@ -96,15 +139,21 @@ static const JHUFF_TBL screen_ac = {
 
 /* One step per diagonal (row + column in an 8x8 block). A zero keeps
  * libjpeg's step for that coefficient: DC on both planes and the first
- * two AC bands on luma. Spend less on mid-frequency luma, more on fine
- * lines and colour edges. The first chroma bands also protect gradients.
- * Between quality 75 and 90, interpolate from the standard steps at 75
- * so turning up quality never makes a coefficient coarser. */
+ * two AC bands on luma. The SIMD writer uses finer steps for detail and
+ * colour edges, with a larger rounding threshold for faint AC energy
+ * (transform.rs). The ordinary encoder uses the original, wider steps.
+ * Interpolate from the standard steps at 75. Above 90 the luma steps blend
+ * back towards the original curve. The chroma steps meet it directly.
+ * Neither transition coarsens any step. */
 static void set_quality(struct encoder *enc, int quality)
 {
     static const unsigned detail[2][15] = {
         {0,  0,  0, 21, 30, 36, 47, 61, 72, 78, 79, 80, 80, 80, 80},
         {0, 16, 21, 27, 38, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46}
+    };
+    static const unsigned fine[2][15] = {
+        {0,  0,  0, 21, 26, 31, 40, 45, 50, 55, 65, 65, 65, 65, 65},
+        {0, 16, 21, 21, 30, 35, 38, 38, 38, 38, 38, 38, 38, 38, 38}
     };
     struct jpeg_compress_struct *jpeg = &enc->jpeg;
     enc->quality = quality;
@@ -120,10 +169,12 @@ static void set_quality(struct encoder *enc, int quality)
     /* Quality 50 gives the unscaled tables. Above 50 libjpeg scales a
      * step by (100 - quality) / 50 and rounds to the nearest integer. */
     jpeg_set_quality(jpeg, 50, TRUE);
+    int tune = quality <= 95 && teleport_planar_simd();
     for (unsigned p = 0; p < 2; p++) {
         UINT16 *steps = jpeg->quant_tbl_ptrs[p]->quantval;
         for (unsigned i = 0; i < 64; i++) {
-            unsigned target = detail[p][i / 8 + i % 8];
+            unsigned band = i / 8 + i % 8;
+            unsigned target = tune ? fine[p][band] : detail[p][band];
             unsigned step;
             if (!target) {
                 step = (steps[i] * (100 - quality) + 25) / 50;
@@ -131,6 +182,9 @@ static void set_quality(struct encoder *enc, int quality)
                 unsigned at75 = (steps[i] + 1) / 2;
                 unsigned at90 = (target + 2) / 5;
                 step = (at75 * (90 - quality) + at90 * (quality - 75) + 7) / 15;
+            } else if (tune && p == 0) {
+                unsigned mix = target * (97 - quality) + detail[p][band] * (quality - 90);
+                step = (mix * (100 - quality) + 175) / 350;
             } else {
                 step = (target * (100 - quality) + 25) / 50;
             }
@@ -188,12 +242,31 @@ size_t teleport_planar_encode(struct encoder *enc, unsigned width, unsigned heig
     return capacity - enc->dest.free_in_buffer;
 }
 
+/* Ask libjpeg to write the header for this quality and sampling. The fast
+ * writer reuses it, patching just the dimensions for each run. Its scan
+ * must use exactly the tables described by that header. */
+size_t teleport_planar_template(struct encoder *enc, int h_samp, int v_samp, int quality,
+                                unsigned char *output, size_t capacity,
+                                UINT16 steps[2][64], struct huffman codes[4])
+{
+    static const unsigned char black[16 * 16] = {0};
+    const unsigned char *planes[3] = {black, black, black};
+    const size_t strides[3] = {16, 16, 16};
+    size_t len = teleport_planar_encode(enc, 16, 16, h_samp, v_samp, planes, strides,
+                                        quality, output, capacity);
+    if (!len || !copy_codes(codes, enc->jpeg.dc_huff_tbl_ptrs, enc->jpeg.ac_huff_tbl_ptrs))
+        return 0;
+    for (unsigned i = 0; i < 2; i++)
+        memcpy(steps[i], enc->jpeg.quant_tbl_ptrs[i]->quantval, 64 * sizeof(UINT16));
+    return len;
+}
+
 /*
  * Direct raw planar strip decoder. Feeds a small header (full header on table
  * change, or [SOI, SOF0, SOS] when DQT/DHT are already loaded in `jpeg`) plus
- * the borrowed strip entropy bytes and a static EOI through a two-segment
- * jpeg_source_mgr, avoiding per-strip entropy copies and tj3DecompressHeader's
- * double header parse.
+ * the borrowed strip and a static EOI through a segmented jpeg_source_mgr.
+ * The scan reader can unstuff the bytes into scratch without changing the
+ * libjpeg source, so a fallback needs neither a rewind nor a second header.
  */
 static const unsigned char TELEPORT_EOI[2] = {0xFF, 0xD9};
 
@@ -294,6 +367,88 @@ struct decoder *teleport_planar_decoder_new(void)
     return dec;
 }
 
+/* One MCU row in scan order, owned by the Rust reader until the next call.
+ * The callback does no libjpeg work: a longjmp can never cross it. */
+typedef JBLOCKROW (*read_row_fn)(void *, const struct huffman *, unsigned, unsigned, int);
+
+/* Both decoders use the very same checked destination rows. Pixels beyond
+ * the bottom of the last group go to a full-width scratch row. */
+static void output_rows(struct decoder *dec, JSAMPIMAGE group, unsigned y,
+                        unsigned char *const planes[3], const size_t strides[3],
+                        const size_t rows[3])
+{
+    for (int c = 0; c < dec->jpeg.num_components; c++) {
+        unsigned count = dec->jpeg.comp_info[c].v_samp_factor * DCTSIZE;
+        for (unsigned r = 0; r < count; r++) {
+            size_t row = y * count + r;
+            group[c][r] = row < rows[c] ? planes[c] + row * strides[c] : dec->discard_row;
+        }
+    }
+}
+
+static void write_block(j_decompress_ptr j, jpeg_component_info *component,
+                        JCOEFPTR co, JSAMPARRAY lines, unsigned x)
+{
+    /* The reader marks DC-only blocks with a value that cannot be a
+     * baseline AC coefficient. ISLOW rounds the constant sample after
+     * dividing by eight. Leave saturation to the kernel outside [0,255]. */
+    if (co[1] == -32768) {
+        int dc = co[0] * component->quant_table->quantval[0];
+        if (dc >= -1024 && dc <= 1019) {
+            for (int r = 0; r < 8; r++)
+                memset(lines[r] + x, (dc + 1028) / 8, 8);
+            return;
+        }
+        co[1] = 0;
+    }
+    jsimd_idct_islow(j, component, co, lines, x);
+}
+
+static int read_scan(struct decoder *dec, void *reader, read_row_fn read_row,
+                     JSAMPIMAGE group, unsigned char *const planes[3],
+                     const size_t strides[3], const size_t rows[3])
+{
+    struct jpeg_decompress_struct *j = &dec->jpeg;
+    if (j->num_components != 3 || j->comps_in_scan != 3 ||
+        j->data_precision != 8 || j->restart_interval || j->dct_method != JDCT_ISLOW ||
+        j->Ss != 0 || j->Se != 63 || j->Ah || j->Al ||
+        j->image_width % (8 * j->max_h_samp_factor) ||
+        dec->src.stage != 0 || dec->src.pub.bytes_in_buffer || !jsimd_can_idct_islow())
+        return 0;
+    for (int c = 0; c < 3; c++) {
+        jpeg_component_info *p = &j->comp_info[c];
+        if (j->cur_comp_info[c] != p || p->dc_tbl_no != (c != 0) ||
+            p->ac_tbl_no != (c != 0) || !p->dct_table || !p->quant_table)
+            return 0;
+    }
+    struct huffman tables[4];
+    if (!copy_codes(tables, j->dc_huff_tbl_ptrs, j->ac_huff_tbl_ptrs))
+        return 0;
+
+    /* Whole horizontal MCUs and unit chroma sampling guarantee exactly
+     * this many Y blocks followed by one Cb and one Cr per column. */
+    unsigned luma = (unsigned)(j->max_h_samp_factor * j->max_v_samp_factor);
+    for (unsigned y = 0; y < j->total_iMCU_rows; y++) {
+        JBLOCKROW blocks = read_row(reader, y ? NULL : tables, luma, j->MCUs_per_row,
+                                    y + 1 == j->total_iMCU_rows);
+        if (!blocks)
+            return 0;
+        output_rows(dec, group, y, planes, strides, rows);
+        for (unsigned x = 0; x < j->MCUs_per_row; x++) {
+            unsigned left = x * j->max_h_samp_factor * DCTSIZE;
+            for (int r = 0; r < j->max_v_samp_factor; r++) {
+                JSAMPARRAY lines = group[0] + r * DCTSIZE;
+                write_block(j, &j->comp_info[0], *blocks++, lines, left);
+                if (j->max_h_samp_factor == 2)
+                    write_block(j, &j->comp_info[0], *blocks++, lines, left + DCTSIZE);
+            }
+            write_block(j, &j->comp_info[1], *blocks++, group[1], x * DCTSIZE);
+            write_block(j, &j->comp_info[2], *blocks++, group[2], x * DCTSIZE);
+        }
+    }
+    return 1;
+}
+
 /* Returns 0 on success, -1 on corrupt/mismatched input (caller resets handle),
  * -2 if stride fits downsampled_width but not width_in_blocks * DCTSIZE
  * (caller may fall back to TurboJPEG). */
@@ -303,7 +458,7 @@ int teleport_planar_decode(struct decoder *dec,
                            unsigned int plane_count,
                            unsigned char *const planes[3],
                            const size_t strides[3],
-                           const size_t rows[3])
+                           const size_t rows[3], void *reader, read_row_fn read_row)
 {
     struct jpeg_decompress_struct *jpeg = &dec->jpeg;
     if (setjmp(dec->bailout))
@@ -381,27 +536,18 @@ int teleport_planar_decode(struct decoder *dec,
 
     jpeg_start_decompress(jpeg);
 
-    unsigned int max_v = (unsigned int)jpeg->max_v_samp_factor;
-    unsigned int mcu_h = max_v * DCTSIZE;
-    JSAMPROW row_ptrs[3][16];
+    JSAMPROW row_ptrs[3][MAX_SAMP_FACTOR * DCTSIZE];
     JSAMPARRAY group[3] = {row_ptrs[0], row_ptrs[1], row_ptrs[2]};
+    /* The reader borrows the scan separately. A miss leaves libjpeg's
+     * input untouched, so read_raw_data can overwrite even a partial row. */
+    if (read_scan(dec, reader, read_row, group, planes, strides, rows)) {
+        jpeg_abort_decompress(jpeg);
+        return 0;
+    }
 
+    unsigned mcu_h = jpeg->max_v_samp_factor * DCTSIZE;
     while (jpeg->output_scanline < jpeg->output_height) {
-        unsigned int y = jpeg->output_scanline;
-        for (int p = 0; p < comps; p++) {
-            unsigned int v_samp = (unsigned int)jpeg->comp_info[p].v_samp_factor;
-            unsigned int comp_rows = v_samp * DCTSIZE;
-            unsigned int down = max_v / v_samp;
-            unsigned int comp_y = y / down;
-            for (unsigned int r = 0; r < comp_rows; r++) {
-                size_t row = (size_t)(comp_y + r);
-                if (row < rows[p]) {
-                    row_ptrs[p][r] = planes[p] + row * strides[p];
-                } else {
-                    row_ptrs[p][r] = dec->discard_row;
-                }
-            }
-        }
+        output_rows(dec, group, jpeg->output_scanline / mcu_h, planes, strides, rows);
         if (jpeg_read_raw_data(jpeg, group, mcu_h) == 0) {
             jpeg_abort_decompress(jpeg);
             return -1;

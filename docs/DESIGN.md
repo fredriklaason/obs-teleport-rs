@@ -448,23 +448,37 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
 
 ### JPEG path
 
-- The `turbojpeg` crate builds a static libjpeg-turbo. Both JPEG APIs
-  below use this one copy. All strips use the same tables. The first
+- The `turbojpeg` crate builds a static libjpeg-turbo. The planar codec
+  also calls this build's SIMD integer DCT, quantization and inverse DCT
+  kernels. These are private entry points. The `turbojpeg-sys` pin and
+  version check in `planar.c` go together. When upgrading, check the
+  signatures in `jsimddct.h`, the divisor layout in `jcdctmgr.c` and the
+  cross-checks against TurboJPEG in `planar/comparison.rs`.
+  All strips use the same tables. The first
   carries them on the wire, so the stitched frame remains a baseline
   JPEG older receivers can decode.
 - Compress from planar YUV with **explicit strides**. For 4:2:0, 4:2:2
   and 4:4:4 at whole MCU widths (multiples of 16 for 4:2:0/4:2:2, 8 for
-  4:4:4), `media::jpeg::planar` feeds the
-  planes to `jpeg_write_raw_data` in MCU-row groups (16 luma rows for
-  4:2:0, 8 for 4:2:2 and 4:4:4). A short
-  final group repeats the last row of each plane. Each lane reuses its
-  compressor and a bounded output buffer. The C wrapper catches libjpeg
+  4:4:4), each lane asks libjpeg for a header when the quality or sampling
+  changes. It reuses that header with the dimensions of each strip or
+  run. The writer transforms one MCU at a time, skips the transform on
+  constant blocks and finds the nonzero coefficients in zigzag order.
+  Two shared sets of lookup tables combine Huffman codes and signed
+  amplitudes. The writer escapes marker bytes in a separate pass over
+  bounded scratch space. Without the SIMD kernels, libjpeg compresses
+  the strip through `jpeg_write_raw_data`. Both repeat the last row of
+  each plane at a short bottom edge. The C wrapper catches libjpeg
   errors within the C call and Rust discards a failed compressor.
   At quality 76–98 the sender keeps the standard steps for DC and the
-  two lowest luma AC bands. It spends more bits on fine lines, colour
-  edges and gradients, fewer on mid-frequency luma. At 76–89 the steps blend from
-  the standard table at 75 to the new one at 90. No step gets coarser
-  as the slider goes up. Qualities 76–95 also use a fixed Huffman table
+  two lowest luma AC bands. At 76–95 the SIMD writer uses finer steps for
+  texture and colour edges. To pay for them it rounds faint AC values
+  towards zero more often, with a smaller adjustment in low-contrast
+  blocks to protect gradients. On detailed luma blocks the quantizer
+  also compensates for the drop in edge contrast by up to 1% at 90.
+  The decoder uses the same steps for the entire frame.
+  The steps blend from the standard table at 75 to the detail table at
+  90 and return to the previous curve at 96. No step gets coarser as
+  the slider goes up. Qualities 76–95 also use a fixed Huffman table
   for luma AC coefficients, built from run lengths and magnitude sizes
   on textures, test cards, graphics and photos. It covers every baseline
   symbol, changes no pixels and needs no pass over the frame to gather
@@ -491,15 +505,17 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   stitched into one baseline JPEG with a restart marker between them
   (`media::strips`), so any JPEG decoder, including 1.0.0 receivers, reads
   it whole. A receiver cuts such a JPEG at its restart markers and decodes
-  the strips in parallel, straight into the frame's planes using a direct
-  `libjpeg` raw planar strip decoder (`teleport_planar_decoder`) fed by a
-  two-segment zero-copy `jpeg_source_mgr` (header + strip payload). When
-  strips share the same quantization and Huffman tables, subsequent strips
-  and frames pass a 33-byte `[SOI, SOF, SOS]` mini-header so libjpeg
-  skips reparsing DQT/DHT and rebuilding derived Huffman lookup tables on
-  every strip. Clearing the restart interval in the strip header lets
-  libjpeg-turbo use its fast Huffman decoder. The
-  original frame and the bytes on the network keep their restart interval.
+  the strips in parallel, straight into the frame's planes. The decoder
+  passes libjpeg a header and the borrowed scan as separate segments.
+  When tables match, a 33-byte `[SOI, SOF, SOS]` header reuses the loaded
+  quantization and Huffman tables. Inside each strip the restart interval
+  is zero. The original JPEG keeps its restart interval.
+  After libjpeg checks the header and output layout, the planar reader
+  removes stuffed zeros in bounded scratch space. It decodes one MCU row
+  at a time, often reading two AC symbols from one prefix. The integer
+  inverse transform writes directly to the destination rows. On an
+  unsupported layout or scan, libjpeg can still read the entire strip
+  from the original bytes and overwrite any partially decoded rows.
   JPEGs without restart markers or with non-MCU widths decode through
   TurboJPEG.
 - To a receiver that takes parts (§4), the frame is cut into about four
@@ -534,8 +550,8 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   differs is coded again at its own frame of a 120-frame cycle (scattered,
   so refreshes never bunch). The receiver cannot tell a tolerant skip from
   an exact one: the wire is the same. Each run of coded
-  tiles is its own JPEG scan with no restart markers, so libjpeg-turbo's
-  fast Huffman decoder still reads it. The sender keeps the last frame for
+  tiles is its own JPEG scan with no restart markers and uses the same
+  planar decoder as a strip. The sender keeps the last frame for
   the comparison (one more frame buffer, freed once frames stop going in
   tiles or none comes for a second; the encoder's held copies go with it,
   so the next frame in tiles codes every tile, as it does after a frame
