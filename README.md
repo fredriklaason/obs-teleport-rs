@@ -132,6 +132,11 @@ computer lacks HEVC support.
 
 ## Performance
 
+At 1440p60 with JPEG 90, sending and receiving together used
+[25% less CPU than 1.9.0](docs/PERFORMANCE.md#jpeg-90-in-191)
+on our test Mac over simulated gigabit Ethernet. Picture and sound
+started about 0.4 seconds sooner on a fast local connection.
+
 With buffered playback, Teleport RS sets a delay for each connection.
 Check **Connection → Timing** on the receiving PC to see yours.
 
