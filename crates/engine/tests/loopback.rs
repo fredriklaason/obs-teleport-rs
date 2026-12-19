@@ -3549,21 +3549,20 @@ fn a_source_whose_timestamps_restart_keeps_being_shown() {
         (120, now),
         (180, now + 17_000_000),
     ];
-    for (luma, timestamp_ns) in frames {
+    // Let each frame reach the sink before sending the next. Otherwise a
+    // busy runner can fill both JPEG buffers and drop the last frame for
+    // reasons unrelated to the timestamp restart.
+    for (i, (luma, timestamp_ns)) in frames.into_iter().enumerate() {
         send_parts(&mut stream, timestamp_ns, &frame_parts(luma));
-        std::thread::sleep(Duration::from_millis(20));
+        let events = sink.wait_for("the next frame across a timestamp restart", |e| {
+            Recorder::videos(e).len() > i
+        });
+        let shown = Recorder::videos(&events);
+        assert!(
+            shown[i].1.abs_diff(luma) <= 2,
+            "expected luma {luma}, shown: {shown:?}"
+        );
     }
-    // Frames after the restart keep being shown. The first of them may be
-    // dropped if the next one finishes decoding first, as on a busy runner:
-    // the receiver never shows an older frame after a newer one.
-    let events = sink.wait_for("a frame after the restart", |e| {
-        Recorder::videos(e).iter().any(|v| v.1.abs_diff(180) <= 2)
-    });
-    let lumas: Vec<u8> = Recorder::videos(&events).iter().map(|v| v.1).collect();
-    assert!(
-        lumas[0].abs_diff(60) <= 2 && lumas.last().is_some_and(|l| l.abs_diff(180) <= 2),
-        "shown: {lumas:?}"
-    );
 }
 
 #[test]
