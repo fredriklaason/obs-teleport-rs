@@ -534,8 +534,13 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   of order or a frame without its last part gives the frame up, and
   frames are never shown out of order.
 - To a receiver that takes tiles (§4), each strip is cut into tiles of
-  128 pixels (whole MCUs) and only those that changed are coded. A tile
-  is compared with the source every receiver's copy of it is a picture
+  64 pixels (whole MCUs) and only those that changed are coded. A strip
+  with no coded tiles skips the split into separate colour planes. If
+  at most one tile in sixteen needed coding, the next frame starts
+  with at most one helper. As soon as more than that fraction needs
+  coding, the sender wakes the rest of the usual crew for the same
+  frame. Full refreshes start with the usual crew. A tile is compared
+  with the source every receiver's copy of it is a picture
   of: the previous frame (which the sender keeps) for a tile coded or
   bit-identical since, else a copy the encoder took when it first skipped
   the tile while it differed. It is coded when it is no longer

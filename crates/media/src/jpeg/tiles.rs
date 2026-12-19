@@ -51,8 +51,9 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Default tile width in pixels.
-pub const TILE_WIDTH: usize = 128;
+/// Narrow enough to skip the still areas beside moving detail without
+/// breaking motion into too many short JPEG scans.
+pub const TILE_WIDTH: usize = 64;
 
 /// Most tiles across one strip a receiver accepts.
 const MAX_COLS: usize = 1024;
@@ -275,6 +276,8 @@ pub(super) struct EncoderTiles {
     part: Vec<u8>,
     /// Whether the lanes' held copies are what the last frame coded.
     held: bool,
+    /// Only a small fraction of the last frame needed coding.
+    quiet: bool,
     /// Frames coded in tiles, for the refresh cycle.
     frame: u64,
 }
@@ -383,21 +386,18 @@ fn lane_jpeg<'a>(planar: &'a planar::Encoder, output: &'a OutputBuf<'static>) ->
     }
 }
 
-/// Byte range of a plane's rows `y0..y1` and pixel columns `x0..x1`, for a
-/// frame `width`×`height` of `format`.
+/// Tiles start on whole MCUs. Count the samples before each edge directly.
+/// Scaling rows by the ratio of plane heights would count the first chroma
+/// row of the next strip twice on odd-height 4:2:0 frames.
 fn plane_span(
     format: PixelFormat,
-    (width, height): (usize, usize),
     plane: usize,
     (x0, x1): (usize, usize),
     (y0, y1): (usize, usize),
 ) -> ((usize, usize), (usize, usize)) {
-    let bytes = crate::format::row_bytes(format, width as u32, plane);
-    let rows = crate::format::plane_rows(format, height as u32, plane);
-    (
-        (x0 * bytes / width, (x1 * bytes).div_ceil(width)),
-        (y0 * rows / height, (y1 * rows).div_ceil(height)),
-    )
+    let bytes = |x| crate::format::row_bytes(format, x as u32, plane);
+    let rows = |y| crate::format::plane_rows(format, y as u32, plane);
+    ((bytes(x0), bytes(x1)), (rows(y0), rows(y1)))
 }
 
 /// Whether the pixels in rows `y0..y1`, columns `x0..x1` differ between
@@ -409,13 +409,16 @@ fn region_differs(
     ys: (usize, usize),
 ) -> bool {
     let format = a.format();
-    let size = (a.width() as usize, a.height() as usize);
     a.planes()
         .iter()
         .zip(b.planes())
         .enumerate()
         .any(|(p, (pa, pb))| {
-            let ((bx0, bx1), (r0, r1)) = plane_span(format, size, p, xs, ys);
+            let ((bx0, bx1), (r0, r1)) = plane_span(format, p, xs, ys);
+            if bx0 == 0 && bx1 == pa.linesize && bx1 == pb.linesize {
+                let span = r0 * bx1..r1 * bx1;
+                return pa.data[span.clone()] != pb.data[span];
+            }
             (r0..r1).any(|r| {
                 pa.data[r * pa.linesize + bx0..r * pa.linesize + bx1]
                     != pb.data[r * pb.linesize + bx0..r * pb.linesize + bx1]
@@ -447,13 +450,7 @@ fn channels(format: PixelFormat, plane: usize) -> usize {
 type Span = ((usize, usize), (usize, usize));
 
 fn strip_span(frame: &FrameRef<'_>, plane: usize, xs: (usize, usize), strip: Strip) -> Span {
-    plane_span(
-        frame.format(),
-        (frame.width() as usize, frame.height() as usize),
-        plane,
-        xs,
-        (strip.y, strip.y + strip.rows),
-    )
+    plane_span(frame.format(), plane, xs, (strip.y, strip.y + strip.rows))
 }
 
 /// Compares columns `xs` of strip `strip` of `frame` with `reference`.
@@ -701,6 +698,15 @@ impl Encoder {
         if let Some(out) = legacy.as_deref_mut() {
             out.clear();
         }
+        // A still frame takes almost no bytes. Its time on the wire would
+        // ask for the entire crew just to compare pixels. Start with one
+        // helper after a quiet frame and bring in the rest on the first
+        // frame with motion, as soon as more than 1/16 needs coding.
+        let crew = crew();
+        let limit = grid.tiles() / 16;
+        let normal = pace.helpers();
+        let mut quiet = !all && tiles.quiet && normal > 1;
+        let wake = if quiet { 1 } else { normal };
         let mut ready = |k: usize| {
             if failure.is_some() {
                 return;
@@ -714,6 +720,12 @@ impl Encoder {
             let strip = lane.tile.counts;
             counts.tiles += strip.tiles;
             counts.coded += strip.coded;
+            if quiet && counts.coded > limit {
+                quiet = false;
+                if let Some(crew) = &crew {
+                    crew.wake_helpers(grid.strips - k, normal - 1);
+                }
+            }
             counts.close += strip.close;
             counts.refreshed += strip.refreshed;
             for (c, &bit) in lane.tile.changed.iter().enumerate() {
@@ -761,10 +773,7 @@ impl Encoder {
                 legacy: legacy_range.and_then(|r| legacy.as_deref().map(|out| &out[r])),
             });
         };
-        // A frame with few tiles to code is small for the time it takes, so
-        // it asks for at least the threads a frame with every tile needs.
-        let wake = pace.helpers();
-        match crew() {
+        match crew.as_ref() {
             Some(crew) if grid.strips > 1 => {
                 crew.for_each_in_order_waking(grid.strips, wake, &work, &mut ready);
             }
@@ -779,6 +788,7 @@ impl Encoder {
         let took = lanes.iter().map(|lane| lock(lane).took).sum();
         pace.coded = Some((took, bytes));
         tiles.held = true;
+        tiles.quiet = counts.coded <= limit;
         Ok(counts)
     }
 
@@ -849,6 +859,11 @@ fn code_strip(
         tiles: grid.cols,
         ..TileCounts::default()
     };
+    // On still backgrounds compare contiguous rows once. When the strip
+    // differs we usually find out in the first few bytes.
+    let ys = (strip.y, strip.y + strip.rows);
+    let unchanged = tolerance.max == 0
+        && previous.is_some_and(|p| !region_differs(frame, p, (0, grid.width), ys));
     for c in 0..grid.cols {
         let (x, w) = grid.span(c, 1);
         let index = k * grid.cols + c;
@@ -856,8 +871,7 @@ fn code_strip(
             // Exact: no tile is ever held, so the previous frame is what
             // every receiver holds.
             Some(previous) if tolerance.max == 0 => {
-                let ys = (strip.y, strip.y + strip.rows);
-                if region_differs(frame, previous, (x, x + w), ys) {
+                if !unchanged && region_differs(frame, previous, (x, x + w), ys) {
                     Likeness::Far
                 } else {
                     Likeness::Same
@@ -902,7 +916,13 @@ fn code_strip(
     }
     tile.header.clear();
     planar.bytes.clear();
-    let yuv = source.strip_yuv(strip, chroma);
+    // Nothing to deinterleave on a fully reused NV12 strip. Keep the
+    // reference bookkeeping below, including for tiles within tolerance.
+    let yuv = if tile.counts.coded == 0 {
+        None
+    } else {
+        source.strip_yuv(strip, chroma)
+    };
     let mut c = 0;
     while c < grid.cols {
         if !tile.coded[c] {

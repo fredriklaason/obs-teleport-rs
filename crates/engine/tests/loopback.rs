@@ -2254,7 +2254,7 @@ fn after_the_sender_drops_frames_in_tiles_the_next_codes_what_was_missed() {
 }
 
 /// A 256×64 I420 frame whose left half has luma `left` and right half
-/// `right`: two tiles of 128 pixels.
+/// `right`. Each half spans whole tiles.
 fn push_halves(sender: &Sender, left: u8, right: u8, timestamp_ns: u64) {
     let (w, h) = (256usize, 64usize);
     let y: Vec<u8> = (0..w * h)
@@ -2292,7 +2292,7 @@ fn a_receiver_that_takes_tiles_shows_the_unchanged_tiles_it_holds() {
     let start = engine::clock::now();
     let frames = 8u8;
     for i in 0..frames {
-        // The left tile stays; the right one changes every frame.
+        // The left half stays. The right half changes every frame.
         push_halves(&sender, 50, 40 + 20 * i, start + u64::from(i) * 16_666_667);
         std::thread::sleep(Duration::from_millis(30));
     }
