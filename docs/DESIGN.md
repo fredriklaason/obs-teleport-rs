@@ -328,11 +328,13 @@ for it with a Hello capability, as `VideoPart` is.
   alone, and another pings it, its pongs adding to the shared estimate of
   the sender's clock (§7). Then, at its next message, its reader stops
   and the watcher ends the old connection as failover does. The session
-  over the better path starts with the kept media and goes on from where
-  the old one stopped: video at or before the last frame handed to the
-  sink is left out (JPEG) or decoded and not shown (H.264/HEVC, from a
-  keyframe), audio at or before the last packet played is left out, and
-  the picture source keeps the delay it picked. The Connection section says
+  over the better path takes the queued messages directly, in order, then
+  reads from the socket. This avoids copying the history into a second
+  buffer that could stay allocated for the rest of the session. The
+  receiver skips sound and independent JPEG frames already played.
+  It decodes earlier tiled JPEG frames and H.264/HEVC from a keyframe
+  to rebuild the reference without showing the same picture twice.
+  The picture source keeps the delay it picked. The Connection section says
   "Moved from Wi-Fi to wired 1 Gbit/s." A path only faster on the same
   kind of link is not moved to, so two near-equal paths cannot take
   turns.
