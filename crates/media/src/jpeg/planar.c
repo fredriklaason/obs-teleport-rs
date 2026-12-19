@@ -367,9 +367,9 @@ struct decoder *teleport_planar_decoder_new(void)
     return dec;
 }
 
-/* One MCU row in scan order, owned by the Rust reader until the next call.
+/* One batch of MCUs in scan order, owned by the Rust reader until the next call.
  * The callback does no libjpeg work: a longjmp can never cross it. */
-typedef JBLOCKROW (*read_row_fn)(void *, const struct huffman *, unsigned, unsigned, int);
+typedef JBLOCKROW (*read_blocks_fn)(void *, const struct huffman *, unsigned, unsigned, int);
 
 /* Both decoders use the very same checked destination rows. Pixels beyond
  * the bottom of the last group go to a full-width scratch row. */
@@ -404,7 +404,7 @@ static void write_block(j_decompress_ptr j, jpeg_component_info *component,
     jsimd_idct_islow(j, component, co, lines, x);
 }
 
-static int read_scan(struct decoder *dec, void *reader, read_row_fn read_row,
+static int read_scan(struct decoder *dec, void *reader, read_blocks_fn read_blocks,
                      JSAMPIMAGE group, unsigned char *const planes[3],
                      const size_t strides[3], const size_t rows[3])
 {
@@ -429,21 +429,27 @@ static int read_scan(struct decoder *dec, void *reader, read_row_fn read_row,
      * this many Y blocks followed by one Cb and one Cr per column. */
     unsigned luma = (unsigned)(j->max_h_samp_factor * j->max_v_samp_factor);
     for (unsigned y = 0; y < j->total_iMCU_rows; y++) {
-        JBLOCKROW blocks = read_row(reader, y ? NULL : tables, luma, j->MCUs_per_row,
-                                    y + 1 == j->total_iMCU_rows);
-        if (!blocks)
-            return 0;
         output_rows(dec, group, y, planes, strides, rows);
-        for (unsigned x = 0; x < j->MCUs_per_row; x++) {
-            unsigned left = x * j->max_h_samp_factor * DCTSIZE;
-            for (int r = 0; r < j->max_v_samp_factor; r++) {
-                JSAMPARRAY lines = group[0] + r * DCTSIZE;
-                write_block(j, &j->comp_info[0], *blocks++, lines, left);
-                if (j->max_h_samp_factor == 2)
-                    write_block(j, &j->comp_info[0], *blocks++, lines, left + DCTSIZE);
+        for (unsigned x = 0; x < j->MCUs_per_row;) {
+            /* Bound live coefficients to 18 KiB even for very wide strips. */
+            unsigned end = x + 24;
+            if (end > j->MCUs_per_row)
+                end = j->MCUs_per_row;
+            JBLOCKROW blocks = read_blocks(reader, (y || x) ? NULL : tables, luma, end - x,
+                                        y + 1 == j->total_iMCU_rows && end == j->MCUs_per_row);
+            if (!blocks)
+                return 0;
+            for (; x < end; x++) {
+                unsigned left = x * j->max_h_samp_factor * DCTSIZE;
+                for (int r = 0; r < j->max_v_samp_factor; r++) {
+                    JSAMPARRAY lines = group[0] + r * DCTSIZE;
+                    write_block(j, &j->comp_info[0], *blocks++, lines, left);
+                    if (j->max_h_samp_factor == 2)
+                        write_block(j, &j->comp_info[0], *blocks++, lines, left + DCTSIZE);
+                }
+                write_block(j, &j->comp_info[1], *blocks++, group[1], x * DCTSIZE);
+                write_block(j, &j->comp_info[2], *blocks++, group[2], x * DCTSIZE);
             }
-            write_block(j, &j->comp_info[1], *blocks++, group[1], x * DCTSIZE);
-            write_block(j, &j->comp_info[2], *blocks++, group[2], x * DCTSIZE);
         }
     }
     return 1;
@@ -458,7 +464,7 @@ int teleport_planar_decode(struct decoder *dec,
                            unsigned int plane_count,
                            unsigned char *const planes[3],
                            const size_t strides[3],
-                           const size_t rows[3], void *reader, read_row_fn read_row)
+                           const size_t rows[3], void *reader, read_blocks_fn read_blocks)
 {
     struct jpeg_decompress_struct *jpeg = &dec->jpeg;
     if (setjmp(dec->bailout))
@@ -540,7 +546,7 @@ int teleport_planar_decode(struct decoder *dec,
     JSAMPARRAY group[3] = {row_ptrs[0], row_ptrs[1], row_ptrs[2]};
     /* The reader borrows the scan separately. A miss leaves libjpeg's
      * input untouched, so read_raw_data can overwrite even a partial row. */
-    if (read_scan(dec, reader, read_row, group, planes, strides, rows)) {
+    if (read_scan(dec, reader, read_blocks, group, planes, strides, rows)) {
         jpeg_abort_decompress(jpeg);
         return 0;
     }
