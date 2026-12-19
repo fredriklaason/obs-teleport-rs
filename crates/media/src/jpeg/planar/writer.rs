@@ -6,6 +6,11 @@ use super::transform::{Divisors, Rows};
 use super::{EMPTY, Error, Handle, Huffman, Yuv, ZIGZAG, strips, teleport_planar_template};
 use std::sync::OnceLock;
 
+// Flush after 32 KiB and leave room for one more MCU. Even six blocks
+// of 64 symbols of 27 bits plus a partial word fit in 512 words.
+const CHUNK_WORDS: usize = 32 * 1024 / 4;
+const SCRATCH_WORDS: usize = CHUNK_WORDS + 512;
+
 /// (DC difference) and (zero run, signed AC amplitude) to a complete bit
 /// string. Only the two sets of tables selected in planar.c can occur here.
 /// Share the large lookups across every sender and lane.
@@ -112,7 +117,28 @@ impl Bits<'_> {
         }
     }
 
-    fn finish(self) -> usize {
+    // Escape marker prefixes in runs. Flushing complete words leaves
+    // pending bits in the accumulator for the next chunk.
+    #[inline]
+    fn flush(&mut self, out: &mut Vec<u8>, n: usize, bound: usize) -> Option<()> {
+        if out.len() + n + 2 > bound {
+            return None;
+        }
+        let mut scan = &self.out.as_flattened()[..n];
+        while let Some(i) = memchr::memchr(0xff, scan) {
+            if out.len() + scan.len() + 3 > bound {
+                return None;
+            }
+            out.extend_from_slice(&scan[..=i]);
+            out.push(0);
+            scan = &scan[i + 1..];
+        }
+        out.extend_from_slice(scan);
+        self.words = 0;
+        Some(())
+    }
+
+    fn finish(&mut self) -> usize {
         let n = self.pending;
         if n == 0 {
             return self.words * 4;
@@ -174,8 +200,9 @@ impl Template {
         width: usize,
         height: usize,
         raw: &mut [[u8; 4]],
+        out: &mut Vec<u8>,
         bound: usize,
-    ) -> Option<usize> {
+    ) -> Option<()> {
         let (h, v) = self.sampling;
         let [yd, cd] = &self.quant;
         let [yt, ct] = self.books;
@@ -196,8 +223,8 @@ impl Template {
             let cb = chroma(1);
             let cr = chroma(2);
             for x in (0..width / h).step_by(8) {
-                if bits.words * 4 > bound {
-                    return None;
+                if bits.words >= CHUNK_WORDS {
+                    bits.flush(out, bits.words * 4, bound)?;
                 }
                 masks[0] = top.transform(x * h, yd, &mut blocks[0]);
                 if h == 2 {
@@ -224,7 +251,8 @@ impl Template {
                 bits.block(&blocks[5], masks[5], ct, &mut last[2]);
             }
         }
-        Some(bits.finish())
+        let n = bits.finish();
+        bits.flush(out, n, bound)
     }
 }
 
@@ -254,37 +282,23 @@ impl Writer {
         }
         let template = self.template.as_ref().unwrap();
         let (width, height) = size;
-        // Bound checked before each MCU. Allow one last MCU in scratch:
-        // at most 6 blocks of 64 symbols of <= 27 bits, plus a partial word.
-        let words = bound / 4 + 512;
-        if self.raw.len() < words {
+        if self.raw.is_empty() {
             self.raw
-                .try_reserve_exact(words - self.raw.len())
+                .try_reserve_exact(SCRATCH_WORDS)
                 .map_err(|e| Error::Codec(e.to_string()))?;
-            self.raw.resize(words, [0; 4]);
+            self.raw.resize(SCRATCH_WORDS, [0; 4]);
         }
         let full = || Error::Codec("planar JPEG output too small".into());
-        let n = template
-            .scan(image, width, height, &mut self.raw, bound)
-            .ok_or_else(full)?;
-        if n + template.header.len() + 2 > bound {
+        if template.header.len() + 2 > bound {
             return Err(full());
         }
         out.extend_from_slice(&template.header);
         let at = template.height_at;
         out[at..at + 2].copy_from_slice(&(height as u16).to_be_bytes());
         out[at + 2..at + 4].copy_from_slice(&(width as u16).to_be_bytes());
-        // Escape marker prefixes in runs, outside the per-symbol loop.
-        let mut scan = &self.raw.as_flattened()[..n];
-        while let Some(i) = memchr::memchr(0xff, scan) {
-            if out.len() + scan.len() + 3 > bound {
-                return Err(full());
-            }
-            out.extend_from_slice(&scan[..=i]);
-            out.push(0);
-            scan = &scan[i + 1..];
-        }
-        out.extend_from_slice(scan);
+        template
+            .scan(image, width, height, &mut self.raw, out, bound)
+            .ok_or_else(full)?;
         out.extend_from_slice(&[0xff, 0xd9]);
         Ok(())
     }

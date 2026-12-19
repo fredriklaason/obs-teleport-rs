@@ -468,8 +468,9 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   run. The writer transforms one MCU at a time, skips the transform on
   constant blocks and finds the nonzero coefficients in zigzag order.
   Two shared sets of lookup tables combine Huffman codes and signed
-  amplitudes. The writer escapes marker bytes in a separate pass over
-  bounded scratch space. Without the SIMD kernels, libjpeg compresses
+  amplitudes. The writer escapes marker bytes in 32 KiB chunks, keeping
+  2 KiB spare for the last MCU in each chunk. This bounds scratch
+  space per lane even at 4K. Without the SIMD kernels, libjpeg compresses
   the strip through `jpeg_write_raw_data`. Both repeat the last row of
   each plane at a short bottom edge. The C wrapper catches libjpeg
   errors within the C call and Rust discards a failed compressor.
@@ -515,8 +516,9 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   quantization and Huffman tables. Inside each strip the restart interval
   is zero. The original JPEG keeps its restart interval.
   After libjpeg checks the header and output layout, the planar reader
-  removes stuffed zeros in bounded scratch space. It decodes one MCU row
-  at a time, often reading two AC symbols from one prefix. The integer
+  removes stuffed zeros in bounded scratch space. It decodes up to 24 MCUs
+  at a time (at most 18 KiB of coefficients), often reading two AC
+  symbols from one prefix. The integer
   inverse transform writes directly to the destination rows. On an
   unsupported layout or scan, libjpeg can still read the entire strip
   from the original bytes and overwrite any partially decoded rows.

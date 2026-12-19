@@ -132,6 +132,41 @@ fn planar_scans_match_libjpeg_on_all_planes_across_quality_and_sampling_changes(
 }
 
 #[test]
+fn wide_scans_preserve_byte_stuffing_and_partial_words_across_chunks() {
+    let (width, height) = (3840, 17);
+    let mut seed = 0x6844e9a1u32;
+    let pixels: Vec<_> = (0..width * height)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let image = Yuv {
+        planes: [&pixels; 3],
+        strides: [width; 3],
+        subsamp: Subsamp::None,
+    };
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let mut turbo = Compressor::new().unwrap();
+    let mut standard = OutputBuf::new_owned();
+    for q in [75, 100] {
+        turbo.set_quality(q.into()).unwrap();
+        super::super::compress_planes(&mut turbo, &mut standard, &image, width, height).unwrap();
+        assert!(standard.len() > 32 * 1024);
+        assert!(standard.windows(2).any(|p| p == [0xff, 0]));
+        // Even a failure after emitting several chunks leaves no partial JPEG.
+        let short = encoder.compress_into(&image, width, height, q, standard.len() - 1);
+        assert!(short.is_err() && encoder.bytes.is_empty());
+        encoder.compress(&image, width, height, q).unwrap();
+        assert!(encoder.bytes == *standard);
+        check_decode(&mut decoder, &encoder.bytes, &[]);
+    }
+}
+
+#[test]
 fn full_range_patterns_keep_every_ac_frequency_encodable() {
     // For each spatial frequency, pick the black/white block that maximises
     // its coefficient, then invert it. Exercise the strongest AC values

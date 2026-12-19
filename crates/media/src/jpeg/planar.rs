@@ -104,7 +104,7 @@ unsafe extern "C" {
         strides: *const usize,
         rows: *const usize,
         reader: *mut c_void,
-        read_row: reader::ReadRow,
+        read_blocks: reader::ReadBlocks,
     ) -> c_int;
 }
 
@@ -331,7 +331,7 @@ impl Decoder {
                 strides.as_ptr(),
                 rows.as_ptr(),
                 (&raw mut scan).cast(),
-                reader::read_row,
+                reader::read_blocks,
             )
         };
         match status {
@@ -402,7 +402,7 @@ impl Decoder {
                 strides.as_ptr(),
                 rows.as_ptr(),
                 (&raw mut scan).cast(),
-                reader::read_row,
+                reader::read_blocks,
             )
         };
         match status {

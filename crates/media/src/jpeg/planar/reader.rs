@@ -65,14 +65,14 @@ impl Reader {
     }
 }
 
-pub(super) type ReadRow =
+pub(super) type ReadBlocks =
     unsafe extern "C" fn(*mut c_void, *const Huffman, u32, u32, i32) -> *mut Block;
 
 /// # Safety
-/// `context` must point to the live, exclusively borrowed scan. On row zero
-/// `tables` points to four initialized Huffman tables, on later rows it is
-/// null. The C caller consumes each returned row before asking for the next.
-pub(super) unsafe extern "C" fn read_row(
+/// `context` must point to the live, exclusively borrowed scan. On the first call
+/// `tables` points to four initialized Huffman tables, on later calls it is
+/// null. The C caller consumes each batch before asking for the next.
+pub(super) unsafe extern "C" fn read_blocks(
     context: *mut c_void,
     tables: *const Huffman,
     luma: u32,
@@ -82,7 +82,7 @@ pub(super) unsafe extern "C" fn read_row(
     // SAFETY: see the lifetime and exclusivity requirements above.
     let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
     // A panic must not leave the Rust callback. On any failure libjpeg
-    // starts from the original scan, and the next strip starts a new row
+    // starts from the original scan, and the next strip starts a new block
     // buffer and bit reader. A table rebuild publishes its key last.
     let read = || {
         if !tables.is_null() {
@@ -90,7 +90,7 @@ pub(super) unsafe extern "C" fn read_row(
             let tables = unsafe { &*tables.cast::<[Huffman; 4]>() };
             scan.reader.start(tables, scan.entropy)?;
         }
-        scan.row(luma as usize, columns as usize, last != 0)?;
+        scan.decode_blocks(luma as usize, columns as usize, last != 0)?;
         Some(scan.reader.blocks.as_mut_ptr())
     };
     catch_unwind(AssertUnwindSafe(read))
@@ -100,14 +100,11 @@ pub(super) unsafe extern "C" fn read_row(
 }
 
 impl Scan<'_> {
-    fn row(&mut self, luma: usize, columns: usize, last: bool) -> Option<()> {
-        if !(1..=4).contains(&luma) || columns == 0 {
+    fn decode_blocks(&mut self, luma: usize, columns: usize, last: bool) -> Option<()> {
+        if !(1..=4).contains(&luma) || !(1..=24).contains(&columns) {
             return None;
         }
-        let total = columns.checked_mul(luma + 2)?;
-        if total > 8192 {
-            return None;
-        }
+        let total = columns * (luma + 2);
         let Reader {
             tables,
             bytes,
@@ -432,7 +429,7 @@ mod tests {
         }
         let mut reader = Reader::default();
         reader.start(&tables, &bytes).unwrap();
-        reader.scan(&bytes).row(1, 1, true).unwrap();
+        reader.scan(&bytes).decode_blocks(1, 1, true).unwrap();
         let [y, cb, cr] = reader.blocks.as_slice() else {
             panic!("expected exactly one MCU");
         };
@@ -443,7 +440,7 @@ mod tests {
 
         bytes.pop();
         reader.start(&tables, &bytes).unwrap();
-        assert!(reader.scan(&bytes).row(1, 1, true).is_none());
+        assert!(reader.scan(&bytes).decode_blocks(1, 1, true).is_none());
     }
 
     #[test]
@@ -458,11 +455,11 @@ mod tests {
             bad[index].values[0] = invalid;
             assert!(reader.start(&bad, &[3]).is_none());
             reader.start(&tables, &[3]).unwrap();
-            reader.scan(&[3]).row(1, 1, true).unwrap();
+            reader.scan(&[3]).decode_blocks(1, 1, true).unwrap();
         }
         for input in [&[][..], &[0], &[3, 0]] {
             reader.start(&tables, input).unwrap();
-            assert!(reader.scan(input).row(1, 1, true).is_none());
+            assert!(reader.scan(input).decode_blocks(1, 1, true).is_none());
         }
     }
 }
