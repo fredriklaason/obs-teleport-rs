@@ -417,6 +417,31 @@ mod tests {
     }
 
     #[test]
+    fn recovering_near_the_obs_smoothing_limit_does_not_leave_a_later_hole() {
+        // Reduced from --simulate 20000 --seed 42. At 44.1 kHz, three
+        // missed windows move the mixer by 69.66 ms. A later correction
+        // can cross OBS's 70 ms threshold long after the feed recovers.
+        use Action::*;
+        Trace {
+            seed: 42,
+            case: 376,
+            rate: 44_100,
+            ppm: 80,
+            phase_ns: 14_239_766,
+            render_hz: 144,
+            events: vec![
+                (1863, Buffer(42)),
+                (2863, Immediate(true)),
+                (4512, MixerLag(128)),
+                (4845, Silence(85)),
+                (5045, Buffer(128)),
+            ],
+        }
+        .play()
+        .unwrap();
+    }
+
+    #[test]
     fn seeded_traces_round_trip_and_recover() {
         let mut r = Rng::new(7);
         for case in 0..100 {

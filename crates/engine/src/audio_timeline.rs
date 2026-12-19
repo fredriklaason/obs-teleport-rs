@@ -39,10 +39,9 @@ pub const DEADBAND_NS: u64 = 500_000;
 pub const MAX_STEP: u32 = 8;
 /// Samples each added or removed one is spread over.
 pub const SPAN_PER_STEP: usize = 64;
-/// OBS playing the audio this much late or more (two windows: a stall of
-/// 40 ms or so past the delay's headroom), packets are left out until OBS
-/// places one at its timestamp, which ends the lateness at once. Less, one
-/// window, is taken out a few samples a packet, in under 3 s.
+/// Skip stale audio when it would still play this far behind its timestamp.
+/// One missed 48 kHz window can be recovered in under three seconds by
+/// shortening packets a few samples at a time.
 pub const SKIP_FROM_NS: u64 = 40_000_000;
 /// OBS places a packet at its timestamp only this far or more past where
 /// it has mixed; one it places in the past makes it add audio buffering,
@@ -109,7 +108,15 @@ impl AudioTimeline {
                 if let Some(mixed) = mixed.filter(|m| m.window > 0) {
                     let had = next + self.late;
                     if mixed.until > had {
-                        let missed = (mixed.until - had).div_ceil(mixed.window) * mixed.window;
+                        let windows = (mixed.until - had).div_ceil(mixed.window);
+                        // After three undersized mixes without new samples,
+                        // libobs can clear the queue (discard_if_stopped).
+                        // Wait for a fresh placement instead of appending to
+                        // a cursor that may no longer exist, even at 96 kHz.
+                        if windows >= 3 {
+                            return None;
+                        }
+                        let missed = windows * mixed.window;
                         // discard_audio moves the cursor to the end of the
                         // window. If even the first partial window was short,
                         // only the time since placement was actually lost.
@@ -121,7 +128,16 @@ impl AudioTimeline {
                         self.placed = None;
                     }
                 }
-                if self.late >= SKIP_FROM_NS {
+                // `late` counts windows since OBS last placed a packet.
+                // Shortening packets catches playback up by advancing
+                // `next` less, without reducing that count. Skip only the
+                // remaining backlog. Also leave room below OBS's smoothing
+                // limit so clock drift cannot trigger a new placement long
+                // after the stall (three 44.1 kHz windows are 69.66 ms).
+                if self.late >= OBS_SMOOTHING_NS - PLACE_AHEAD_NS
+                    || (self.late >= SKIP_FROM_NS
+                        && (next + self.late).saturating_sub(timestamp) >= SKIP_FROM_NS)
+                {
                     return None;
                 }
                 next
@@ -667,6 +683,31 @@ mod tests {
         // A 12 ms lead increase already accounts for the entire hole.
         assert_eq!(
             timeline.adjust(first + 22_000_000, 1024, RATE, Some(mixed)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn three_empty_mixes_can_discard_the_queue_even_below_40_ms() {
+        let mut timeline = AudioTimeline::new();
+        let first = 1_000_000_000;
+        let rate = 96_000;
+        let window = 1_024_000_000_000 / u64::from(rate);
+        assert_eq!(timeline.adjust(first, 1024, rate, None), Some(0));
+        // After the first partial mix, a few samples remain. Three
+        // undersized mixes can clear them and reset OBS's audio cursor.
+        let next = first + window;
+        let mixed = Mixed {
+            until: next + 2 * window + window / 2,
+            window,
+        };
+        assert_eq!(timeline.adjust(next, 1024, rate, Some(mixed)), None);
+        assert_eq!(
+            timeline.adjust(next + window, 1024, rate, Some(mixed)),
+            None
+        );
+        assert_eq!(
+            timeline.adjust(next + 7 * window, 1024, rate, Some(mixed)),
             Some(0)
         );
     }

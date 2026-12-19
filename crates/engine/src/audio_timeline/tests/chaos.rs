@@ -60,6 +60,36 @@ impl Stream {
 }
 
 #[test]
+fn isolated_mixer_misses_do_not_add_up_after_catching_up() {
+    // Both pauses leave less than a window of sound missing. In the six
+    // seconds between them the first window has been fully recovered.
+    for phase in 0..10 {
+        let stream = Stream {
+            frames: 1024,
+            delay_ms: 40,
+            phase,
+        };
+        let playback = stream.run(12, |t| match t {
+            2000..2021 | 8000..8021 => 59,
+            _ => 24,
+        });
+        for at in [2000, 8000] {
+            let silent = playback
+                .silent
+                .iter()
+                .filter(|&&t| (at..at + 1000).contains(&t))
+                .count();
+            if phase == 0 {
+                // This phase really misses both deadlines.
+                assert_eq!(silent, 1, "at {at}: {:?}", playback.silent);
+            } else {
+                assert!(silent <= 1, "{stream:?} at {at}: {:?}", playback.silent);
+            }
+        }
+    }
+}
+
+#[test]
 fn recurring_stalls() {
     for delay_ms in [40, 0] {
         for phase in 0..10 {
