@@ -458,9 +458,8 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   version check in `planar.c` go together. When upgrading, check the
   signatures in `jsimddct.h`, the divisor layout in `jcdctmgr.c` and the
   cross-checks against TurboJPEG in `planar/comparison.rs`.
-  All strips use the same tables. The first
-  carries them on the wire, so the stitched frame remains a baseline
-  JPEG older receivers can decode.
+  All strips share the tables sent with the first strip. The stitched
+  frame remains a baseline JPEG older receivers can decode.
 - Compress from planar YUV with **explicit strides**. For 4:2:0, 4:2:2
   and 4:4:4 at whole MCU widths (multiples of 16 for 4:2:0/4:2:2, 8 for
   4:4:4), each lane asks libjpeg for a header when the quality or sampling
@@ -487,8 +486,8 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   for luma AC coefficients, built from run lengths and magnitude sizes
   on textures, test cards, graphics and photos. It covers every baseline
   symbol, changes no pixels and needs no pass over the frame to gather
-  statistics. Odd-width planar layouts fall back to `tj3CompressFromYUVPlanes8`
-  and the standard tables.
+  statistics. When the width is not a whole number of MCUs the sender
+  uses `tj3CompressFromYUVPlanes8` with the standard tables.
   NV12 uses the original luma and splits interleaved chroma per strip
   with NEON/SSE2 SIMD kernels; YUY2/UYVY/YVYU are split per strip in
   parallel with NEON/SSE2 kernels using `linesize`. BGRA/BGRX/RGBA/BGR3 each
@@ -518,8 +517,8 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   After libjpeg checks the header and output layout, the planar reader
   removes stuffed zeros in bounded scratch space. It decodes up to 24 MCUs
   at a time (at most 18 KiB of coefficients), often reading two AC
-  symbols from one prefix. The integer
-  inverse transform writes directly to the destination rows. On an
+  symbols from one prefix. The integer inverse transform writes
+  directly to the destination rows. On an
   unsupported layout or scan, libjpeg can still read the entire strip
   from the original bytes and overwrite any partially decoded rows.
   JPEGs without restart markers or with non-MCU widths decode through
@@ -545,16 +544,16 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   at most one tile in sixteen needed coding, the next frame starts
   with at most one helper. As soon as more than that fraction needs
   coding, the sender wakes the rest of the usual crew for the same
-  frame. Full refreshes start with the usual crew. A tile is compared
-  with the source every receiver's copy of it is a picture
-  of: the previous frame (which the sender keeps) for a tile coded or
-  bit-identical since, else a copy the encoder took when it first skipped
-  the tile while it differed. It is coded when it is no longer
-  bit-identical to that source or, with the sender's tile tolerance (`SenderConfig::
-  tile_tolerance`; "Skip still areas that only flicker"), when it is no
-  longer within it: any sample off by more than 2 levels, or any 8×8 block
-  of a plane (each channel of an interleaved plane on its own) whose mean
-  has drifted by more than half a level. Capture noise of a level or so is
+  frame. Full refreshes start with the usual crew.
+  The sender compares each tile against the source pixels it last
+  encoded for the receivers. With exact skipping those pixels are
+  always in the previous frame. With “Skip still areas that only
+  flicker” (`SenderConfig::tile_tolerance`), the first time the sender
+  skips a tile that differs, it saves a copy of the old pixels for
+  later comparisons. It recodes the tile if any sample differs by more
+  than 2 levels, or if the mean of any 8×8 block of a plane has drifted
+  by more than half a level. Interleaved channels are checked
+  separately. Capture noise of a level or so is
   skipped; a fade, a slow gradient or a faint change over an area is coded
   once it is worth half a level, so a held tile never drifts further than
   that from the source and never jumps by more. A tile skipped while it
@@ -965,13 +964,13 @@ their true colour on the receiver.
 - For JPEG in parts with sound, each writer sends the first part at
   once. With a capacity report less than 3 s old it budgets later parts
   at 108% of that rate, starting afresh on each frame. When at least
-  1 ms ahead, it can send waiting audio between parts without passing
-  control messages. Otherwise it releases the queue lock for at most
-  1 ms. Audio, pings and the next frame can wake it sooner. Pacing ends
-  at 16 ms, when the next frame queues, or when a wait overshoots by
-  more than 1.5 ms. Two late waits in a row disable pacing on that
-  connection to guard against coarse timers. The encoder and other
-  connections do not wait for this writer.
+  1 ms ahead, it sends waiting audio between parts without passing
+  control messages. If no audio can go first, it releases the queue
+  lock and waits up to 1 ms. Audio, pings and the next frame can wake
+  it sooner. Pacing ends at 16 ms, when the next frame queues, or when
+  a wait overshoots by more than 1.5 ms. Two late waits in a row
+  disable pacing on that connection to guard against coarse timers.
+  The encoder and other connections do not wait for this writer.
 - OBS threads (`raw_video`, `filter_video`, encoder callbacks) never block on the
   network. They hand off to a channel with `try_send`, checking atomic
   receiver/audio-track masks first so idle paths take no locks. The sender's

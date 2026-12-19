@@ -230,10 +230,10 @@ impl Recorder {
     }
 
     /// A frame in parts arrived: `bytes` in the parts after its first,
-    /// which arrived `spread_ns` after the first. A frame leaves the sender
-    /// as a burst, so the bottleneck spaces its parts out at the link's
-    /// rate (packet-train dispersion); a link faster than the encoder makes
-    /// parts and this reads low.
+    /// which arrived `spread_ns` after the first. The bottleneck spaces
+    /// parts out at the link's rate (packet-train dispersion). A slower
+    /// encoder or a paced writer can also limit this reading. The writer
+    /// sends a little faster than the estimate so it can rise again.
     pub(crate) fn train(&mut self, now: u64, bytes: usize, spread_ns: u64) {
         if bytes < MIN_TRAIN_BYTES || spread_ns == 0 {
             return;
