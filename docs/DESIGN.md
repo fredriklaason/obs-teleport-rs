@@ -168,8 +168,11 @@ decoding. A 1.2.x receiver reads id 5 as `Unknown(5)`.
 **Receiver reports.** A sender lists the pseudo-codec `Reports` (id 6)
 after `Subscribe`. A receiver sends such a sender a `ReceiverReport`
 twice a second, halfway between regular pings. The sender then hears
-from the receiver every 250 ms without extra messages. A path probe
-can still request a ping at once. The receiver reports median and 90th
+from the receiver every 250 ms. On JPEG connections taking both
+picture and sound the receiver also sends a report after 75 ms so
+the writer can start pacing video as soon as it has a link estimate.
+The first regular ping stays at 250 ms. A path probe can still request
+a ping at once. The receiver reports median and 90th
 percentile transit times for frames since the previous report, plus
 the lowest median on the connection as the empty-link floor. Transit
 runs from capture to first arrival. For a frame in parts, stopping at

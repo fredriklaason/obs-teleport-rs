@@ -61,6 +61,9 @@ const QUICK_RETRY_FOR: Duration = Duration::from_secs(5);
 /// Retry after a pairing failure; a new code restarts the receiver anyway.
 const PAIRING_RETRY: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
+/// Give the JPEG writer a link estimate after a few frames so sound
+/// needn't wait behind unpaced video for the whole first report period.
+const FIRST_JPEG_REPORT: Duration = Duration::from_millis(75);
 /// The buffer between a connection's socket and its reader (see `handshake`).
 const READ_BUFFER: usize = 8 * 1024;
 /// A connection is quiet when its reader has waited this long with nothing
@@ -1506,6 +1509,11 @@ fn stream(
     }
     let subscribed = sender.codecs.contains(&Codec::Subscribe);
     let reports = sender.codecs.contains(&Codec::Reports);
+    let early_report = reports
+        && shared.config.video
+        && shared.config.audio != AudioWanted::None
+        && sender.codecs.first() == Some(&Codec::Jpeg)
+        && !sender.codecs.contains(&Codec::NoVideo);
     // The sender answers a ping every PING_INTERVAL ahead of its media, so
     // silence this long means it hung with the connection still open:
     // end it and reconnect rather than show "Connected" forever.
@@ -1547,9 +1555,16 @@ fn stream(
             } else {
                 PING_INTERVAL
             };
-            let mut report_next = false;
+            // Split the first wait to send an early estimate. Keep the
+            // normal ping and report times, including the first ping.
+            let mut startup = early_report
+                .then_some([FIRST_JPEG_REPORT, interval - FIRST_JPEG_REPORT])
+                .into_iter()
+                .flatten();
+            let mut report_next = early_report;
             while !done.load(Ordering::Acquire) {
-                let probe = liveness.wait_for_probe(&done, &shared.tile_resync, interval);
+                let wait = startup.next().unwrap_or(interval);
+                let probe = liveness.wait_for_probe(&done, &shared.tile_resync, wait);
                 if done.load(Ordering::Acquire) {
                     return;
                 }
