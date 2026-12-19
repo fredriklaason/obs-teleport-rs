@@ -293,6 +293,14 @@ impl Crew {
         }
     }
 
+    /// Also used partway through a batch when the first strips reveal
+    /// more work than the previous frame predicted.
+    pub(crate) fn wake_helpers(&self, count: usize, limit: usize) {
+        for _ in 0..wakes(count, self.helpers(), limit) {
+            self.work_ready.notify_one();
+        }
+    }
+
     /// Queues a batch and wakes up to `wake` helpers for it.
     fn start(
         &self,
@@ -308,9 +316,7 @@ impl Crew {
         let batch = Arc::new(Batch::new(count, work, ordered));
         if count > 1 {
             lock(&self.queue).push_back(batch.clone());
-            for _ in 0..wakes(count, self.helpers(), wake) {
-                self.work_ready.notify_one();
-            }
+            self.wake_helpers(count, wake);
         }
         batch
     }

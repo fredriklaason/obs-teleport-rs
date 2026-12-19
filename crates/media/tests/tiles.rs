@@ -182,6 +182,42 @@ const FORMATS: [PixelFormat; 7] = [
 ];
 
 #[test]
+fn a_still_strip_ignores_padding_but_sees_the_last_chroma_byte_when_motion_resumes() {
+    let mut encoder = Tiled::new();
+    let mut decoder = TileDecoder::new().unwrap();
+    // Both the last strip and the last tile are short. Neither input
+    // allocates any padding after the final row.
+    let frame = |padding| common::gradient(PixelFormat::Nv12, 336, 241, padding);
+    let mut source = frame(0);
+    let reference = whole(&source);
+    for (i, still) in [&source, &frame(13), &frame(17), &source, &source]
+        .into_iter()
+        .enumerate()
+    {
+        let coded = code(&mut encoder, still, None, false);
+        assert_eq!(
+            coded.counts.coded,
+            if i == 0 { coded.counts.tiles } else { 0 }
+        );
+        assert!(show(&mut decoder, &coded.tiles).unwrap() == reference);
+    }
+
+    *source.planes[1].last_mut().unwrap() ^= 255;
+    let coded = code(&mut encoder, &source, None, false);
+    assert_eq!(coded.counts.coded, 1);
+    assert!(coded.changed.get(coded.counts.tiles - 1));
+    let changed = show(&mut decoder, &coded.tiles).unwrap();
+    assert!(changed != reference && changed == whole(&source));
+
+    for y in &mut source.planes[0] {
+        *y = 255 - *y;
+    }
+    let coded = code(&mut encoder, &source, None, false);
+    assert_eq!(coded.counts.coded, coded.counts.tiles);
+    assert!(show(&mut decoder, &coded.tiles).unwrap() == whole(&source));
+}
+
+#[test]
 fn tiles_show_exactly_the_pixels_of_whole_frames_and_send_far_less() {
     for format in FORMATS {
         for (width, height) in [(640, 360), (320, 241)] {
