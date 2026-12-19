@@ -857,8 +857,14 @@ their true colour on the receiver.
   interpolation, so it plays at
   its timestamp within 0.5 ms without high-frequency pitch distortion. One per packet follows a clock 977 ppm
   off; a delay change under 70 ms, which OBS would smooth away, and one
-  window late are caught up at 7.8 ms a second. Two windows late or more,
-  it leaves packets out until OBS can place one ahead of the mix.
+  window late are caught up at 7.8 ms a second. Shortening packets makes
+  their end come earlier. The window count since OBS last placed a packet
+  stays the same, so the receiver checks how far behind the current packet
+  would actually play before dropping it. Two isolated misses can each
+  recover this way. It waits for fresh placement if at least 40 ms of
+  missed windows still leave it 40 ms behind, if three consecutive
+  undersized mixes may have cleared OBS's queue, or if the accumulated
+  shift is within 2 ms of the 70 ms smoothing limit.
 - **Late audio and A/V re-sync** (`engine::audio_timeline::Playout`, `engine::pacer::Timing`).
   OBS on the sender can increase its audio buffering (a one-way ratchet up to
   960 ms until OBS restarts) while video continues. Packet timestamps stay
