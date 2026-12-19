@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 /// is released within a fraction of a millisecond of a real link.
 const CHUNK: usize = 16 * 1024;
 
+/// A read that waits longer than this found the link idle.
+const IDLE: Duration = Duration::from_micros(50);
+
 pub struct Link {
     port: u16,
     /// Nothing passes either way while set, and nothing is closed: a path
@@ -296,7 +299,11 @@ fn forward(mut from: TcpStream, mut to: TcpStream, bytes_per_s: Option<f64>, sil
             // previous chunk, so a late wake-up does not slow the link; a
             // read that had to wait means the link went idle.
             let got = start.elapsed().as_secs_f64();
-            let begin = if got - asked > 50e-6 { got } else { free_at };
+            let begin = if got - asked > IDLE.as_secs_f64() {
+                got
+            } else {
+                free_at
+            };
             free_at = begin + n as f64 / rate;
             wait_until(start + Duration::from_secs_f64(free_at));
         }
@@ -321,14 +328,27 @@ fn forward_messages(
     let mut cut_seen = faults.cut.load(Ordering::Acquire);
     let mut free_at = Instant::now();
     let mut bytes = Vec::new();
-    while let Ok(Some(mut message)) = engine::proto::read_message(&mut reader) {
+    loop {
+        let asked = Instant::now();
+        let Ok(Some(mut message)) = engine::proto::read_message(&mut reader) else {
+            break;
+        };
         faults.drift(&mut message);
         bytes.clear();
         if engine::proto::encode(&message, &mut bytes).is_err() {
             break;
         }
+        let read = Instant::now();
         faults.wait_while_stalled();
         wait_while_silent(silent);
+        // A message that had to be waited for, or that a stall or silence
+        // held, finds the link idle and starts now. One already waiting goes
+        // out right after the previous one, so a late wake-up does not slow
+        // the link.
+        let now = Instant::now();
+        if read - asked > IDLE || now - read > IDLE {
+            free_at = free_at.max(now);
+        }
         let video = matches!(
             message,
             engine::proto::Message::Video(_) | engine::proto::Message::VideoPart(_)
@@ -345,8 +365,7 @@ fn forward_messages(
         let rate = bytes_per_s * faults.rate_share();
         let mut failed = false;
         for chunk in send.chunks(CHUNK) {
-            free_at =
-                free_at.max(Instant::now()) + Duration::from_secs_f64(chunk.len() as f64 / rate);
+            free_at += Duration::from_secs_f64(chunk.len() as f64 / rate);
             wait_until(free_at);
             if to.write_all(chunk).is_err() {
                 failed = true;
@@ -368,18 +387,14 @@ fn wait_while_silent(silent: &AtomicBool) {
     }
 }
 
-/// Sleeps most of the way, then spins: a sleep alone can overshoot by more
-/// than a chunk's time.
+/// Sleeps until `deadline`. A sleep can wake later than asked; the relays
+/// schedule each chunk from the previous chunk's deadline, not from when
+/// they woke, so the chunks after a late wake-up go out back to back and
+/// the link keeps its rate. (Spinning out the last 200 µs instead kept a
+/// core busy, since a chunk takes 140 µs at gigabit.)
 fn wait_until(deadline: Instant) {
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return;
-        }
-        if left > Duration::from_micros(300) {
-            std::thread::sleep(left - Duration::from_micros(200));
-        } else {
-            std::hint::spin_loop();
-        }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        std::thread::sleep(left);
     }
 }
