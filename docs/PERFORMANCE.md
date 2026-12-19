@@ -76,6 +76,23 @@ We then tried six other eight-second excerpts from three of the
 recordings at the same settings. All six gained after x264, averaging
 0.38 VMAF points. Total picture bytes fell 4.0 %.
 
+### CPU with OBS rendering the game
+
+We also played two of the recordings through two local instances
+of OBS 33.0.3. We ran three pairs per game, 20 seconds each, alternating
+the order over the same simulated gigabit link. Both versions showed
+every measured picture with continuous sound.
+
+| Recording | Combined CPU time per frame | Change |
+|---|---:|---:|
+| SuperTuxKart, 1440p60 | 15.44 → 10.94 ms | −29 % |
+| CS:GO, 1080p60 | 11.52 → 9.18 ms | −20 % |
+
+These are medians of the two OBS processes' total CPU time per
+rendered frame. They include uploading the recording, rendering
+and playing it. Several cores can work at once, so these numbers
+do not measure the delay between the two PCs.
+
 ### Starting and staying in sync
 
 Two OBS instances on this Mac sent and played a picture with a
