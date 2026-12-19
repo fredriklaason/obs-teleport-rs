@@ -23,7 +23,7 @@ mod status;
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
 use crate::{ADVANCED, bridge};
-use engine::audio_timeline::{AudioClock, LEAD_CUSHION_NS, LEAD_MARGIN_NS, Mixed};
+use engine::audio_timeline::{AudioClock, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
 const STREAM: &CStr = c"stream";
@@ -255,31 +255,36 @@ fn hold(settings: DataRef<'_>) -> Duration {
     }
 }
 
-/// A picture owns its published delay until it changes sender or is
-/// destroyed. A reconnect keeps it available while the new path settles.
-fn followed_delay(track: &Sink) -> Option<u64> {
+/// A track follows the first matching picture with a published delay.
+/// During settle it can already contribute sound to a video-only source.
+/// Select both in the same pass, so a track never adjusts one picture
+/// while following another when two sources show the same sender.
+fn follow_picture(track: &Sink) -> (Basis, Option<(Arc<Sink>, obs::SourceHandle)>) {
     let sinks = lock(&SINKS);
     let key = lock(&track.published);
+    let mut selected = None;
+    let mut delay = None;
     for picture in sinks.iter().filter(|s| s.video) {
         let other = lock(&picture.published);
-        if key.0 == other.0 && other.1.is_some() {
-            return other.1;
+        if key.0 == other.0 {
+            selected.get_or_insert(picture);
+            if other.1.is_some() {
+                selected = Some(picture);
+                delay = other.1;
+                break;
+            }
         }
     }
     // A track already playing should release a deleted picture's delay.
     // A fresh track still waits for the picture to settle.
-    track.delay().map(|_| 0)
-}
-
-/// The picture source an audio track follows, while it plays no sound of
-/// its own: the track's sound must meet its delay.
-fn silent_picture(track: &Sink) -> Option<Arc<Sink>> {
-    let sinks = lock(&SINKS);
-    let key = lock(&track.published).0.clone();
-    sinks
-        .iter()
-        .find(|s| s.video && s.silent.load(Ordering::Relaxed) && lock(&s.published).0 == key)
-        .cloned()
+    let basis = Basis::Follow(delay.or_else(|| track.delay().map(|_| 0)));
+    // Hold an OBS source reference when contributing sound. OBS can
+    // remove the picture while this thread publishes its delay and reads
+    // its name. An Arc alone keeps only the Rust sink alive.
+    let silent = selected
+        .filter(|s| s.silent.load(Ordering::Relaxed))
+        .and_then(|s| Some((s.clone(), s.source.get_ref()?)));
+    (basis, silent)
 }
 
 /// Where the pacer hands frames: this OBS source.
@@ -470,15 +475,18 @@ impl Sink {
         }
     }
 
-    fn basis(&self) -> Basis {
-        // A sender without video has no picture to wait for or follow.
+    fn picture_basis(&self) -> Basis {
         if self.immediate.load(Ordering::Relaxed) || !self.sends_video.load(Ordering::Relaxed) {
             Basis::Immediate
-        } else if self.video {
-            Basis::Picture
         } else {
-            Basis::Follow(followed_delay(self))
+            Basis::Picture
         }
+    }
+
+    fn video_delay(&self, now: u64, timestamp_ns: u64) -> Option<u64> {
+        self.timed(|timing| {
+            timing.video(now, timestamp_ns, self.picture_basis(), render_interval())
+        })
     }
 
     /// This connection's delay, once picked.
@@ -497,13 +505,12 @@ impl Sink {
     /// and, for a picture source, shares it with the sender's audio-track
     /// sources, which follow it (an audio track's delay changes when its
     /// picture source picks again).
-    fn timed(&self, step: impl FnOnce(&mut Timing, Basis, u64) -> Option<u64>) -> Option<u64> {
-        let basis = self.basis();
+    fn timed(&self, step: impl FnOnce(&mut Timing) -> Option<u64>) -> Option<u64> {
         let (changed, picked, delay, base, picked_from, raises, lowers, for_sound) = {
             let mut timing = lock(&self.timing);
             let before = timing.delay();
             let moves = (timing.raises(), timing.lowers(), timing.sound_raises());
-            let delay = step(&mut timing, basis, render_interval());
+            let delay = step(&mut timing);
             (
                 delay.is_some() && delay != before,
                 before.is_none(),
@@ -570,18 +577,6 @@ impl Sink {
     }
 }
 
-/// Minimum audio delay implied by persistent sender OBS audio buffering,
-/// accounting for this OBS's own mixer lag. Zero when sender OBS is unbuffered.
-fn sender_audio_floor(timing: AudioTiming, receiver_lag_ns: u64) -> u64 {
-    if timing.buffering_us < 20_000 {
-        return 0;
-    }
-    let hold_ns = u64::from(timing.hold_us) * 1_000;
-    hold_ns
-        .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
-        .saturating_sub(receiver_lag_ns)
-}
-
 impl FrameSink for Sink {
     fn video_playout_delay_ns(&self) -> u64 {
         self.delay().unwrap_or(0)
@@ -598,9 +593,7 @@ impl FrameSink for Sink {
             return;
         };
         let now = obs::os_gettime_ns();
-        let Some(delay) =
-            self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
-        else {
+        let Some(delay) = self.video_delay(now, timestamp_ns) else {
             return;
         };
         if delay == 0 {
@@ -624,9 +617,7 @@ impl FrameSink for Sink {
             return;
         };
         let now = obs::os_gettime_ns();
-        let Some(delay) =
-            self.timed(|timing, basis, interval| timing.video(now, timestamp_ns, basis, interval))
-        else {
+        let Some(delay) = self.video_delay(now, timestamp_ns) else {
             return;
         };
         if delay == 0 {
@@ -651,17 +642,16 @@ impl FrameSink for Sink {
         // the picture waits for it. An audio track's sound counts toward
         // the delay of the picture source it follows, when that plays none.
         let covered = sender_audio.is_some_and(|t| t.buffering_us < 20_000);
-        let picture = match (covered, self.video) {
-            (true, false) => silent_picture(self),
-            _ => None,
+        let (basis, followed) = if self.video || !self.sends_video.load(Ordering::Relaxed) {
+            (self.picture_basis(), None)
+        } else {
+            follow_picture(self)
         };
+        let picture = followed.as_ref().map_or(self, |(sink, _)| sink);
         if covered {
-            let timing = picture.as_ref().map_or(&self.timing, |p| &p.timing);
-            lock(timing).audio_arrived(now, audio.timestamp_ns, clock.lag);
+            lock(&picture.timing).audio_arrived(now, audio.timestamp_ns, clock.lag);
         }
-        if let Some(delay) =
-            self.timed(|timing, basis, interval| timing.audio(now, basis, interval))
-        {
+        if let Some(delay) = self.timed(|timing| timing.audio(now, basis, render_interval())) {
             let sender_hold_ns = sender_audio.map_or(0, |t| u64::from(t.hold_us) * 1_000);
             let adaptive = bridge::output_audio(
                 self.source,
@@ -671,27 +661,28 @@ impl FrameSink for Sink {
                 delay,
                 sender_hold_ns,
             );
+            if !picture.video {
+                return;
+            }
             // Only move video (and synced local mic/camera) when the sender
             // confirms persistent OBS audio buffering — never on transient or
-            // recurring link/CPU stalls.
+            // recurring link/CPU stalls. A separate track follows the
+            // picture, so its timing cannot move the delay on its own.
             let confirmed_needed = match sender_audio {
-                Some(t) if t.buffering_us >= 20_000 => {
-                    adaptive.unwrap_or(0).max(sender_audio_floor(t, clock.lag))
-                }
+                Some(t) if t.buffering_us >= 20_000 => adaptive
+                    .unwrap_or(0)
+                    .max(pacer::buffered_audio_floor(sender_hold_ns, clock.lag)),
                 _ => 0,
             };
-            self.timed(|timing, basis, _| timing.sync_audio(now, basis, confirmed_needed));
-            // Sound that keeps arriving too late for the delay raises it.
-            if covered {
-                let lead = |timing: &mut Timing, basis, _| {
+            picture.timed(|timing| {
+                let basis = picture.picture_basis();
+                timing.sync_audio(now, basis, confirmed_needed);
+                // Sound that keeps arriving too late for the delay raises it.
+                if covered {
                     timing.audio_lead(now, basis, adaptive);
-                    timing.delay()
-                };
-                match &picture {
-                    Some(picture) => picture.timed(lead),
-                    None => self.timed(lead),
-                };
-            }
+                }
+                timing.delay()
+            });
         }
     }
 
@@ -699,15 +690,14 @@ impl FrameSink for Sink {
         *lock(&self.sender_audio) = Some(sender_audio);
         // Seed the initial settle floor before audio starts flowing; once
         // settled, `audio()` drives `sync_audio` with both `adaptive_delay`
-        // and `sender_audio_floor` so periodic telemetry never undercuts an
+        // and `buffered_audio_floor` so periodic telemetry never undercuts an
         // active adaptive lead.
-        if self.delay().is_none() {
+        if self.video && sender_audio.buffering_us >= 20_000 && self.delay().is_none() {
             let now = obs::os_gettime_ns();
             let clock = self.mixer.clock(now);
-            let needed = sender_audio_floor(sender_audio, clock.lag);
-            if needed > 0 {
-                self.timed(|timing, basis, _| timing.sync_audio(now, basis, needed));
-            }
+            let hold = u64::from(sender_audio.hold_us) * 1_000;
+            let needed = pacer::buffered_audio_floor(hold, clock.lag);
+            self.timed(|timing| timing.sync_audio(now, self.picture_basis(), needed));
         }
     }
 

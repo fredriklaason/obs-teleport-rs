@@ -192,11 +192,24 @@ pub fn pick_delay(late_max: u64, interval: u64) -> u64 {
 /// [`AUDIO_JITTER_NS`] over the fastest, whichever is later. In whole
 /// steps, as the picture's.
 pub fn pick_audio_delay(fastest: u64, latest: u64) -> u64 {
-    let need = latest
+    let need = audio_needed(fastest, latest).min(MAX_DELAY_NS);
+    need.div_ceil(STEP_NS) * STEP_NS
+}
+
+fn audio_needed(fastest: u64, latest: u64) -> u64 {
+    latest
         .max(fastest.saturating_add(AUDIO_JITTER_NS))
         .saturating_add(LEAD_MARGIN_NS + LEAD_CUSHION_NS)
-        .min(MAX_DELAY_NS);
-    need.div_ceil(STEP_NS) * STEP_NS
+}
+
+/// Minimum delay when the sending OBS confirms extra audio buffering.
+/// The sender reports its shortest capture-to-send time. Leave the same
+/// room for later callbacks as at normal startup. Otherwise the sound
+/// keeps raising the delay, releasing its lead as the picture catches
+/// up, then needing it again when the picture drops back to the minimum.
+/// The receiver's own mixer lag already gives packets time to arrive.
+pub fn buffered_audio_floor(hold: u64, mixer_lag: u64) -> u64 {
+    audio_needed(hold, hold).saturating_sub(mixer_lag)
 }
 
 /// The render tick to show a frame due at `due`: the one after `previous`
@@ -546,6 +559,13 @@ impl Timing {
                 && (wanted == base || wanted.saturating_add(AV_SYNC_HYSTERESIS_NS) <= current);
             if lower {
                 match &mut self.av_down {
+                    // A sender can drain several held packets at once.
+                    // Once the hold clears, time the return to base from
+                    // there. Otherwise the first draining packet alone can
+                    // set an intermediate delay for another four seconds.
+                    Some((_, high)) if wanted == base && *high > base => {
+                        self.av_down = Some((now, base));
+                    }
                     Some((since, max_target)) => {
                         *max_target = (*max_target).max(wanted);
                         if now.saturating_sub(*since) >= AV_SYNC_DOWN_NS {
@@ -1574,7 +1594,11 @@ mod tests {
         }
         assert_eq!(timing.delay(), Some(MAX_AV_SYNC_DELAY_NS));
 
-        // Once buffering clears for >= 4 s, video steps back down to base.
+        // A short burst draining the queued sound reports shrinking holds
+        // before clearing them. It must not pin the picture to the first
+        // of those holds after four clear seconds.
+        timing.sync_audio(now + MS, Basis::Picture, 105 * MS);
+        timing.sync_audio(now + 2 * MS, Basis::Picture, 85 * MS);
         let start_down = now + 20 * MS;
         for step in 0..150u64 {
             now = start_down + step * 20 * MS;
@@ -1597,6 +1621,49 @@ mod tests {
             imm.sync_audio(t0 + 5_000 * MS, Basis::Immediate, 150 * MS),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_buffered_sender_with_regular_callback_jitter_keeps_one_picture_delay() {
+        use crate::audio_timeline::{AudioClock, Mixed, Playout};
+
+        // A 48 kHz, 1024-sample OBS packet with one extra window
+        // buffered leaves the sender at least 43 ms after capture.
+        // The mixer thread wakes every 10 ms, so some take 52 ms.
+        let hold = 43 * MS;
+        let window = 1_024_000_000_000 / 48_000;
+        let start = 10_000 * MS;
+        let mut picture = Timing::default();
+        let floor = buffered_audio_floor(hold, 0);
+        picture.sync_audio(start, Basis::Picture, floor);
+        for i in 0..70 {
+            let cap = start + i * T;
+            picture.video(cap + 16 * MS, cap, Basis::Picture, T);
+        }
+        let picked = picture.delay().expect("settled");
+        let mut sound = Playout::default();
+        for i in 0..1000 {
+            let cap = start + 2_000 * MS + i * window;
+            let now = (cap + hold).div_ceil(10 * MS) * 10 * MS;
+            let clock = AudioClock {
+                now,
+                mixed: Some(Mixed {
+                    until: now / window * window,
+                    window,
+                }),
+                lag: 0,
+            };
+            let delay = picture.delay().unwrap();
+            let packet = sound.schedule_with_sender_hold(cap, 1024, 48_000, delay, clock, hold);
+            assert!(packet.is_some(), "skipped packet {i}");
+            let needed = floor.max(sound.adaptive_delay().unwrap_or(0));
+            picture.sync_audio(now, Basis::Picture, needed);
+            assert_eq!(picture.delay(), Some(picked), "moved at packet {i}");
+        }
+        assert!(sound.adaptive_delay().is_none());
+        assert!((hold + 10 * MS..=60 * MS).contains(&picked));
+        assert_eq!(buffered_audio_floor(hold, window), floor - window);
+        assert_eq!(buffered_audio_floor(hold, 3 * window), 0);
     }
 
     #[test]

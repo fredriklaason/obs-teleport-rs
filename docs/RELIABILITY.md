@@ -98,9 +98,11 @@ as `--multitrack` and `--camera-chaos`. Run the usual `smoke --release`
 separately for the full existing smoke suite.
 
 * Four independent stereo signals pass through raw OBS mixer callbacks.
-  One track buffers and stalls while another is recreated. The final ten
-  seconds must have continuous, correctly routed markers with at most
-  5 ms skew and no OBS-wide buffering increase.
+  One track buffers and stalls while another is recreated. Holding all
+  four tracks back by 100 ms must raise the delay on the video-only
+  source. The picture must return to its original delay when the sound
+  catches up. The final ten seconds must have continuous, correctly routed
+  markers with at most 5 ms skew and no OBS-wide buffering increase.
 * A synthetic camera passes through the plugin's Render Delay filter.
   Rendered output must keep changing through clock jumps, repeats and
   resets. Gaps over 100 ms fail outside the intentional 200 ms pause,

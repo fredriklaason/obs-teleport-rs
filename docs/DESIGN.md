@@ -846,9 +846,10 @@ their true colour on the receiver.
   misses its playback time.
   - **Proactive sender telemetry (`AudioTiming`).** The sender tracks the
     minimum capture-to-send hold (`now - timestamp`) and extra OBS buffering
-    (`now - (timestamp + duration)`) over a 100 ms wall-clock window
-    (`AudioLagTracker`), ignoring single stalls and periodic flushes while
-    detecting a genuine OBS buffering ratchet within ~100 ms. To receivers
+    (`now - (timestamp + duration)`) over a 150 ms window, keeping at
+    least three buckets and requiring 75 ms of observations
+    (`AudioLagTracker`). A single stall or a periodic flush need not
+    mean that OBS buffered more sound. To receivers
     advertising `Codec::AudioTiming` (id 9), the sender pushes `AudioTiming`
     on connect, immediately on change (≥5 ms), and every second alongside
     `SenderStats`. When `hold_ns + PLACE_AHEAD_NS` exceeds the receiver's
@@ -868,7 +869,14 @@ their true colour on the receiver.
     raises the picture delay (and therefore synced local devices and audio-only
     track followers) in 5 ms steps up to `MAX_AV_SYNC_DELAY_NS` (250 ms) so
     picture and sound return to lip-sync without triggering OBS-wide audio
-    buffering on the receiver. Intermittent or recurring stalls without
+    buffering on the receiver. The reported hold is the **minimum**
+    across callbacks. As at normal startup, allow 10 ms for later
+    callbacks and 5 ms to reach the mixer, less the receiver's own
+    mixer lag. Without that room the picture can catch up with the
+    sound, drop back to the minimum and have to catch up again. If a
+    picture plays no track itself, a separate Audio Track source feeds
+    its buffering changes back to the picture it follows.
+    Intermittent or recurring stalls without
     confirmed sender OBS buffering leave video and synced local devices
     untouched while `Playout` still keeps audio audible. When confirmed sender
     buffering clears for 4 s, the picture delay steps back down to the
