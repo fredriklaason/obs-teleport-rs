@@ -211,6 +211,8 @@ pub enum Status {
         sender: String,
         /// The video codec the sender sends.
         codec: Codec,
+        /// First valid clock round trip, before media starts arriving.
+        first_rtt_ns: Option<u64>,
         encrypted: bool,
         /// The sender predates audio-only connections and sends video this
         /// receiver drops: update it to save the bandwidth.
@@ -1524,8 +1526,10 @@ fn stream(
         sender.name,
         describe_link(route.link)
     );
+    let first_rtt_ns = lock(&shared.clock_path).rtt_ns();
     report(Status::Connected {
         addr,
+        first_rtt_ns,
         link: route.link,
         blocked_cable: route.blocked_cable,
         sender: sender.name.clone(),

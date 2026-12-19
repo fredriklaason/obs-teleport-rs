@@ -39,6 +39,7 @@ pub(super) fn describe(
             sends_video,
             failed_over,
             moved_from,
+            ..
         }) => {
             table.row("Receiving", &[sender, &addr.to_string()]);
             let security = if *encrypted {
@@ -279,6 +280,7 @@ mod tests {
             blocked_cable,
             sender: "Studio".into(),
             codec: Codec::Jpeg,
+            first_rtt_ns: Some(550_000),
             encrypted: true,
             unwanted_video: false,
             sends_video: true,

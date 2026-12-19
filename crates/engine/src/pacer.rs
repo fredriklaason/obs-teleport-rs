@@ -35,17 +35,23 @@ use proto::{ColorInfo, Transfer};
 
 use crate::audio_timeline::{LEAD_CUSHION_NS, LEAD_MARGIN_NS};
 
-/// How long a connection streams before its delay is picked: the clock
-/// estimate settles and a hardware decoder catches up within it.
+/// Normal startup gives the clock estimate and hardware decoder time to
+/// settle before measuring half a second of picture and sound together.
 pub const SETTLE_NS: u64 = 1_000_000_000;
 /// Frames arriving from this long into a connection count toward its delay.
 const SAMPLE_FROM_NS: u64 = 500_000_000;
 /// Frames needed before a delay is picked from them.
 const MIN_SAMPLES: u32 = 10;
-/// In a connection that took over from another ([`Timing::took_over`]),
-/// frames from this long in count toward its delay: its first frame or
-/// two come late while the connection starts, as on any connection.
-const TOOK_OVER_SAMPLE_FROM_NS: u64 = 100_000_000;
+/// A warm clock and a decoder without inter-frame dependencies can skip
+/// most of the wait. Leave out the first few frames on any new connection.
+const EARLY_SAMPLE_NS: u64 = 100_000_000;
+/// Keep the same half-second sample even on a shorter startup.
+const SAMPLE_NS: u64 = SETTLE_NS - SAMPLE_FROM_NS;
+/// Allow the queue to drain before measuring again after a startup burst.
+const DRAIN_NS: u64 = 425_000_000;
+/// Variations of a frame or two are ordinary jitter. A larger stall can
+/// otherwise add hundreds of milliseconds for the whole connection.
+const BURST_NS: u64 = 32_000_000;
 /// Past this, a delay is picked from the frames there are, and an audio
 /// track with no picture source to follow plays at capture time.
 const GIVE_UP_NS: u64 = 3_000_000_000;
@@ -255,6 +261,26 @@ pub enum Basis {
     Follow(Option<u64>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Startup {
+    #[default]
+    Normal,
+    Quick,
+    Takeover,
+    Retry(u64),
+}
+
+impl Startup {
+    /// Offset from the first packet. A retry never moves the give-up time.
+    fn sample_from(self) -> u64 {
+        match self {
+            Self::Normal => SAMPLE_FROM_NS,
+            Self::Quick | Self::Takeover => EARLY_SAMPLE_NS,
+            Self::Retry(from) => from,
+        }
+    }
+}
+
 /// One connection's delay: unknown while the connection settles, then
 /// covers how late both its frames and its sound arrived (`base_delay`),
 /// follows a lasting change in how late they arrive, and, if sender audio
@@ -306,9 +332,7 @@ pub struct Timing {
     av_up: Option<(u64, u64)>,
     /// Pending downward A/V sync step: `(since_ns, max_target_ns)`.
     av_down: Option<(u64, u64)>,
-    /// The connection took over from another to the same sender: see
-    /// [`Timing::took_over`].
-    settled: bool,
+    startup: Startup,
 }
 
 /// Watches how late frames arrive once the delay is known, over spans of
@@ -493,16 +517,26 @@ impl Timing {
         *self = Timing::default();
     }
 
+    /// On JPEG there is no hardware decoder to catch up. If the first
+    /// round trip bounds the clock error to one millisecond (half the
+    /// round trip), start sampling after just the initial frames.
+    pub fn reset_jpeg(&mut self, first_rtt_ns: Option<u64>) {
+        self.reset();
+        if first_rtt_ns.is_some_and(|rtt| rtt <= 2_000_000) {
+            self.startup = Startup::Quick;
+        }
+    }
+
     /// A new connection that took over from another to the same sender
     /// when that one's path went quiet (docs/DESIGN.md §5): forget the old
     /// one's delay, and pick the new one from `MIN_SAMPLES` frames from
-    /// `TOOK_OVER_SAMPLE_FROM_NS` in, without waiting for [`SETTLE_NS`].
+    /// `EARLY_SAMPLE_NS` in, without waiting for [`SETTLE_NS`].
     /// The receiver kept its clock estimate of the sender across the move,
     /// so there is little to settle, and the picture is frozen until the
     /// delay is picked.
     pub fn took_over(&mut self) {
         *self = Timing {
-            settled: true,
+            startup: Startup::Takeover,
             ..Timing::default()
         };
     }
@@ -597,11 +631,7 @@ impl Timing {
         match (self.delay, self.base_delay) {
             (None, _) => {
                 let start = *self.start.get_or_insert(now);
-                let from = if self.settled {
-                    TOOK_OVER_SAMPLE_FROM_NS
-                } else {
-                    SAMPLE_FROM_NS
-                };
+                let from = self.startup.sample_from();
                 if now.saturating_sub(start) >= from {
                     if late > self.late_max {
                         self.late_second = self.late_max;
@@ -647,11 +677,7 @@ impl Timing {
             return;
         }
         let start = *self.start.get_or_insert(now);
-        let from = if self.settled {
-            TOOK_OVER_SAMPLE_FROM_NS
-        } else {
-            SAMPLE_FROM_NS
-        };
+        let from = self.startup.sample_from();
         if now.saturating_sub(start) < from {
             return;
         }
@@ -782,6 +808,20 @@ impl Timing {
         self.decide(now, basis, interval)
     }
 
+    // One late frame or packet already falls out of the estimate. Look
+    // for several, relative to this connection's own fastest arrival.
+    fn startup_burst(&self) -> bool {
+        (self.late_second > BURST_NS
+            && self
+                .lates
+                .iter()
+                .any(|&late| self.late_second.saturating_sub(late) > BURST_NS))
+            || (self.audio_samples >= MIN_AUDIO_SAMPLES
+                && self
+                    .audio_min
+                    .is_some_and(|min| self.audio_second.saturating_sub(min) > BURST_NS))
+    }
+
     fn decide(&mut self, now: u64, basis: Basis, interval: u64) -> Option<u64> {
         // A track follows the picture's delay even after taking one: the
         // picture source picks again when it reconnects or "Show frames as
@@ -793,15 +833,31 @@ impl Timing {
             return self.delay;
         }
         let elapsed = now.saturating_sub(self.start.unwrap_or(now));
+        // Retry at most once. Keep the sender's reported hold, and leave
+        // failover and immediate playback on their short paths.
+        if basis == Basis::Picture
+            && matches!(self.startup, Startup::Normal | Startup::Quick)
+            && elapsed < GIVE_UP_NS - DRAIN_NS - SAMPLE_NS
+            && self.startup_burst()
+        {
+            *self = Self {
+                start: self.start,
+                startup: Startup::Retry(elapsed + DRAIN_NS),
+                settle_audio_floor: self.settle_audio_floor,
+                ..Self::default()
+            };
+            return None;
+        }
+        let takeover = self.startup == Startup::Takeover;
         let picked = match basis {
             Basis::Immediate => Some(0),
-            Basis::Picture if self.settled && self.samples >= MIN_SAMPLES => {
+            Basis::Picture if takeover && self.samples >= MIN_SAMPLES => {
                 Some(pick_delay(self.settle_late(), interval))
             }
             // The picture source's delay so far; it picks again on its own
             // move, and the track follows.
-            Basis::Follow(Some(delay)) if self.settled => Some(delay),
-            _ if elapsed < SETTLE_NS => None,
+            Basis::Follow(Some(delay)) if takeover => Some(delay),
+            _ if elapsed < self.startup.sample_from() + SAMPLE_NS => None,
             Basis::Picture if self.samples >= MIN_SAMPLES => {
                 Some(pick_delay(self.settle_late(), interval))
             }
@@ -1253,7 +1309,7 @@ mod tests {
         );
         let mut now = start + T;
         assert_eq!(timing.video(now, now - 40 * MS, Basis::Picture, T), None);
-        now = start + TOOK_OVER_SAMPLE_FROM_NS;
+        now = start + EARLY_SAMPLE_NS;
         let mut picked = None;
         for i in 0..MIN_SAMPLES {
             // One frame held up once does not set the delay.
@@ -1279,6 +1335,97 @@ mod tests {
         );
         track.took_over();
         assert_eq!(track.audio(0, Basis::Follow(None), T), None);
+    }
+
+    #[test]
+    fn fast_jpeg_still_samples_half_a_second_and_only_uses_a_precise_clock() {
+        let start = 10_000 * MS;
+        let mut timing = Timing::default();
+        for (rtt, wait) in [
+            (Some(2 * MS), 600 * MS),
+            (Some(2 * MS + 1), SETTLE_NS),
+            (Some(MS), 600 * MS),
+            (None, SETTLE_NS),
+        ] {
+            timing.reset_jpeg(rtt);
+            timing.video(start, start - 95 * MS, Basis::Picture, T);
+            for i in 1..=60 {
+                let now = start + i * T;
+                // Both paths must leave the late first frames out.
+                let lag = if i < 5 { 95 * MS } else { 15 * MS };
+                let picked = timing.video(now, now - lag, Basis::Picture, T);
+                if now < start + wait {
+                    assert_eq!(picked, None);
+                } else {
+                    assert_eq!(picked, Some(pick_delay(15 * MS, T)));
+                    break;
+                }
+            }
+            assert!(timing.delay().is_some());
+        }
+    }
+
+    #[test]
+    fn one_burst_at_startup_does_not_set_the_delay_for_the_whole_connection() {
+        // A queue stops draining for 150 ms in the middle of settling.
+        // On some paths the stall only delays sound. In either case
+        // settle from fresh samples of both streams once it clears.
+        for (video, audio) in [(true, true), (true, false), (false, true)] {
+            let start = 10_000 * MS;
+            let mut timing = Timing::default();
+            let mut arrivals = Vec::new();
+            for (step, lag, blocked, picture) in
+                [(T, 6 * MS, video, true), (21 * MS, 22 * MS, audio, false)]
+            {
+                for i in 0..110 {
+                    let at = i * step;
+                    let arrived = if blocked && (600 * MS..750 * MS).contains(&at) {
+                        750 * MS
+                    } else {
+                        at
+                    };
+                    arrivals.push((start + arrived, start + at - lag, picture));
+                }
+            }
+            arrivals.sort_unstable();
+            for (now, capture, picture) in arrivals {
+                if picture {
+                    timing.video(now, capture, Basis::Picture, T);
+                } else {
+                    timing.audio_arrived(now, capture, 0);
+                    timing.audio(now, Basis::Picture, T);
+                }
+                if let Some(delay) = timing.delay() {
+                    assert!(now <= start + 1_850 * MS);
+                    assert_eq!(delay, pick_audio_delay(22 * MS, 22 * MS));
+                    break;
+                }
+            }
+            assert_eq!(timing.picked_from(), Some((pick_delay(6 * MS, T), 37 * MS)));
+        }
+    }
+
+    #[test]
+    fn repeated_startup_bursts_still_pick_a_delay_and_keep_the_senders_buffering() {
+        let start = 10_000 * MS;
+        let mut timing = Timing::default();
+        for i in 0..=120 {
+            let at = i * T;
+            // Each half second contains a real 70 ms interruption.
+            let release = at / (500 * MS) * (500 * MS) + 70 * MS;
+            let now = start + at.max(release);
+            timing.video(now, start + at - 6 * MS, Basis::Picture, T);
+            if i == 30 {
+                timing.sync_audio(now, Basis::Picture, 165 * MS);
+            }
+            if timing.delay().is_some() {
+                assert!(at < 2_000 * MS);
+                break;
+            }
+        }
+        let base = timing.base_delay().unwrap();
+        assert!((50 * MS..165 * MS).contains(&base));
+        assert_eq!(timing.delay(), Some(165 * MS));
     }
 
     #[test]
