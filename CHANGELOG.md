@@ -13,6 +13,8 @@ the commit message. -->
   0.4 seconds sooner.
 - Sound gets through sooner during busy scenes. Separate audio tracks
   stay closer to the picture when OBS buffers sound on the sender.
+- Switching back to a better network connection frees the queued video
+  as it plays, saving about 45 MiB in our 1440p60 test.
 
 ## 1.9.0 (2026-12-16)
 

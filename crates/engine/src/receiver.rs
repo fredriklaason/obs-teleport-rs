@@ -1506,9 +1506,18 @@ fn stream(
         shared.set_stream_info(info);
     }
     record_first_exchange(shared, first);
-    if route.moved_from.is_some() {
-        reader = Box::new(Resume::new(shared.clone(), replay, reader));
-    }
+    let mut messages = Messages {
+        reader: &mut reader,
+        resume: route.moved_from.is_some().then(|| Resume {
+            kept: replay.into_iter(),
+            codec: lock(&shared.stream).codec,
+            video: shared.config.video,
+            shown_ns: &shared.shown_ns,
+            heard_ns: &shared.heard_ns,
+            keyframe_seen: false,
+            caught_up: false,
+        }),
+    };
     let subscribed = sender.codecs.contains(&Codec::Subscribe);
     let reports = sender.codecs.contains(&Codec::Reports);
     let early_report = reports
@@ -1631,7 +1640,7 @@ fn stream(
         }
         Err(_) => None,
     };
-    let result = read_media(shared, &mut reader, generation, decoders, &liveness);
+    let result = read_media(shared, &mut messages, generation, decoders, &liveness);
     session_done.store(true, Ordering::Release);
     hang_up(&socket);
     let _ = pinger.join();
@@ -2379,58 +2388,66 @@ fn read_standby(
     }
 }
 
-/// The stream of a session that moved to a better path: what the standby
-/// path kept, then the rest as it arrives, without what the session before
-/// handed the sink already, so the decoders spend no time on it. Video at or
-/// before the last frame shown is left out (JPEG) or decoded and not shown
-/// (H.264/HEVC from the first keyframe on, and JPEG in tiles, as later frames
-/// need it); so is
-/// audio at or before the last packet played. Once a newer frame passes,
-/// the rest is read as it comes.
-struct Resume<R> {
-    inner: R,
-    shared: Arc<Shared>,
+/// A better path has already read and validated some messages. Move them
+/// straight into the normal media loop. Serializing the whole history into
+/// a chained reader would keep its allocation for the rest of the session.
+struct Messages<'a> {
+    reader: &'a mut dyn Read,
+    resume: Option<Resume<'a>>,
+}
+
+impl Messages<'_> {
+    fn next(&mut self, alloc: &mut impl FnMut(usize) -> Vec<u8>) -> io::Result<Option<Message>> {
+        while let Some(resume) = &mut self.resume {
+            let message = match resume.kept.next() {
+                Some(message) => message,
+                None if resume.caught_up => {
+                    self.resume = None;
+                    break;
+                }
+                None => match proto::read_message_with(self.reader, alloc).map_err(read_error)? {
+                    Some(message) => message,
+                    None => return Ok(None),
+                },
+            };
+            // Catch-up can finish before the standby queue runs out.
+            if resume.caught_up {
+                return Ok(Some(message));
+            }
+            if let Some(message) = resume.filter(message) {
+                return Ok(Some(message));
+            }
+        }
+        proto::read_message_with(self.reader, alloc).map_err(read_error)
+    }
+}
+
+/// Skip sound and independent pictures already played. Keep the references
+/// a later frame needs, including tiled JPEG and interframe video from the
+/// first keyframe. Filtering may have to continue into the live stream.
+struct Resume<'a> {
+    kept: std::vec::IntoIter<Message>,
     codec: Codec,
-    /// One message, re-encoded, being read out.
-    pending: io::Cursor<Vec<u8>>,
+    video: bool,
+    shown_ns: &'a AtomicU64,
+    heard_ns: &'a AtomicU64,
     keyframe_seen: bool,
     caught_up: bool,
 }
 
-impl<R: Read> Resume<R> {
-    fn new(
-        shared: Arc<Shared>,
-        kept: Vec<Message>,
-        inner: R,
-    ) -> Resume<io::Chain<io::Cursor<Vec<u8>>, R>> {
-        let codec = lock(&shared.stream).codec;
-        let mut bytes = Vec::new();
-        for message in &kept {
-            let _ = proto::encode(message, &mut bytes);
-        }
-        Resume {
-            inner: io::Cursor::new(bytes).chain(inner),
-            shared,
-            codec,
-            pending: io::Cursor::new(Vec::new()),
-            keyframe_seen: false,
-            caught_up: false,
-        }
-    }
-
+impl Resume<'_> {
     /// The message as the session should read it, or `None` to leave it
     /// out.
-    fn resume(&mut self, mut message: Message) -> Option<Message> {
-        let shown = self.shared.shown_ns.load(Ordering::Relaxed);
-        let heard = self.shared.heard_ns.load(Ordering::Relaxed);
-        let video = self.shared.config.video;
+    fn filter(&mut self, mut message: Message) -> Option<Message> {
+        let shown = self.shown_ns.load(Ordering::Relaxed);
+        let heard = self.heard_ns.load(Ordering::Relaxed);
         match &mut message {
             Message::StreamInfo(info) => self.codec = info.codec,
             Message::Audio(a) => {
                 if at_or_before(a.timestamp_ns, heard) {
                     return None;
                 }
-                self.caught_up |= !video;
+                self.caught_up |= !self.video;
             }
             Message::Video(v) if matches!(self.codec, Codec::H264 | Codec::Hevc) => {
                 self.keyframe_seen |= v.keyframe;
@@ -2460,29 +2477,6 @@ impl<R: Read> Resume<R> {
             _ => {}
         }
         Some(message)
-    }
-}
-
-impl<R: Read> Read for Resume<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let n = self.pending.read(buf)?;
-            if n > 0 || buf.is_empty() {
-                return Ok(n);
-            }
-            if self.caught_up {
-                return self.inner.read(buf);
-            }
-            let Some(message) = proto::read_message(&mut self.inner).map_err(read_error)? else {
-                return Ok(0);
-            };
-            if let Some(message) = self.resume(message) {
-                let mut bytes = Vec::new();
-                proto::encode(&message, &mut bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-                self.pending = io::Cursor::new(bytes);
-            }
-        }
     }
 }
 
@@ -2752,7 +2746,7 @@ fn add_exchange(shared: &Shared, exchange: Exchange) {
 
 fn read_media(
     shared: &Arc<Shared>,
-    stream: &mut dyn Read,
+    stream: &mut Messages<'_>,
     generation: u64,
     decoders: &Decoders,
     liveness: &Liveness,
@@ -2779,7 +2773,7 @@ fn read_media(
 
 fn read_messages(
     shared: &Arc<Shared>,
-    stream: &mut dyn Read,
+    stream: &mut Messages<'_>,
     generation: u64,
     decoders: &Decoders,
     mut parts: Option<&mut Parts>,
@@ -2796,7 +2790,7 @@ fn read_messages(
     }
     let mut alloc = |len: usize| pool.take(len);
     loop {
-        let message = match proto::read_message_with(stream, &mut alloc).map_err(read_error)? {
+        let message = match stream.next(&mut alloc)? {
             Some(message) => message,
             None => return Ok(()),
         };
@@ -3094,6 +3088,124 @@ mod race_tests {
 
     fn link(medium: Medium, mbps: Option<u64>) -> Link {
         Link { medium, mbps }
+    }
+
+    fn moving<'a>(reader: &'a mut dyn Read, codec: Codec, kept: Vec<Message>) -> Messages<'a> {
+        static PLAYED: AtomicU64 = AtomicU64::new(100);
+        Messages {
+            reader,
+            resume: Some(Resume {
+                kept: kept.into_iter(),
+                codec,
+                video: true,
+                shown_ns: &PLAYED,
+                heard_ns: &PLAYED,
+                keyframe_seen: false,
+                caught_up: false,
+            }),
+        }
+    }
+
+    fn strip(timestamp_ns: u64, tiles: bool) -> Message {
+        Message::VideoPart(VideoPart {
+            timestamp_ns,
+            index: 0,
+            last: true,
+            tiles,
+            data: vec![7; 4096],
+        })
+    }
+
+    #[test]
+    fn handover_moves_standby_payloads_once_and_releases_the_queue_before_live_reads() {
+        let first = strip(101, false);
+        let Message::VideoPart(part) = &first else {
+            unreachable!()
+        };
+        let payload = part.data.as_ptr();
+        let mut wire = Vec::new();
+        proto::encode(&strip(103, false), &mut wire).unwrap();
+        let mut reader = wire.as_slice();
+        let mut input = moving(
+            &mut reader,
+            Codec::Jpeg,
+            vec![strip(100, false), first, strip(102, false)],
+        );
+        let mut no_read = |_| panic!("read past queued media");
+        let Some(Message::VideoPart(part)) = input.next(&mut no_read).unwrap() else {
+            panic!()
+        };
+        assert_eq!(part.timestamp_ns, 101);
+        assert_eq!(part.data.as_ptr(), payload);
+        assert_eq!(input.next(&mut no_read).unwrap(), Some(strip(102, false)));
+        let mut alloc = |n| vec![0; n];
+        assert_eq!(input.next(&mut alloc).unwrap(), Some(strip(103, false)));
+        assert!(input.resume.is_none());
+        assert_eq!(input.next(&mut alloc).unwrap(), None);
+    }
+
+    #[test]
+    fn handover_keeps_references_and_filters_live_packets_until_caught_up() {
+        let video = |timestamp_ns, keyframe, catch_up| {
+            Message::Video(Video {
+                timestamp_ns,
+                keyframe,
+                catch_up,
+                data: vec![1; 16],
+                alpha: Vec::new(),
+            })
+        };
+        let sound = |timestamp_ns| {
+            Message::Audio(proto::Audio {
+                timestamp_ns,
+                track: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                frames: 1,
+                data: vec![4; 8],
+            })
+        };
+        let mut wire = Vec::new();
+        for m in [
+            sound(100),
+            video(99, false, false),
+            sound(101),
+            video(102, false, false),
+        ] {
+            proto::encode(&m, &mut wire).unwrap();
+        }
+        let mut reader = wire.as_slice();
+        let mut input = moving(
+            &mut reader,
+            Codec::H264,
+            vec![video(89, false, false), video(90, true, false)],
+        );
+        let mut alloc = |n| vec![0; n];
+        for expected in [
+            video(90, true, true),
+            video(99, false, true),
+            sound(101),
+            video(102, false, false),
+        ] {
+            assert_eq!(input.next(&mut alloc).unwrap(), Some(expected));
+        }
+        assert_eq!(input.next(&mut alloc).unwrap(), None);
+
+        let mut reader = io::empty();
+        let mut tiles = moving(
+            &mut reader,
+            Codec::Jpeg,
+            vec![strip(99, true), sound(100), strip(101, true)],
+        );
+        assert_eq!(tiles.next(&mut alloc).unwrap(), Some(strip(99, true)));
+        assert_eq!(tiles.next(&mut alloc).unwrap(), Some(strip(101, true)));
+        assert_eq!(tiles.next(&mut alloc).unwrap(), None);
+
+        let mut audio = moving(&mut reader, Codec::Jpeg, vec![sound(100), sound(101)]);
+        audio.resume.as_mut().unwrap().video = false;
+        assert_eq!(audio.next(&mut alloc).unwrap(), Some(sound(101)));
+        assert_eq!(audio.next(&mut alloc).unwrap(), None);
+        assert!(audio.resume.is_none());
     }
 
     #[test]
