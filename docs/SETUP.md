@@ -133,9 +133,11 @@ In Paired mode, paste the sender's pairing code. Click OK to connect.
   also shows the timing breakdown, frame counts for this connection and
   playback totals for the life of the source.
 
-**Buffered playback picks a target for each connection.** After about
-a second, the source normally has enough decoded frames to choose a
-delay. It ignores the frame with the longest delay, adds headroom and rounds
+**Buffered playback picks a target for each connection.** The source
+normally takes about 0.6 seconds to choose a delay on a fast local
+JPEG connection and a second otherwise. A burst of late frames or audio
+packets at startup can make it measure again. It ignores the frame with
+the longest delay, adds headroom and rounds
 up to the next millisecond. It also checks how late the sound arrives
 (from a sender of version 1.8.8 or later) and picks a target both can meet,
 so picture and sound stay together from the start. The target stays fixed
@@ -162,10 +164,13 @@ can delay the picture further. Audio tracks from the same sender follow
 the picture's target, including after a reconnect or a change to
 **Show frames immediately**.
 
-If the gaming PC starts buffering more audio than this delay allows,
-the affected audio can briefly drop out and then play later than the
-picture. The receiving PC logs "late audio" with the skipped packet count
-and both delays. The sound returns to the picture delay when it can.
+If OBS on the gaming PC starts buffering more sound, audio can briefly
+drop out or play late. When the extra buffering persists, the receiving
+PC delays the picture to match, even if you receive the sound on separate
+[audio tracks](#separate-audio-on-the-streaming-pc). It returns to the
+normal delay when the buffering clears. Automatic adjustment for this
+stops at 250 ms, so sound can still lag behind the picture beyond that.
+See the [OBS measurements](PERFORMANCE.md#starting-and-staying-in-sync).
 
 "On disconnect" decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
