@@ -1,7 +1,14 @@
 //! Single-pass planar YCbCr (4:2:0, 4:2:2, 4:4:4) compression with
 //! screen-oriented JPEG tables, plus direct raw planar strip decoding.
-//! The public libjpeg interface exposes the tables and accepts raw MCU rows.
-//! See planar.c for the C codec wrappers and their C-only error boundaries.
+//! Libjpeg owns headers, validation and the fallback codec. On supported CPUs
+//! Rust codes baseline scans between the same integer SIMD transforms.
+//! All calls that can longjmp stay inside planar.c.
+
+#[cfg(test)]
+mod comparison;
+mod reader;
+mod transform;
+mod writer;
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr::NonNull;
@@ -9,9 +16,68 @@ use std::ptr::NonNull;
 use super::{Error, MAX_DIMENSION, Subsamp, Yuv};
 use crate::strips;
 
+// JPEG transmits each 8x8 block in zigzag order. The transform kernels
+// take raster order and may require 32-byte alignment.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Block([i16; 64]);
+
+const EMPTY: Block = Block([0; 64]);
+
+/// One DHT, copied by planar.c. Tables always come in the order DC Y,
+/// DC chroma, AC Y, AC chroma.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+struct Huffman {
+    counts: [u8; 16],
+    values: [u8; 256],
+}
+
+impl Huffman {
+    const EMPTY: Self = Self {
+        counts: [0; 16],
+        values: [0; 256],
+    };
+
+    /// Walk canonical codes in increasing order of length, reserving
+    /// the all-ones prefix for JPEG's padding bits.
+    fn codes(&self, mut visit: impl FnMut(usize, usize, u8)) -> Option<()> {
+        let mut values = self.values.iter();
+        let mut code = 0;
+        for (i, &count) in self.counts.iter().enumerate() {
+            let width = i + 1;
+            code *= 2;
+            if code + usize::from(count) >= 1 << width {
+                return None;
+            }
+            for _ in 0..count {
+                visit(code, width, *values.next()?);
+                code += 1;
+            }
+        }
+        (code != 0).then_some(())
+    }
+}
+
 unsafe extern "C" {
     fn teleport_420_new() -> *mut c_void;
     fn teleport_420_free(encoder: *mut c_void);
+    fn teleport_planar_template(
+        encoder: *mut c_void,
+        h_samp: c_int,
+        v_samp: c_int,
+        quality: c_int,
+        output: *mut u8,
+        capacity: usize,
+        steps: *mut [u16; 64],
+        codes: *mut Huffman,
+    ) -> usize;
     fn teleport_planar_encode(
         encoder: *mut c_void,
         width: u32,
@@ -37,6 +103,8 @@ unsafe extern "C" {
         planes: *const *mut u8,
         strides: *const usize,
         rows: *const usize,
+        reader: *mut c_void,
+        read_row: reader::ReadRow,
     ) -> c_int;
 }
 
@@ -52,6 +120,7 @@ impl Drop for Handle {
 #[derive(Default)]
 pub(super) struct Encoder {
     handle: Option<Handle>,
+    writer: writer::Writer,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -86,7 +155,7 @@ impl Encoder {
         bound: usize,
     ) -> Result<(), Error> {
         // libjpeg reads complete horizontal MCUs. The final group of rows
-        // is padded by repeating pointers in C, never by reading past a plane.
+        // is padded by repeating the final row, never by reading past a plane.
         let (h_samp, v_samp) = match yuv.subsamp {
             Subsamp::Sub2x2 => (2usize, 2usize),
             Subsamp::Sub2x1 => (2, 1),
@@ -107,7 +176,6 @@ impl Encoder {
                 stride >= bytes && plane.len() >= bytes && (plane.len() - bytes) / stride >= last
             );
         }
-        let planes = yuv.planes.map(|plane| plane.as_ptr());
         self.bytes.clear();
         self.bytes
             .try_reserve_exact(bound)
@@ -119,6 +187,17 @@ impl Encoder {
         let Some(handle) = &self.handle else {
             return Err(Error::Codec("could not create a planar compressor".into()));
         };
+        if transform::available() {
+            let result =
+                self.writer
+                    .encode(handle, yuv, (width, rows), quality, &mut self.bytes, bound);
+            if result.is_err() {
+                self.handle = None;
+                self.bytes.clear();
+            }
+            return result;
+        }
+        let planes = yuv.planes.map(|plane| plane.as_ptr());
         // SAFETY: the three planes cover every row as checked above. The
         // compressor is used exclusively and borrows inputs and destination
         // only for this call. It fails on reaching the output capacity.
@@ -175,11 +254,11 @@ pub(super) struct StripInput<'a> {
     pub(super) entropy: &'a [u8],
 }
 
-/// Direct libjpeg raw planar strip decoder with DQT/DHT header-table reuse and
-/// zero-copy entropy reads.
+/// Raw planar strip decoder with DQT/DHT header-table reuse.
 #[derive(Default)]
 pub(super) struct Decoder {
     handle: Option<DecoderHandle>,
+    reader: reader::Reader,
     /// Normalized header (height & DRI zeroed) currently loaded in `handle`.
     cached_header: Vec<u8>,
     /// Reusable scratch buffer for the patched full header or 33-byte mini header.
@@ -189,7 +268,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    /// Decodes a strip directly from borrowed entropy bytes into `planes`.
+    /// Decodes a strip into `planes` without reassembling a JPEG.
     pub(super) fn decode_strip(
         &mut self,
         input: StripInput<'_>,
@@ -203,7 +282,10 @@ impl Decoder {
         }
         let mut pointers = [std::ptr::null_mut::<u8>(); 3];
         for (i, plane) in planes.iter_mut().enumerate().take(3) {
-            if plane.len() < strides[i] * rows[i] {
+            if strides[i]
+                .checked_mul(rows[i])
+                .is_none_or(|n| plane.len() < n)
+            {
                 return DecodeOutcome::Err(Error::Codec("decode plane too small".into()));
             }
             pointers[i] = plane.as_mut_ptr();
@@ -236,6 +318,7 @@ impl Decoder {
         // bytes (verified above), C verifies `downsampled_width <= strides[i]`,
         // `width_in_blocks * 8 <= strides[i]` and `downsampled_height <= rows[i]`
         // before writing, and `work_header`/`entropy` are read within bounds.
+        let mut scan = self.reader.scan(input.entropy);
         let status = unsafe {
             teleport_planar_decode(
                 handle.0.as_ptr(),
@@ -247,6 +330,8 @@ impl Decoder {
                 pointers.as_ptr(),
                 strides.as_ptr(),
                 rows.as_ptr(),
+                (&raw mut scan).cast(),
+                reader::read_row,
             )
         };
         match status {
@@ -304,6 +389,7 @@ impl Decoder {
         };
         // SAFETY: the caller vouches for the planes; C checks the header's
         // plane sizes against `strides` and `rows` before writing.
+        let mut scan = self.reader.scan(entropy);
         let status = unsafe {
             teleport_planar_decode(
                 handle.0.as_ptr(),
@@ -315,6 +401,8 @@ impl Decoder {
                 pointers.as_ptr(),
                 strides.as_ptr(),
                 rows.as_ptr(),
+                (&raw mut scan).cast(),
+                reader::read_row,
             )
         };
         match status {

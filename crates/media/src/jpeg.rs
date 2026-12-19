@@ -1,7 +1,8 @@
 //! JPEG encode and decode on reused libjpeg-turbo handles. Each frame is cut
 //! into strips that are coded in parallel and joined into a standard JPEG.
-//! Planar 4:2:0 and NV12 frames with widths divisible by 16 use custom
-//! tables at qualities 76–98. See [`Encoder::encode_parts`] for streaming.
+//! At whole MCU widths (16 pixels for 4:2:0 and 4:2:2, 8 for 4:4:4),
+//! YUV frames use custom tables at qualities 76–98. See
+//! [`Encoder::encode_parts`] for streaming.
 //!
 //! Packed RGB frames become RGB-colourspace 4:4:4 JPEGs, so colour survives
 //! without knowing the sender's YUV matrix; they decode to [`PixelFormat::Bgrx`].
