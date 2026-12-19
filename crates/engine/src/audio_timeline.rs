@@ -83,6 +83,12 @@ impl AudioTimeline {
         AudioTimeline::default()
     }
 
+    fn shortfall_ns(&self, mixed: Mixed) -> u64 {
+        self.next.map_or(0, |next| {
+            mixed.until.saturating_sub(next.saturating_add(self.late))
+        })
+    }
+
     /// For a packet of `frames` samples at `rate` stamped `timestamp` (ns,
     /// on OBS's clock), handed over when OBS has mixed up to `mixed`: how
     /// many samples to add to it (negative: remove) before handing it to OBS
@@ -106,9 +112,9 @@ impl AudioTimeline {
                 // Windows OBS mixed past the audio it had: each moved the
                 // source on a window, with nothing played.
                 if let Some(mixed) = mixed.filter(|m| m.window > 0) {
-                    let had = next + self.late;
-                    if mixed.until > had {
-                        let windows = (mixed.until - had).div_ceil(mixed.window);
+                    let shortfall = self.shortfall_ns(mixed);
+                    if shortfall > 0 {
+                        let windows = shortfall.div_ceil(mixed.window);
                         // After three undersized mixes without new samples,
                         // libobs can clear the queue (discard_if_stopped).
                         // Wait for a fresh placement instead of appending to
@@ -362,6 +368,16 @@ impl Playout {
     /// Audio delay from capture, when adapting to late audio.
     pub fn adaptive_delay(&self) -> Option<u64> {
         self.lead.current()
+    }
+
+    /// How far the last completed OBS mix reached past the samples queued
+    /// for this connection, before scheduling the arriving packet. This
+    /// estimates missing input to the mixer, not the length of a dropout.
+    pub fn mixer_shortfall_ns(&self, clock: AudioClock) -> u64 {
+        match (self.delay, clock.mixed) {
+            (Some(_), Some(mixed)) if mixed.window > 0 => self.timeline.shortfall_ns(mixed),
+            _ => 0,
+        }
     }
 
     /// Packets left out in the current run of missed deadlines.
@@ -885,6 +901,31 @@ mod tests {
     fn audio_that_arrives_in_time_counts_no_window() {
         let worst = mixed_run(100.0, 600.0, &[], true, 2.0);
         assert!(worst < 0.6 * MS, "{:.3} ms", worst / MS);
+    }
+
+    #[test]
+    fn mixer_shortfall_reports_only_the_uncovered_part_before_recovery() {
+        let mut playout = Playout::default();
+        let first = 10_000_000_000;
+        let delay = 37_000_000;
+        let next = first + 21_333_333;
+        let early = mix_clock(first + 26_000_000, 0, 0);
+        assert_eq!(playout.mixer_shortfall_ns(early), 0);
+        assert_eq!(
+            playout.schedule(first, 1024, RATE, delay, early),
+            Some((first + delay, 0))
+        );
+        // Packet timestamps are continuous, but the last mix needed 7 ms
+        // of the second packet before it arrived.
+        let late = mix_clock(next + delay + 8_000_000, 0, 1_000_000);
+        assert_eq!(playout.mixer_shortfall_ns(late), 7_000_000);
+        assert!(playout.schedule(next, 1024, RATE, delay, late).is_some());
+        assert_eq!(playout.mixer_shortfall_ns(late), 0);
+        playout.reset_connection();
+        assert_eq!(
+            playout.mixer_shortfall_ns(mix_clock(first + 1_000_000_000, 0, 0)),
+            0
+        );
     }
 
     /// One 1024-sample OBS mix at 48 kHz, observed `phase` ns after its

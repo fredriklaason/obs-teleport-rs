@@ -72,8 +72,8 @@ pub(super) fn describe(
                         let gaps = match stats {
                             None => String::new(),
                             Some(s) if s.audio_packets == 0 => "No audio".into(),
-                            Some(s) if s.audio_gaps == 1 => "1 gap".into(),
-                            Some(s) => format!("{} gaps", s.audio_gaps),
+                            Some(s) if s.audio_gaps == 1 => "1 packet gap".into(),
+                            Some(s) => format!("{} packet gaps", s.audio_gaps),
                         };
                         table.row("Audio", &[&format!("Track {}", n + 1), &gaps]);
                     }
@@ -364,7 +364,7 @@ mod tests {
             "68 Mbit/s",
             "20.9 ms latency",
             "40 ms playback delay",
-            "0 gaps",
+            "0 packet gaps",
         ] {
             assert!(text.contains(part), "{text}");
         }

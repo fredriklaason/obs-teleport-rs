@@ -951,10 +951,13 @@ their true colour on the receiver.
   connection per minute on each side (receiver: the latency readout; sender:
   fps, Mbit/s, encode time, peak queue and drops to that receiver) and one
   summary line when the connection ends: duration, frames, drops, worst
-  minute p95 and average bitrate. The receiver also counts audio gaps: a
+  minute p95 and average bitrate. The receiver counts audio packet gaps: a
   packet of the played track that starts more than 2 ms before or after the
   previous one ends, by the sender's clock (lost or re-timed audio, which OBS
-  fills or cuts). Both lines end with the TCP counters the OS keeps for
+  fills or cuts). Separately, the receiver logs when the OBS mixer has
+  advanced more than 0.5 ms beyond the estimated end of queued audio,
+  at most once per source per 30 s. Both periodic and summary lines end
+  with the TCP counters the OS keeps for
   the connection's socket (`engine::tcpinfo`): what was sent again and the
   retransmission timeouts since the previous line, and the smoothed round
   trip ("TCP 3 resent, 0 timeouts, srtt 0.42 ms"); the summary gives

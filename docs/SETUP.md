@@ -404,9 +404,16 @@ sending PC to return to baseline delay, and check the sending PC's OBS log for
 `adding ... milliseconds of audio buffering (source: ...)` to see which source
 triggered it.
 
+**The sound cut out but the receiver says 0 packet gaps.** The count checks
+the timestamps of incoming audio. A packet can arrive intact after OBS
+has already mixed that part of the stream. Search the receiving PC's OBS log
+for `audio queue ran`. That line estimates how much audio OBS was missing
+when it mixed, and gives the packet age and playback target. At 48 kHz,
+even a few missing samples can silence a whole 21 ms block.
+
 **Reporting a problem.** Teleport RS writes one line per minute for each
 connection to the OBS log. It includes latency, frame rate, bitrate, drops, audio
-gaps and how often TCP had to resend, and a summary when the connection
+packet gaps and how often TCP had to resend, and a summary when the connection
 ends (about 14 KB per hour). After a stream, use
 Help → Log Files → Upload Current Log File in OBS on both computers and
 paste both links into a

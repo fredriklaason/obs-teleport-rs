@@ -140,6 +140,7 @@ pub fn output_video(
 #[derive(Default)]
 pub struct AudioOutput {
     pub playout: Playout,
+    next_shortfall_log_ns: u64,
     samples: Vec<f32>,
     stretched: [Vec<f32>; 8],
 }
@@ -168,6 +169,22 @@ pub fn output_audio(
     }
     let playout = &mut output.playout;
     let before = playout.adaptive_delay();
+    // Packet timestamps can be continuous even when OBS runs out of
+    // samples. Report the first shortfall and at most one per 30 s after.
+    if clock.now >= output.next_shortfall_log_ns {
+        let shortfall = playout.mixer_shortfall_ns(clock);
+        if shortfall > audio_timeline::DEADBAND_NS {
+            output.next_shortfall_log_ns = clock.now.saturating_add(30_000_000_000);
+            obs::log!(
+                obs::Level::Info,
+                "'{}' audio queue ran {:.1} ms short at the OBS mixer (packet age {:.1} ms, target {:.1} ms)",
+                source.name(),
+                shortfall as f64 / 1e6,
+                clock.now.saturating_sub(audio.timestamp_ns) as f64 / 1e6,
+                before.unwrap_or(delay) as f64 / 1e6
+            );
+        }
+    }
     let skipped = playout.skipped();
     let packet = playout.schedule_with_sender_hold(
         audio.timestamp_ns,
