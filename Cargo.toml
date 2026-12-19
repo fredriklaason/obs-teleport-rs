@@ -15,3 +15,14 @@ obs = { path = "crates/obs" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Debug and test builds compile the codec optimized. Unoptimized,
+# libjpeg-turbo (its NEON kernels are C intrinsics) and media's pixel
+# kernels cost 8 to 20 times the CPU: game-1080p60 took 35 % of an 18-core
+# Mac against 4 %, and game-4k60 lost frames. Debug assertions, overflow
+# checks and debug info stay on.
+[profile.dev.package.turbojpeg-sys]
+opt-level = 3
+
+[profile.dev.package.media]
+opt-level = 3
