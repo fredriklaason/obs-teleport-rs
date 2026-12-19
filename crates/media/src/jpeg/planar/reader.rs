@@ -7,6 +7,7 @@ use super::{Block, EMPTY, Huffman, ZIGZAG};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::OnceLock;
 
 const LOOKAHEAD: usize = 12;
 const PREFIXES: usize = 1 << LOOKAHEAD;
@@ -15,6 +16,7 @@ const PADDING: usize = 16;
 #[derive(Default)]
 pub(super) struct Reader {
     tables: [Table; 4],
+    shared: Option<&'static [Table; 4]>,
     bytes: Vec<u8>,
     blocks: Vec<Block>,
     #[cfg(test)]
@@ -39,14 +41,39 @@ impl Reader {
         }
     }
 
+    fn select_tables(&mut self, codes: &[Huffman; 4]) -> Option<()> {
+        // Each set of lookup tables takes 96 KiB. Share two complete,
+        // validated sets across lanes (normally standard and screen).
+        // Bound the cache even when a sender changes tables every strip.
+        static SHARED: [OnceLock<[Table; 4]>; 2] = [const { OnceLock::new() }; 2];
+        for slot in &SHARED {
+            if slot.get().is_none() {
+                let mut tables: [Table; 4] = Default::default();
+                load_tables(&mut tables, codes)?;
+                let _ = slot.set(tables);
+            }
+            // Another lane may have populated the slot first. Always
+            // match every code count and symbol against the parsed DHT.
+            let tables = slot.get()?;
+            if tables
+                .iter()
+                .zip(codes)
+                .all(|(t, h)| t.source.as_ref() == Some(h))
+            {
+                self.shared = Some(tables);
+                return Some(());
+            }
+        }
+        self.shared = None;
+        load_tables(&mut self.tables, codes)
+    }
+
     fn start(&mut self, codes: &[Huffman; 4], mut src: &[u8]) -> Option<()> {
         // Cap retained scratch per lane. Large scans still work through libjpeg.
         if src.len() > 1 << 20 {
             return None;
         }
-        for (index, (table, raw)) in self.tables.iter_mut().zip(codes).enumerate() {
-            table.load(raw, index < 2)?;
-        }
+        self.select_tables(codes)?;
 
         // Remove stuffed zero bytes in one pass so refill is a single word
         // load. A marker inside a scan isn't part of this fast path.
@@ -107,6 +134,7 @@ impl Scan<'_> {
         let total = columns * (luma + 2);
         let Reader {
             tables,
+            shared,
             bytes,
             blocks,
             ..
@@ -114,7 +142,7 @@ impl Scan<'_> {
         blocks.clear();
         blocks.try_reserve_exact(total).ok()?;
         blocks.resize(total, EMPTY);
-        let [y_dc, c_dc, y_ac, c_ac] = tables;
+        let [y_dc, c_dc, y_ac, c_ac] = shared.unwrap_or(tables);
         let mut bits = self.bits;
         for mcu in blocks.chunks_exact_mut(luma + 2) {
             let (y, chroma) = mcu.split_at_mut(luma);
@@ -193,6 +221,13 @@ struct Table {
     // Last canonical code at each length and code-to-symbol index adjustment.
     maximum: [i32; 17],
     offset: [i32; 17],
+}
+
+fn load_tables(tables: &mut [Table; 4], codes: &[Huffman; 4]) -> Option<()> {
+    for (i, (table, raw)) in tables.iter_mut().zip(codes).enumerate() {
+        table.load(raw, i < 2)?;
+    }
+    Some(())
 }
 
 impl Table {
@@ -441,6 +476,35 @@ mod tests {
         bytes.pop();
         reader.start(&tables, &bytes).unwrap();
         assert!(reader.scan(&bytes).decode_blocks(1, 1, true).is_none());
+    }
+
+    #[test]
+    fn alternating_more_codebooks_than_shared_slots_preserves_each_scan() {
+        let mut reader = Reader::default();
+        for size in [0, 1, 2, 3, 4, 1, 0, 4, 3, 2] {
+            // Every table has the same one-bit code. Only its luma DC
+            // symbol changes. All other coefficients are zero.
+            let mut raw = Huffman::EMPTY;
+            raw.counts[0] = 1;
+            let mut tables = [raw; 4];
+            tables[0].values[0] = size;
+            let mut bits = format!("0{}00000", "1".repeat(usize::from(size)));
+            while !bits.len().is_multiple_of(8) {
+                bits.push('1');
+            }
+            let bytes: Vec<_> = bits
+                .as_bytes()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 2).unwrap())
+                .collect();
+            reader.start(&tables, &bytes).unwrap();
+            reader.scan(&bytes).decode_blocks(1, 1, true).unwrap();
+            assert_eq!(reader.blocks[0].0[0], (1 << size) - 1);
+            assert_eq!(reader.blocks[1].0[0], 0);
+            assert_eq!(reader.blocks[2].0[0], 0);
+        }
     }
 
     #[test]

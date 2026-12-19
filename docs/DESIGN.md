@@ -458,6 +458,9 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   version check in `planar.c` go together. When upgrading, check the
   signatures in `jsimddct.h`, the divisor layout in `jcdctmgr.c` and the
   cross-checks against TurboJPEG in `planar/comparison.rs`.
+  Decoders share the first two valid sets of Huffman lookup tables
+  (96 KiB each). Each hit requires an exact match of the code counts
+  and symbols in all four tables. Other sets use per-lane storage.
   All strips share the tables sent with the first strip. The stitched
   frame remains a baseline JPEG older receivers can decode.
 - Compress from planar YUV with **explicit strides**. For 4:2:0, 4:2:2
