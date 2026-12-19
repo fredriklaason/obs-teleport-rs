@@ -965,16 +965,17 @@ their true colour on the receiver.
   JPEG drops video frames and keeps audio. A frame in parts is kept or dropped whole at its first part. A codec stream drops to the next keyframe and then resends from the GOP
   cache. Logged once per episode, not per packet.
 - Pongs go first. An audio packet joins the queue after control messages
-  and earlier audio, ahead of any whole video frames behind them. Once
-  video enters TCP, audio has to wait for it. A megabyte ahead of the
+  and earlier audio. It can pass the remaining strips of a frame in
+  progress even when the writer falls behind. Once video enters TCP,
+  audio has to wait for it. A megabyte ahead of the
   sound costs nearly 9 ms on gigabit and a late packet can move a source
   later in the OBS mixer for the rest of the session.
 - For JPEG in parts with sound, each writer sends the first part at
   once. With a capacity report less than 3 s old it budgets later parts
   at 108% of that rate, starting afresh on each frame. When at least
-  1 ms ahead, it sends waiting audio between parts without passing
-  control messages. If no audio can go first, it releases the queue
-  lock and waits up to 1 ms. Audio, pings and the next frame can wake
+  1 ms ahead with no audio to send, it releases the queue lock and
+  waits up to 1 ms. A write starting with sound leaves any remaining
+  strips for the next pacing decision. Audio, pings and the next frame can wake
   it sooner. Pacing ends at 16 ms, when the next frame queues, or when
   a wait overshoots by more than 1.5 ms. Two late waits in a row
   disable pacing on that connection to guard against coarse timers.

@@ -1772,35 +1772,41 @@ impl Queue {
         }
     }
 
-    /// Where an audio packet joins the queue: after the control messages
-    /// and audio already in it, ahead of the video queued behind them, but
-    /// never inserted between a frame's parts. While pacing those parts
-    /// the writer can take this packet early. A packet is a few kilobytes beside
-    /// video's megabytes, so going first costs video almost nothing, while
-    /// behind a link too slow for the video it would wait as long as the
-    /// video does, and a receiver's OBS would then move that source's sound
-    /// later for good (docs/PERFORMANCE.md, "Audio ahead of queued video").
+    /// Keep control messages and earlier audio in order. Even when the
+    /// writer falls behind and stops pacing, sound can pass the remaining
+    /// strips of a frame already under way.
     fn audio_slot(&self) -> usize {
-        let mut at = self
-            .items
+        self.items
             .iter()
             .rposition(|i| i.kind != Kind::Video)
-            .map_or(0, |i| i + 1);
-        // The rest of a frame the writer has begun, or one being queued.
-        while self.items.get(at).is_some_and(Item::continues) {
-            at += 1;
-        }
-        at
+            .map_or(0, |i| i + 1)
     }
 
-    /// Send only the audio immediately behind a frame already under way.
-    /// A control message or a new frame stays in order.
-    fn take_waiting_audio(&mut self) -> Option<Item> {
-        let at = self.items.iter().position(|i| !i.continues())?;
-        if self.items[at].kind == Kind::Audio {
-            self.items.remove(at)
-        } else {
-            None
+    /// Take at least one item if present, plus whatever else fits in one
+    /// write. Sound can go now even if a strip still needs to wait. Leave
+    /// those strips in the queue for the next pacing decision.
+    fn take_batch(&mut self, batch: &mut Vec<Item>) {
+        const MAX_BATCH_BYTES: usize = 65_519; // Fits one Noise transport chunk.
+        debug_assert!(batch.is_empty());
+        let Some(first) = self.items.front() else {
+            return;
+        };
+        let audio = first.kind == Kind::Audio;
+        let mut total = 0;
+        while batch.len() < MAX_BATCH_ITEMS
+            && let Some(next) = self.items.front()
+        {
+            if !batch.is_empty()
+                && ((audio && next.continues()) || total + next.bytes.len() > MAX_BATCH_BYTES)
+            {
+                break;
+            }
+            let item = self.items.pop_front().expect("checked front");
+            if item.continues() {
+                self.continuations -= 1;
+            }
+            total += item.bytes.len();
+            batch.push(item);
         }
     }
 }
@@ -2037,7 +2043,6 @@ impl Conn {
         // JPEG quality sampled each stats interval: lowest, sum, samples.
         let mut quality = (u8::MAX, 0u64, 0u64);
         // Reusable batch for draining already-queued items without adding wait.
-        const MAX_BATCH_BYTES: usize = 65_519; // Fits one Noise transport chunk.
         let mut batch: Vec<Item> = Vec::with_capacity(MAX_BATCH_ITEMS);
         let with_sound = self.parts && self.tracks & shared.config.audio_tracks != 0;
         let mut pacer = pacing::Pacer::default();
@@ -2131,10 +2136,6 @@ impl Conn {
                         break;
                     }
                     if with_sound && let Some(wait) = pacer.delay(clock::now(), &queue) {
-                        if let Some(packet) = queue.take_waiting_audio() {
-                            batch.push(packet);
-                            break;
-                        }
                         // The timeout releases the queue lock. Audio, pings,
                         // close and the next frame can all wake us sooner.
                         queue.pacing = true;
@@ -2148,27 +2149,8 @@ impl Conn {
                         pacer.woke(clock::now().saturating_sub(start), wait);
                         continue;
                     }
-                    if let Some(first) = queue.items.pop_front() {
-                        if first.continues() {
-                            queue.continuations -= 1;
-                        }
-                        let mut total = first.bytes.len();
-                        batch.push(first);
-                        // Drain additional items already waiting (up to one Noise chunk)
-                        // so bursts/strips go out in fewer syscalls and Noise frames.
-                        while batch.len() < MAX_BATCH_ITEMS
-                            && let Some(next) = queue.items.front()
-                        {
-                            if total + next.bytes.len() > MAX_BATCH_BYTES {
-                                break;
-                            }
-                            let item = queue.items.pop_front().expect("checked front");
-                            if item.continues() {
-                                queue.continuations -= 1;
-                            }
-                            total += item.bytes.len();
-                            batch.push(item);
-                        }
+                    queue.take_batch(&mut batch);
+                    if !batch.is_empty() {
                         if with_sound {
                             pacer.sending(clock::now(), &batch, &queue);
                         }
@@ -2596,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_goes_ahead_of_queued_video_but_not_past_control_or_into_a_frame() {
+    fn audio_goes_ahead_of_queued_video_but_not_past_control_or_earlier_audio() {
         let conn = video_conn();
         let push = |item: Item| conn.push(item, "test");
         let bytes = || Arc::new(Vec::new());
@@ -2610,17 +2592,17 @@ mod tests {
         // After the control message, in order among themselves.
         assert_eq!(queued(&conn), ["C", "A10", "A11", "V1.0", "V1.1", "V2"]);
 
-        // The writer takes the first four: frame 1 is under way, so audio
-        // waits for its last part.
+        // The writer has already sent the first strip. Audio still goes
+        // ahead of the second, even without capacity reports or pacing.
         lock(&conn.queue).items.drain(..4);
         push(Item::audio(12, bytes()));
-        assert_eq!(queued(&conn), ["V1.1", "A12", "V2"]);
+        assert_eq!(queued(&conn), ["A12", "V1.1", "V2"]);
 
         // Control stays in order with video; audio never passes it.
         push(Item::control(bytes()));
         push(Item::video(3, false, bytes()));
         push(Item::audio(13, bytes()));
-        assert_eq!(queued(&conn), ["V1.1", "A12", "V2", "C", "A13", "V3"]);
+        assert_eq!(queued(&conn), ["A12", "V1.1", "V2", "C", "A13", "V3"]);
 
         // A frame still being queued is not split either: audio goes
         // ahead of its first part, not between it and the next.
@@ -2629,7 +2611,7 @@ mod tests {
         push(Item::part(4, 1, true, bytes()));
         assert_eq!(
             queued(&conn),
-            ["V1.1", "A12", "V2", "C", "A13", "A14", "V3", "V4.0", "V4.1"]
+            ["A12", "V1.1", "V2", "C", "A13", "A14", "V3", "V4.0", "V4.1"]
         );
     }
 
@@ -2663,11 +2645,13 @@ mod tests {
         push(Item::audio(12, bytes()));
         {
             let mut queue = lock(&conn.queue);
+            assert!(pacer.delay(MS, &queue).is_none());
+            let mut batch = Vec::new();
+            queue.take_batch(&mut batch);
+            assert_eq!(batch.len(), 2);
+            assert_eq!(batch[0].timestamp_ns, 10);
+            assert_eq!(batch[1].timestamp_ns, 11);
             assert!(pacer.delay(MS, &queue).is_some());
-            for timestamp in [10, 11] {
-                assert_eq!(queue.take_waiting_audio().unwrap().timestamp_ns, timestamp);
-            }
-            assert!(queue.take_waiting_audio().is_none());
             assert_eq!(queue.continuations, 2);
             // Once the bytes have drained we can write the remaining strips.
             assert!(pacer.delay(4 * MS, &queue).is_none());
