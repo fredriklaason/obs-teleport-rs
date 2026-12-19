@@ -37,7 +37,7 @@ pub struct Stats {
     pub mbit_per_s: f64,
     /// Frames lost on the receiver plus frames the sender dropped for it.
     pub dropped_frames: u64,
-    /// Audio packets played since the connection started, and how many did
+    /// Audio packets received on the selected track, and how many did
     /// not follow on from the one before (see `AUDIO_GAP_NS`).
     pub audio_packets: u64,
     pub audio_gaps: u64,
@@ -75,7 +75,7 @@ impl Stats {
         line += &if self.audio_packets == 0 {
             " · no audio".to_string()
         } else {
-            format!(" · audio {} gaps", self.audio_gaps)
+            format!(" · audio {} packet gaps", self.audio_gaps)
         };
         if let Some(ms) = self.sender_audio_buffering_ms {
             line += &format!(" · sender audio buffer {ms} ms");
@@ -175,7 +175,7 @@ impl Recorder {
         }
     }
 
-    /// One audio packet of the played track handed to OBS at `now`;
+    /// One audio packet of the selected track received at `now`;
     /// `timestamp_ns` is its capture time on the sender's clock.
     pub(crate) fn audio(&mut self, now: u64, timestamp_ns: u64, frames: u32, sample_rate: u32) {
         let session = &mut self.session;
@@ -381,7 +381,7 @@ impl Recorder {
             "no audio".to_string()
         } else {
             format!(
-                "audio {} packets, {} gaps (longest {:.0} ms)",
+                "audio {} packets, {} packet gaps (longest {:.0} ms)",
                 session.audio_packets,
                 session.audio_gaps,
                 session.longest_audio_gap_ns as f64 / 1e6
@@ -676,7 +676,7 @@ mod tests {
         }
         let summary = recorder.session_summary(SECOND, None).unwrap();
         assert!(
-            summary.ends_with("audio 29 packets, 3 gaps (longest 21 ms)"),
+            summary.ends_with("audio 29 packets, 3 packet gaps (longest 21 ms)"),
             "{summary}"
         );
     }
