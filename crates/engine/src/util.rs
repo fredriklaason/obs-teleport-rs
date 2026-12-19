@@ -332,6 +332,49 @@ pub(crate) fn keep_running(what: &str, mut worker: impl FnMut()) {
     }
 }
 
+/// Lock-free bounded pool of reusable `Vec<u8>` media payload buffers, so
+/// frame parts and audio packets, coming in or going out, avoid ~3,000+
+/// heap allocations per second at 1440p60.
+#[derive(Clone)]
+pub(crate) struct BufferPool {
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    rx: crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl BufferPool {
+    const SLOTS: usize = 96;
+    /// Never retain buffers larger than this (e.g. a huge whole frame) so the
+    /// pool's memory footprint stays bounded (~24 MiB worst case, ~2 MiB typical).
+    const MAX_CAP: usize = 256 * 1024;
+    const MAX_PREALLOC: usize = 1024 * 1024;
+
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(Self::SLOTS);
+        BufferPool { tx, rx }
+    }
+
+    pub(crate) fn take(&self, len: usize) -> Vec<u8> {
+        let cap = len.min(Self::MAX_PREALLOC);
+        if cap <= Self::MAX_CAP
+            && let Ok(mut buf) = self.rx.try_recv()
+        {
+            buf.clear();
+            if buf.capacity() < cap {
+                buf.reserve(cap - buf.capacity());
+            }
+            return buf;
+        }
+        Vec::with_capacity(cap)
+    }
+
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= Self::MAX_CAP {
+            buf.clear();
+            let _ = self.tx.try_send(buf);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

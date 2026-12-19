@@ -48,8 +48,8 @@ use crate::discovery::{Announcer, Discovery};
 use crate::governor::{self, Governor, Load};
 use crate::tcpinfo::{self, TcpLog};
 use crate::util::{
-    Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, duration, hang_up, lock,
-    read_lock, timed_out, write_lock,
+    BufferPool, Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, duration, hang_up,
+    lock, read_lock, timed_out, write_lock,
 };
 
 /// How much video a receiver may have queued before its video is dropped.
@@ -169,6 +169,9 @@ struct Shared {
     audio_lag: Mutex<AudioLagTracker>,
     /// Packed `(buffering_us << 32) | hold_us` for lock-free reads.
     audio_timing: AtomicU64,
+    /// Buffers for frame parts, back from the last connection that wrote
+    /// each one.
+    part_buffers: BufferPool,
 }
 
 struct Job {
@@ -270,6 +273,7 @@ impl Sender {
             busy: Episode::new("dropping frames: encoders busy"),
             audio_lag: Mutex::new(AudioLagTracker::default()),
             audio_timing: AtomicU64::new(0),
+            part_buffers: BufferPool::new(),
         });
 
         let (jobs_tx, jobs_rx) = bounded::<Job>(FRAMES_IN_FLIGHT);
@@ -768,7 +772,8 @@ impl Shared {
     /// receivers that take parts; with `tiles`, not to those that take
     /// tiles.
     fn send_part(&self, timestamp_ns: u64, part: media::jpeg::Part<'_>, tiles: bool) {
-        let mut bytes = Vec::new();
+        // Framing reserves what the part needs.
+        let mut bytes = self.part_buffers.take(0);
         match proto::encode_video_part(&mut bytes, timestamp_ns, part.index, part.last, part.data) {
             Ok(()) => {
                 let item = Item::part(timestamp_ns, part.index, part.last, Arc::new(bytes));
@@ -781,7 +786,7 @@ impl Shared {
     /// Sends one strip of a frame in tiles to the receivers that take
     /// tiles, noting at its first part which of them took the frame.
     fn send_tile_part(&self, timestamp_ns: u64, index: u16, last: bool, data: &[u8]) {
-        let mut bytes = Vec::new();
+        let mut bytes = self.part_buffers.take(0);
         if let Err(e) = proto::encode_tile_part(&mut bytes, timestamp_ns, index, last, data) {
             log::warn!("{}: frame part not sent: {e}", self.context());
             return;
@@ -2158,6 +2163,12 @@ impl Conn {
                 bytes_sent += item.bytes.len() as u64;
                 if item.kind == Kind::Video && !item.continues() {
                     frames_sent += 1;
+                }
+                // The last connection to write a part returns its buffer.
+                if item.part.is_some()
+                    && let Some(bytes) = Arc::into_inner(item.bytes)
+                {
+                    shared.part_buffers.put(bytes);
                 }
             }
             self.sent_bytes.fetch_add(bytes_sent, Ordering::Relaxed);

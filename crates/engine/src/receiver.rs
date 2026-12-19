@@ -37,8 +37,8 @@ use crate::discovery::{Discovery, is_link_local};
 use crate::netinfo::{self, Link, Medium};
 use crate::stats::{Recorder, Stats};
 use crate::util::{
-    Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, hang_up, lock, sleep_unless,
-    timed_out,
+    BufferPool, Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, hang_up, lock,
+    sleep_unless, timed_out,
 };
 
 /// A JPEG frame this much older than the newest shown is a restarted source
@@ -2729,49 +2729,6 @@ fn add_exchange(shared: &Shared, exchange: Exchange) {
         exchange.t4,
         round_trip.saturating_sub(exchange.t3.saturating_sub(exchange.t2)),
     );
-}
-
-/// Lock-free bounded pool of reusable `Vec<u8>` media payload buffers so
-/// incoming `VideoPart` strips and audio packets avoid ~3,000+ heap
-/// allocations per second at 1440p60.
-#[derive(Clone)]
-pub(super) struct BufferPool {
-    tx: Tx<Vec<u8>>,
-    rx: Rx<Vec<u8>>,
-}
-
-impl BufferPool {
-    const SLOTS: usize = 96;
-    /// Never retain buffers larger than this (e.g. a huge whole frame) so the
-    /// pool's memory footprint stays bounded (~24 MiB worst case, ~2 MiB typical).
-    const MAX_CAP: usize = 256 * 1024;
-    const MAX_PREALLOC: usize = 1024 * 1024;
-
-    fn new() -> Self {
-        let (tx, rx) = bounded(Self::SLOTS);
-        BufferPool { tx, rx }
-    }
-
-    fn take(&self, len: usize) -> Vec<u8> {
-        let cap = len.min(Self::MAX_PREALLOC);
-        if cap <= Self::MAX_CAP
-            && let Ok(mut buf) = self.rx.try_recv()
-        {
-            buf.clear();
-            if buf.capacity() < cap {
-                buf.reserve(cap - buf.capacity());
-            }
-            return buf;
-        }
-        Vec::with_capacity(cap)
-    }
-
-    pub(super) fn put(&self, mut buf: Vec<u8>) {
-        if buf.capacity() > 0 && buf.capacity() <= Self::MAX_CAP {
-            buf.clear();
-            let _ = self.tx.try_send(buf);
-        }
-    }
 }
 
 fn read_media(
