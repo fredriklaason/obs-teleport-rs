@@ -15,6 +15,8 @@ the commit message. -->
   stay closer to the picture when OBS buffers sound on the sender.
 - Switching back to a better network connection frees the queued video
   as it plays, saving about 45 MiB in our 1440p60 test.
+- In a clock-drift stress test on one Mac, we measured 21–64 ms gaps
+  in the OBS audio mix even when the receiver reported no missing packets.
 
 ## 1.9.0 (2026-12-16)
 
