@@ -390,13 +390,15 @@ unsafe fn multitrack(api: &Api, lib: &Library) -> Result<String, String> {
     let result = (|| -> Result<(), String> {
         let start = Instant::now();
         let epoch = engine::clock::now();
-        let mut next = 0;
-        for n in 0..1200 {
+        let mut next = [0; 4];
+        let mut before_hold = 0;
+        const STABLE: u64 = 20 * 60;
+        for n in 0..STABLE + 600 {
             sleep(
                 (start + Duration::from_nanos(n * 1_000_000_000 / 60))
                     .saturating_duration_since(Instant::now()),
             );
-            if n == 150 || n == 270 {
+            if n == 150 || n == 390 {
                 picture.edit(|data| unsafe {
                     (api.data_set_bool)(data, c"unbuffered".as_ptr(), n == 150)
                 });
@@ -409,31 +411,52 @@ unsafe fn multitrack(api: &Api, lib: &Library) -> Result<String, String> {
                 }
                 tracks[3] = replacement;
             }
-            if n == 600 {
+            if n == 540 {
+                before_hold = super::obslog::len();
+            }
+            if n == STABLE {
+                // The video-only source must have followed the sender's
+                // sustained buffering through its separate audio tracks.
+                // It should have released the extra delay once it cleared.
+                let delays: Vec<u64> = super::obslog::since(before_hold)
+                    .iter()
+                    .filter_map(|(_, line)| {
+                        line.split_once("'chaos-0' plays ")?
+                            .1
+                            .split_once(" ms")?
+                            .0
+                            .parse()
+                            .ok()
+                    })
+                    .collect();
+                if !delays.iter().any(|&ms| ms >= 100) || delays.last().is_none_or(|&ms| ms >= 100)
+                {
+                    return Err(format!(
+                        "picture did not follow and release the audio hold: {delays:?}"
+                    ));
+                }
                 *taps.lock().unwrap() = Default::default()
             }
             push(&sender, n as usize);
-            // 100 ms of buffering and recurring stalls on the first bus
-            // only. Other buses remain live while this backlog drains.
-            let due = if (180..360).contains(&n) { n - 6 } else { n };
-            for t in 0..4 {
+            // Hold one bus back first. Then hold all four back by 100 ms
+            // so the sender reports extra OBS buffering with video live.
+            for (t, next) in next.iter_mut().enumerate() {
+                let held = (t == 0 && (180..360).contains(&n)) || (540..780).contains(&n);
+                let due = if held { n - 6 } else { n };
                 if t == 0 && (240..360).contains(&n) && n % 20 < 6 {
                     continue;
                 }
-                let mut packet = if t == 0 { next } else { n };
-                while packet <= if t == 0 { due } else { n } {
+                while *next <= due {
+                    let packet = *next;
                     let v = (t + 1) as f32 * 0.15 + (packet % 32) as f32 * 0.002;
                     sender.push_audio(
-                        t,
+                        t as u8,
                         &[&[v; 800], &[-v; 800]],
                         800,
                         48000,
                         epoch + packet * 1_000_000_000 / 60,
                     );
-                    packet += 1;
-                }
-                if t == 0 {
-                    next = packet
+                    *next += 1;
                 }
             }
         }
@@ -494,7 +517,7 @@ unsafe fn multitrack(api: &Api, lib: &Library) -> Result<String, String> {
         return Err("receiver added OBS-wide buffering".into());
     }
     Ok(format!(
-        "  four stereo mixes, ten seconds continuous after edits and stalls, worst skew {skew} ns"
+        "  four stereo mixes, ten seconds continuous after edits, stalls and a 100 ms hold, worst skew {skew} ns"
     ))
 }
 
