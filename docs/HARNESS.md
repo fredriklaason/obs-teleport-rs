@@ -20,6 +20,7 @@ cargo harness --chaos 20m --seed 7              # faults every few seconds (see 
 cargo harness --scenario display-change --check # one fixed sequence at 1440p60
 cargo harness --overlap --chaos 5m --seed 13 --check
 cargo harness --simulate 1000000 --seed 42     # virtual time, no sockets or OBS
+scripts/fuzz-timing.sh -seed=42 -runs=20000    # coverage-guided virtual streams
 cargo harness --sync 60s --link 250             # audio-only receiver in sync with video (below)
 cargo harness --rate                            # adaptive JPEG quality against a link that halves (below)
 ```

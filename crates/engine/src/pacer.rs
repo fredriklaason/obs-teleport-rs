@@ -26,9 +26,19 @@
 //! only when that changed for good: a move is itself a disturbance.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+// Only the dedicated unit test build replaces the worker's scheduler.
+#[cfg(all(test, feature = "loom-tests"))]
+use loom::{
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{Builder, JoinHandle},
+};
+use std::sync::PoisonError;
 use std::time::Duration;
+#[cfg(not(all(test, feature = "loom-tests")))]
+use std::{
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{Builder, JoinHandle},
+};
 
 use media::{FrameRef, OwnedFrame};
 use proto::{ColorInfo, Transfer};
@@ -995,7 +1005,7 @@ impl Pacer {
             handing: Mutex::new(()),
             output: Box::new(output),
         });
-        let thread = std::thread::Builder::new()
+        let thread = Builder::new()
             .name("teleport-pacer".into())
             .spawn({
                 let shared = shared.clone();
@@ -1174,7 +1184,10 @@ fn run(shared: &Shared) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "loom-tests"))]
+mod schedules;
+
+#[cfg(all(test, not(feature = "loom-tests")))]
 mod tests {
     use super::*;
 

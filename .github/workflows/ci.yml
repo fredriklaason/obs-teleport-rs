@@ -124,7 +124,11 @@ jobs:
       - name: Replay timing regressions and simulate independent clocks
         run: |
           cargo harness --replay fixtures/partial-mix.json
+          cargo harness --replay fixtures/stale-lead.json
           cargo harness --simulate 20000 --seed 42 --out harness-report/simulation
+      - name: Explore pacer thread schedules
+        if: runner.os == 'Linux'
+        run: cargo test -p engine --lib --features loom-tests pacer::schedules
       - name: Overlapping failures on a live stream
         if: github.event_name == 'pull_request' && runner.os == 'Linux'
         run: cargo harness --chaos 60s --overlap --only game-1080p60 --seed 13 --load 0 --check --out harness-report/overlap

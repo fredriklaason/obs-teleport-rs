@@ -1,12 +1,21 @@
 [package]
 name = "harness"
+default-run = "harness"
 description = "Streams test patterns through the real sender and receiver on localhost and writes a visual report (HTML, JSON, PNG) for people and agents."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "fuzz-timing"
+path = "src/fuzz_timing.rs"
+required-features = ["libfuzzer-sys"]
+test = false
+bench = false
+
 [dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
 engine = { path = "../engine" }
 # H.264/HEVC scenarios encode with FFmpeg in place of OBS's encoder.
 media = { path = "../media", features = ["encode"] }

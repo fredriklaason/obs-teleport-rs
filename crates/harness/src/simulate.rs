@@ -1,6 +1,6 @@
 //! Virtual OBS clock. A trace contains inputs only, so it can be run on
 //! another build without depending on the generator or the host scheduler.
-use crate::chaos::Rng;
+use crate::Rng;
 use engine::audio_timeline::{AudioClock, Mixed, Playout};
 use engine::pacer::{Basis, Timing, buffered_audio_floor, display_tick};
 use serde::{Deserialize, Serialize};
@@ -8,9 +8,15 @@ use std::path::{Path, PathBuf};
 
 const MS: u64 = 1_000_000;
 const START: u64 = 60_000 * MS;
+// Allow a missed-deadline recovery (200 ms) plus queue refill, but
+// catch interruptions substantially shorter than the settled tail.
+const INTERRUPTION: u64 = 350 * MS;
+const STARTUP: u64 = 3000 * MS;
+
 pub enum Mode {
     Generate(u64),
     Replay(PathBuf),
+    ReplayFuzz(PathBuf),
     Minimize(PathBuf),
 }
 impl Mode {
@@ -23,8 +29,10 @@ impl Mode {
                     .filter(|n| *n > 0)
                     .ok_or("expected a positive case count")?,
             ),
+            "--replay-fuzz" => Self::ReplayFuzz(value.into()),
             "--replay" => Self::Replay(value.into()),
-            _ => Self::Minimize(value.into()),
+            "--minimize" => Self::Minimize(value.into()),
+            _ => return Err(format!("unknown simulation mode {flag}")),
         })
     }
 }
@@ -93,6 +101,37 @@ fn generate(r: &mut Rng, seed: u64, case: u64) -> Trace {
     trace
 }
 
+// Judge progress only while input is available. Startup and reconnects
+// can legitimately wait for Timing's three-second fallback. Once running,
+// even a gap that heals before the end of the trace matters.
+#[derive(Default)]
+struct Progress {
+    waiting: Option<u64>,
+    last_tick: Option<u64>,
+}
+
+impl Progress {
+    fn video(&mut self, capture: u64, tick: Option<u64>) -> Result<(), String> {
+        if let Some(tick) = tick
+            && self.last_tick.is_none_or(|last| tick > last)
+        {
+            self.last_tick = Some(tick);
+            self.waiting = None;
+            return Ok(());
+        }
+        let since = *self.waiting.get_or_insert(capture);
+        let budget = if self.last_tick.is_some() {
+            INTERRUPTION
+        } else {
+            STARTUP
+        };
+        if capture - since >= budget {
+            return Err("picture stopped advancing with video input".into());
+        }
+        Ok(())
+    }
+}
+
 // Independent model of OBS's sample queue. A missed window advances the
 // mixer cursor but consumes no samples. Counts suffice, even for long traces.
 #[derive(Default)]
@@ -101,8 +140,60 @@ struct Mixer {
     cursor: Option<u64>,
     next: Option<u64>,
     queued: u64,
+    // First mix due after startup or an input discontinuity, then the
+    // end of the last audible window. Settled playback permits no gaps.
+    expected_from: Option<u64>,
+    previous_delay: u64,
+    excess_since: Option<(u64, u64)>,
+    sync_target: u64,
 }
 impl Mixer {
+    fn interrupted(&mut self) {
+        self.expected_from = None;
+        self.excess_since = None;
+    }
+
+    fn expect_audio(&mut self, input: u64, capture: u64, delay: u64) {
+        // Increasing picture delay intentionally leaves room to refill
+        // the queue. Charge only the increase, once.
+        if let Some(from) = &mut self.expected_from {
+            *from += delay.saturating_sub(self.previous_delay);
+        } else {
+            self.expected_from = Some(self.end.max(input).max(capture + delay));
+        }
+        self.previous_delay = delay;
+    }
+
+    // Compare the actual sample position to the picture, accounting for
+    // audio that could not possibly have arrived in time. Allow three
+    // complete one-second lead spans, a partial span and two seconds
+    // of correction (about 7 ms even at 2048 frames and 44.1 kHz).
+    fn check_sync(&mut self, capture: u64, target: u64, first: u64) -> Result<(), String> {
+        // A change in packet duration, hold, mixer lag or picture delay
+        // can move the target even as the queue is catching up. Compare
+        // progress only across packets with the same target latency.
+        if self.sync_target != target {
+            self.sync_target = target;
+            self.excess_since = None;
+        }
+        let skew = first.abs_diff(capture + target);
+        if skew <= 70 * MS {
+            self.excess_since = None;
+        } else {
+            // Gradual correction (up to eight samples per block) can
+            // take longer. Require measurable progress each interval.
+            let (since, peak) = self.excess_since.get_or_insert((capture, skew));
+            *peak = (*peak).max(skew);
+            if capture - *since >= 6000 * MS {
+                if skew + 5 * MS > *peak {
+                    return Err("sustained audio drift from picture".into());
+                }
+                self.excess_since = Some((capture, skew));
+            }
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, to: u64, rate: u64, check_from: u64) -> Result<(), String> {
         let window = 1_024_000_000_000 / rate;
         while self.end + window <= to {
@@ -114,16 +205,25 @@ impl Mixer {
                 self.cursor = Some(self.end);
                 if self.queued >= need {
                     self.queued -= need;
+                    self.expected_from = self.expected_from.map(|from| from.max(self.end));
                     continue;
                 }
             }
             if start >= check_from {
                 return Err("silent mixer window".into());
             }
+            if self
+                .expected_from
+                .is_some_and(|from| self.end >= from + INTERRUPTION)
+            {
+                return Err("sustained mixer silence with audio input".into());
+            }
         }
         Ok(())
     }
-    fn output(&mut self, stamp: u64, frames: u64, rate: u64) -> Result<(), String> {
+
+    // Where the first sample actually plays, including any queued audio.
+    fn output(&mut self, stamp: u64, frames: u64, rate: u64) -> Result<u64, String> {
         let label = match self.next {
             Some(n) if n.abs_diff(stamp) < 70 * MS => n,
             _ => {
@@ -135,9 +235,10 @@ impl Mixer {
                 stamp
             }
         };
+        let first = self.cursor.expect("packet placed") + self.queued * 1_000_000_000 / rate;
         self.queued += frames;
         self.next = Some(label + frames * 1_000_000_000 / rate);
-        Ok(())
+        Ok(first)
     }
 }
 
@@ -182,6 +283,9 @@ impl Trace {
         let (mut video, mut prev_tick, mut fps) = (START, None, 60u64);
         let (mut pause, mut silence, mut blocked, mut lag, mut buffer) = (0, 0, 0, 0, 0);
         let mut immediate = false;
+        let mut progress = Progress::default();
+        let mut waiting_for_track = None;
+        let mut last_input = None;
         // Restore the feed independently of event deletion during shrinking.
         let restore = START + (u64::from(self.events.last().map_or(0, |e| e.0)) + 1500) * MS;
         let settled = restore + 10_000 * MS;
@@ -199,6 +303,13 @@ impl Trace {
                     break;
                 }
                 events.next();
+                if matches!(a, Immediate(_) | Reconnect | Takeover) {
+                    progress = Progress::default();
+                }
+                if matches!(a, Reconnect | Takeover) {
+                    mix.interrupted();
+                    waiting_for_track = None;
+                }
                 match a {
                     Buffer(ms) => buffer = u64::from(ms) * MS,
                     Stall(ms) => blocked = capture + u64::from(ms) * MS,
@@ -220,7 +331,10 @@ impl Trace {
                         picture.took_over();
                         track.took_over()
                     }
-                    VideoPause(ms) => pause = capture + u64::from(ms) * MS,
+                    VideoPause(ms) => {
+                        progress.waiting = None;
+                        pause = capture + u64::from(ms) * MS;
+                    }
                     Fps(n) => fps = u64::from(n),
                 }
             }
@@ -253,23 +367,41 @@ impl Trace {
                             return Err("picture outside render tolerance".into());
                         }
                         prev_tick = Some(tick);
+                        progress.video(video, Some(tick))?;
+                    } else {
+                        progress.video(video, None)?;
                     }
                 }
                 video += 1_000_000_000 / fps;
             }
             if capture < silence {
+                mix.interrupted();
                 continue;
             }
             last_stamp = stamp;
             let age = u64::from(frames) * 1_000_000_000 / rate + 3 * MS;
             now = now.max(capture + buffer + age).max(blocked);
-            mix.advance(now.saturating_sub(lag), rate, settled)?;
+            let input = now.saturating_sub(lag);
+            // A stall, missing source packets, or a step in sender hold
+            // or mixer lag can move the mixer past a stretch with no data.
+            if stamp != capture || last_input.is_some_and(|last| input > last + age + 2 * MS) {
+                mix.interrupted();
+            }
+            last_input = Some(input);
+            mix.advance(input, rate, settled)?;
             let Some(delay) = track.audio(now, Basis::Follow(picture.delay()), interval) else {
-                if capture > settled {
+                if capture > settled || now - *waiting_for_track.get_or_insert(now) >= STARTUP {
                     return Err("track never started".into());
                 }
                 continue;
             };
+            waiting_for_track = None;
+            if stamp == capture {
+                mix.expect_audio(input, capture, delay);
+            }
+            if picture.delay().is_some_and(|d| d != delay) {
+                return Err("track missed picture delay".into());
+            }
             let clock = AudioClock {
                 now,
                 mixed: Some(Mixed {
@@ -312,7 +444,11 @@ impl Trace {
                     return Err("persistent excess delay".into());
                 }
             }
-            mix.output(out, u64::from(frames.saturating_add_signed(step)), rate)?;
+            let placed = u64::from(frames.saturating_add_signed(step));
+            let first = mix.output(out, placed, rate)?;
+            if stamp == capture {
+                mix.check_sync(capture, delay.max(input.saturating_sub(capture)), first)?;
+            }
         }
         Ok(())
     }
@@ -346,23 +482,82 @@ fn save(out: &Path, name: &str, t: &Trace) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     std::fs::write(out.join(name), serde_json::to_vec_pretty(t).unwrap()).map_err(|e| e.to_string())
 }
+// Fixed-width records keep mutations local. Every byte string maps to a
+// bounded trace, so the fuzzer spends its budget inside the timing engine.
+fn decode(bytes: &[u8]) -> Trace {
+    use Action::*;
+    let mut header = [0; 6];
+    let len = bytes.len().min(header.len());
+    header[..len].copy_from_slice(&bytes[..len]);
+    let rate = [48000, 44100, 96000][usize::from(header[0] % 3)];
+    let window = 1_024_000_000_000 / u64::from(rate);
+    let mut at = 1500;
+    let mut events = Vec::new();
+    for record in bytes[len..].as_chunks::<5>().0.iter().take(64) {
+        let value = u16::from_le_bytes([record[1], record[2]]);
+        at += u32::from(u16::from_le_bytes([record[3], record[4]]) % 2001);
+        let action = match record[0] % 12 {
+            0 => Buffer(value % 251),
+            1 => Stall(value % 1501),
+            2 => Silence(value % 1501),
+            3 => Jump((value % 4001) as i16 - 2000),
+            4 => Duplicate,
+            5 => Packet(256 + value % 1793),
+            6 => MixerLag(value % 151),
+            7 => Immediate(value & 1 != 0),
+            8 => Reconnect,
+            9 => Takeover,
+            10 => VideoPause(value % 1501),
+            _ => Fps(24 + value % 217),
+        };
+        events.push((at, action));
+    }
+    Trace {
+        seed: 0,
+        case: 0,
+        rate,
+        ppm: i32::from(u16::from_le_bytes([header[2], header[3]]) % 1001) - 500,
+        phase_ns: u64::from(u16::from_le_bytes([header[4], header[5]])) * window / 65536,
+        render_hz: 24 + u32::from(header[1] % 217),
+        events,
+    }
+}
+
+fn check(mut trace: Trace, out: &Path) -> Result<(), String> {
+    if let Err(failure) = trace.play() {
+        save(out, "failure.json", &trace)?;
+        minimize(&mut trace, &failure);
+        save(out, "minimal.json", &trace)?;
+        return Err(format!(
+            "seed {}, case {}: {failure}; replay {}/minimal.json",
+            trace.seed,
+            trace.case,
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "libfuzzer-sys")]
+pub fn fuzz(bytes: &[u8]) -> Result<(), String> {
+    check(decode(bytes), Path::new("harness-report/fuzz"))
+}
+
 pub fn run(mode: Mode, seed: u64, out: &Path) -> Result<(), String> {
     match mode {
         Mode::Generate(n) => {
             let mut r = Rng::new(seed);
             for case in 0..n {
-                let mut trace = generate(&mut r, seed, case);
-                if let Err(failure) = trace.play() {
-                    save(out, "failure.json", &trace)?;
-                    minimize(&mut trace, &failure);
-                    save(out, "minimal.json", &trace)?;
-                    return Err(format!(
-                        "seed {seed}, case {case}: {failure}; replay {}/minimal.json",
-                        out.display()
-                    ));
-                }
+                check(generate(&mut r, seed, case), out)?;
             }
             println!("{n} virtual streams passed (seed {seed})");
+            Ok(())
+        }
+        Mode::ReplayFuzz(path) => {
+            let input = decode(&std::fs::read(path).map_err(|e| e.to_string())?);
+            save(out, "trace.json", &input)?;
+            check(input, out)?;
+            println!("fuzz replay passed");
             Ok(())
         }
         Mode::Replay(ref path) | Mode::Minimize(ref path) => {
@@ -388,6 +583,80 @@ pub fn run(mode: Mode, seed: u64, out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzz_records_are_bounded_and_replay_as_ordinary_traces() {
+        let mut bytes = vec![1, 120, 0, 0, 255, 255];
+        for i in 0..80 {
+            bytes.extend_from_slice(&[i, 255, 255, 255, 255]);
+        }
+        for len in 0..=bytes.len() {
+            let trace = decode(&bytes[..len]);
+            trace.validate().unwrap();
+            assert_eq!(trace.events.len(), (len.saturating_sub(6) / 5).min(64));
+        }
+        let trace = decode(&bytes);
+        let saved = serde_json::to_vec(&trace).unwrap();
+        let replay: Trace = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(serde_json::to_vec(&replay).unwrap(), saved);
+        replay.play().unwrap();
+    }
+
+    #[test]
+    fn silence_before_the_settled_tail_is_detected_even_with_queued_samples() {
+        let mut mix = Mixer::default();
+        mix.advance(1500 * MS, 48000, 10_000 * MS).unwrap();
+        mix.expected_from = Some(1500 * MS);
+        mix.output(2200 * MS, 48000, 48000).unwrap();
+        mix.advance(1800 * MS, 48000, 10_000 * MS).unwrap();
+        assert_eq!(
+            mix.advance(1900 * MS, 48000, 10_000 * MS).unwrap_err(),
+            "sustained mixer silence with audio input"
+        );
+    }
+
+    #[test]
+    fn drift_must_shrink_while_the_stream_runs() {
+        let mut mix = Mixer::default();
+        mix.check_sync(0, 0, 120 * MS).unwrap();
+        mix.check_sync(6000 * MS, 0, 6100 * MS).unwrap();
+        assert_eq!(
+            mix.check_sync(12000 * MS, 0, 12100 * MS).unwrap_err(),
+            "sustained audio drift from picture"
+        );
+        // The target moves by 20 ms while the queue drains.
+        mix.check_sync(18000 * MS, 20 * MS, 18120 * MS).unwrap();
+    }
+
+    #[test]
+    fn old_timestamps_do_not_open_a_hole_in_fresh_audio() {
+        let trace: Trace =
+            serde_json::from_str(include_str!("../../../fixtures/stale-lead.json")).unwrap();
+        trace.validate().unwrap();
+        trace.play().unwrap();
+    }
+
+    #[test]
+    fn planned_silence_with_a_simultaneous_lag_change_is_not_a_dropout() {
+        let mut trace = decode(&[]);
+        trace.events = vec![
+            (1833, Action::Buffer(213)),
+            (3913, Action::Buffer(0)),
+            (4973, Action::Silence(100)),
+            (4983, Action::MixerLag(128)),
+        ];
+        trace.play().unwrap();
+    }
+
+    #[test]
+    fn a_repeated_render_tick_is_only_allowed_briefly_after_startup() {
+        let mut progress = Progress::default();
+        progress.video(0, None).unwrap();
+        progress.video(1000 * MS, Some(1)).unwrap();
+        progress.video(1010 * MS, Some(1)).unwrap();
+        assert!(progress.video(1400 * MS, Some(1)).is_err());
+    }
+
     #[test]
     fn shrinking_keeps_the_triggering_events_at_their_original_times() {
         let mut trace = generate(&mut Rng::new(7), 7, 0);

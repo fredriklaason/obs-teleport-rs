@@ -1,8 +1,8 @@
 //! Bursts of related faults, without waiting for recovery between actions.
 //! The live clock keeps the encoder, audio capture and network active.
-use crate::chaos::Rng;
 use crate::live::{Live, Picture};
 use engine::media::PixelFormat;
+use harness::Rng;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 

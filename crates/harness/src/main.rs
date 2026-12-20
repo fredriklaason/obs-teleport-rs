@@ -9,7 +9,7 @@
 //! cargo harness --soak <duration> [--fast [--cpu <percent>]] [--only <scenario>]
 //!               [--link <Mbit/s>] [--check]
 //! cargo harness --chaos <duration> [--seed <n>] [--only <scenario>]... [--check]
-//! cargo harness --simulate <count> [--seed <n>] | --replay <trace> | --minimize <trace>
+//! cargo harness --simulate <count> [--seed <n>] | --replay-fuzz <input> | --replay <trace> | --minimize <trace>
 //! cargo harness --scenario <profile> [--only <scenario>] [--check]
 //! cargo harness --chaos <duration> --overlap [--seed <n>] [--check]
 //! cargo harness --sync <duration> [--link <Mbit/s>] [--check]
@@ -57,7 +57,6 @@ mod profiles;
 mod rate;
 mod report;
 mod scenario;
-mod simulate;
 mod soak;
 mod sync;
 
@@ -67,6 +66,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine::Discovery;
+use harness::simulate;
 
 struct Args {
     out: PathBuf,
@@ -218,7 +218,7 @@ fn parse() -> Result<Args, String> {
             "--chaos" | "--xqc" => args.chaos = Some(live::parse_duration(&value()?)?),
             "--sync" => args.sync = Some(live::parse_duration(&value()?)?),
             "--rate" => args.rate = true,
-            "--simulate" | "--replay" | "--minimize" => {
+            "--simulate" | "--replay-fuzz" | "--replay" | "--minimize" => {
                 if args.simulation.is_some() {
                     return Err("select one simulation mode".into());
                 }

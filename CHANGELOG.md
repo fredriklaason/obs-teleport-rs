@@ -5,6 +5,12 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.9.2 (2026-12-20)
+
+- Fixed an audio dropout that could last over half a second after a stall
+  or a jump in audio timestamps.
+- Update the receiving PC for this fix. The sending PC can stay on 1.9.1.
+
 ## 1.9.1 (2026-12-19)
 
 - JPEG 90 keeps more detail in motion. At 1440p60, sending and receiving
