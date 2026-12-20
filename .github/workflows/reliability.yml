@@ -5,7 +5,7 @@ on:
     - cron: "23 3 * * 0"
   workflow_dispatch:
   pull_request:
-    paths: ["crates/**", "xtask/**", ".github/workflows/reliability.yml"]
+    paths: ["crates/**", "xtask/**", "scripts/fuzz-timing.sh", ".github/workflows/reliability.yml"]
 
 permissions:
   contents: read
@@ -28,6 +28,25 @@ jobs:
         with:
           name: obs-chaos
           path: obs-chaos.log
+  timing-fuzz:
+    if: github.event.schedule != '23 3 * * 0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      - name: Mutate virtual streams with LLVM edge coverage
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            scripts/fuzz-timing.sh -seed=42 -runs=20000
+          else
+            scripts/fuzz-timing.sh -runs=500000
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timing-fuzz
+          path: harness-report/fuzz/
   streams:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04

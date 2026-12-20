@@ -10,6 +10,7 @@ same available routes and encoders. Scheduling and timeout races can vary.
 ```sh
 cargo harness --simulate 1000000 --seed 42 --out harness-report/sim
 cargo harness --replay fixtures/partial-mix.json
+cargo harness --replay fixtures/stale-lead.json
 ```
 
 Each case drives the engine's playout, delay selection and render timing
@@ -18,6 +19,16 @@ of 44.1, 48 or 96 kHz, initial mixer phase, clock drift up to ±500 ppm and
 a display rate. Fifteen timed events change packet sizes, mixer lag,
 sender buffering, timestamps, video cadence, immediate mode and connection
 state. They can also stall delivery, pause video or silence the input.
+
+During playback the simulator checks for 350 ms of missed mixer windows
+or stalled render ticks while input continues. It allows three seconds
+for startup, excludes missing input and timestamp discontinuities, and
+accounts for intentional increases in picture delay. It compares the
+predicted position of each packet in the sample queue with the picture
+delay or earliest possible arrival, whichever is later. If the difference
+stays above 70 ms for six seconds at the same target latency, it must
+have fallen at least 5 ms from its peak in that interval. This allows
+gradual sample correction.
 
 After restoring the feed the model allows ten seconds for convergence and
 checks the next ten for silent mixes, dropped packets, excess delay and
@@ -34,6 +45,50 @@ on another build, independently of changes to the generator.
 cargo harness --minimize harness-report/sim/failure.json --out harness-report/reduced
 cargo harness --replay harness-report/reduced/minimal.json
 ```
+
+## Coverage-guided timing tests
+
+On macOS or Linux, run the script from a checkout with the normal Rust and
+C++ build tools. It builds libFuzzer and instruments the Rust driver and
+engine with LLVM edge counters in a separate target directory. The regular
+plugin build uses neither libFuzzer nor Loom.
+
+```sh
+scripts/fuzz-timing.sh -seed=42 -runs=20000
+scripts/fuzz-timing.sh -runs=500000
+```
+
+The driver maps every input to a virtual stream. A six-byte header picks
+sample rate, display rate, clock drift and mixer phase. Each five-byte
+record selects an action, its argument and the time since the last action.
+Up to 64 events share one stream and can land together. The fuzzer keeps
+inputs that reach new coverage in `harness-report/fuzz/corpus/` for the
+next local run. The reliability workflow runs 20,000 inputs on relevant
+pull requests and 500,000 nightly.
+
+For a failed check, replay the reduced JSON with the ordinary harness.
+For a panic, use the raw artifact path printed by libFuzzer in place of
+`crash-INPUT`. The latter command also writes `trace.json` before playback.
+Save the JSON for regressions across builds. A seed alone cannot reproduce
+a coverage-guided run with a different corpus or binary.
+
+```sh
+cargo harness --replay harness-report/fuzz/minimal.json
+cargo harness --replay-fuzz harness-report/fuzz/crash-INPUT --out harness-report/replay
+```
+
+## Pacer thread schedules
+
+```sh
+cargo test -p engine --lib --features loom-tests pacer::schedules
+```
+
+This separate unit test build substitutes Loom's synchronization primitives
+and thread scheduler in the video pacer. It explores a clear racing with
+frame delivery followed by a replacement, and a producer racing with stop.
+A stale frame after clear, a lost wakeup, a stuck join or a push accepted
+after shutdown fails the test. Frames are already due. The ordinary tests
+exercise timed waits and real thread scheduling separately.
 
 ## Live profiles
 

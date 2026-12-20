@@ -499,6 +499,25 @@ impl Playout {
                 }
             }
         }
+        // A backlog or stale timestamps in consecutive sampling spans
+        // can move fresh audio far into the future. If the unused lead
+        // alone would cost a full missed-deadline recovery period, learn
+        // it afresh. Leave the picture delay and actual sender hold intact.
+        if capture <= clock.now
+            && stamp > capture.saturating_add(delay)
+            && stamp
+                > capture
+                    .max(clock.now.saturating_sub(clock.lag))
+                    .saturating_add(Misses::RECOVER_NS)
+        {
+            self.lead.reset();
+            let needed = Lead::needed(clock.now, capture, clock.lag);
+            stamp = capture.saturating_add(if needed > delay {
+                self.lead.update(clock.now, needed)
+            } else {
+                delay
+            });
+        }
         let mut step = self.timeline.adjust(stamp, frames, rate, clock.mixed);
         if step.is_none()
             && let Some(at) = self.timeline.resume_at(stamp, clock.mixed)

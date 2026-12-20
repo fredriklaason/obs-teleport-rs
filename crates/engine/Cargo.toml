@@ -27,3 +27,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_System_IO",
 ] }
+
+[features]
+loom-tests = ["dep:loom"]
+
+[dependencies.loom]
+version = "0.7"
+optional = true
