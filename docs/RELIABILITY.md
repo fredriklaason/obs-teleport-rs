@@ -161,7 +161,9 @@ separately for the full existing smoke suite.
 * A synthetic camera passes through the plugin's Render Delay filter.
   Rendered output must keep changing through clock jumps, repeats and
   resets. Gaps over 100 ms fail outside the intentional 200 ms pause,
-  where the measured gap must be between 150 and 300 ms.
+  where the measured gap must be between 150 and 300 ms. If OBS lags more
+  than a tenth of its frames, as on a slow software renderer, the test
+  only requires that the camera is still running after the last fault.
 
 ## Linux packet loss
 

@@ -543,9 +543,17 @@ pub(super) unsafe fn camera(
             func(lib, b"obs_source_output_video")?,
         )
     };
+    type Count = unsafe extern "C" fn() -> u32;
+    // SAFETY: signatures from obs.h.
+    let (ticks, lagged): (Count, Count) = unsafe {
+        (
+            func(lib, b"obs_get_total_frames")?,
+            func(lib, b"obs_get_lagged_frames")?,
+        )
+    };
     type Records = Mutex<Vec<(Instant, u8)>>;
     unsafe extern "C" fn shown(param: *mut c_void, data: *mut video_data) {
-        // SAFETY: NV12 output at 1920x1080, the probe covers the top left.
+        // SAFETY: NV12 output at 320x180, which the camera fills.
         unsafe {
             let d = &*data;
             let y = *d.data[0].add(40 * d.linesize[0] as usize + 40);
@@ -571,6 +579,8 @@ pub(super) unsafe fn camera(
         output(0, source);
         add(std::ptr::null(), shown, param)
     }
+    // SAFETY: video is running.
+    let before = unsafe { (ticks(), lagged()) };
     let start = Instant::now();
     for i in 0..420 {
         sleep(
@@ -605,6 +615,14 @@ pub(super) unsafe fn camera(
         remove(shown, param);
         output(0, std::ptr::null_mut())
     }
+    let ended = Instant::now();
+    // SAFETY: as above.
+    let (ticks, lagged) = unsafe {
+        (
+            ticks().wrapping_sub(before.0),
+            lagged().wrapping_sub(before.1),
+        )
+    };
     let mut changes = Vec::new();
     let mut previous = 0u8;
     for (at, y) in records.into_inner().unwrap() {
@@ -619,23 +637,36 @@ pub(super) unsafe fn camera(
         let stall = usize::from((4900..=5300).contains(&elapsed));
         worst[stall] = worst[stall].max(pair[1].duration_since(pair[0]));
     }
-    if changes.len() < 260
+    let report = format!(
+        "camera {} changes, worst gap {:?}, including injected 200 ms pause {:?}; OBS lagged {lagged} of {ticks} frames",
+        changes.len(),
+        worst[0],
+        worst[1]
+    );
+    // The pause, the last fault, ends 1.8 s before the end: a camera that
+    // stays frozen after a fault fails at any speed.
+    let running = |within: u64| {
+        changes
+            .last()
+            .is_some_and(|t| ended.duration_since(*t) <= Duration::from_millis(within))
+    };
+    if lagged > ticks / 10 {
+        return if running(1000) {
+            Ok(format!(", {report}, so its timing is not checked"))
+        } else {
+            Err(format!("{report}; it stopped"))
+        };
+    }
+    // 348 pictures are sent after the first second. The camera and OBS each
+    // run at 60 Hz on a clock of their own: while a picture lands next to a
+    // tick, as many as every other one is replaced before it is drawn.
+    if changes.len() < 150
         || worst[0] > Duration::from_millis(100)
         || worst[1] > Duration::from_millis(300)
         || worst[1] < Duration::from_millis(150)
-        || changes
-            .last()
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(100))
+        || !running(100)
     {
-        return Err(format!(
-            "camera: {} changes, worst gap {:?}, including injected 200 ms pause {:?}",
-            changes.len(),
-            worst[0],
-            worst[1]
-        ));
+        return Err(report);
     }
-    Ok(format!(
-        ", camera worst gap {:?}, including 200 ms pause {:?}",
-        worst[0], worst[1]
-    ))
+    Ok(format!(", {report}"))
 }

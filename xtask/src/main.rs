@@ -2603,6 +2603,51 @@ unsafe fn run_smoke(
         ))
     }
 
+    /// Sets OBS's canvas to the camera check's 320x180 picture. Reading back
+    /// a 1080p canvas can take 100 ms on a software renderer, which is all
+    /// CI's macOS runners have, and the check would time that instead.
+    ///
+    /// # Safety
+    /// libobs is running with no output started; the function is libobs's.
+    #[cfg(target_os = "macos")]
+    unsafe fn shrink_canvas(libobs: &Path, reset_video: ResetVideo) -> Result<(), String> {
+        let contents = libobs
+            .ancestors()
+            .find(|p| p.ends_with("Contents"))
+            .ok_or("camera: libobs is not inside OBS.app")?;
+        let graphics = contents.join("Frameworks/libobs-opengl.dylib");
+        let graphics = CString::new(graphics.to_string_lossy().as_bytes()).expect("no NUL");
+        let mut video = VideoInfo {
+            graphics_module: graphics.as_ptr(),
+            fps_num: 60,
+            fps_den: 1,
+            base_width: 320,
+            base_height: 180,
+            output_width: 320,
+            output_height: 180,
+            output_format: 2, // VIDEO_FORMAT_NV12
+            adapter: 0,
+            gpu_conversion: true,
+            colorspace: 2, // VIDEO_CS_709
+            range: 1,      // VIDEO_RANGE_PARTIAL
+            scale_type: 2, // OBS_SCALE_BICUBIC
+        };
+        // OBS ends the encoder of the test before on a thread of its own, and
+        // refuses to reset video until it has.
+        const ACTIVE: c_int = -4; // OBS_VIDEO_CURRENTLY_ACTIVE
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: per the function contract; `video` outlives the call.
+            match unsafe { reset_video(&mut video) } {
+                0 => return Ok(()),
+                ACTIVE if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                error => return Err(format!("camera: obs_reset_video returned {error}")),
+            }
+        }
+    }
+
     /// Measures what OBS adds around Teleport RS, in real libobs. An engine
     /// sender streams 1080p60 frames whose brightness counts them; a
     /// Teleport RS source shows them on OBS's output; a raw video callback,
@@ -4907,6 +4952,7 @@ unsafe fn run_smoke(
                         init_module,
                     )?);
                     if options.camera {
+                        shrink_canvas(libobs, reset_video)?;
                         lines.push(lineup(&api, &lib, libobs, open_module, init_module, true)?);
                     }
                 }
