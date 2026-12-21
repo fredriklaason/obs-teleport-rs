@@ -233,7 +233,9 @@ Render Delay filters off unless you want their delay added too.
 The delay counts from the moment the gaming PC's OBS rendered the frame.
 If the voice still leads, add a frame or so for the game's capture and
 the monitor to the microphone's Sync Offset and to the filter. Deleting
-the Teleport RS source, or choosing None, takes back what it added. With
+the Teleport RS source, or choosing None, takes back what it added.
+Turning off **Delay mic and camera** takes it back too but keeps your
+choices, so turning it on again restores the delay. With
 "Show frames immediately" on there is no fixed delay, so
 the source takes back what it added. Pick a microphone or camera in one
 Teleport RS source only: two sources that pick the same one each add

@@ -5,6 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- A **Delay mic and camera** switch turns the local device delay off and
+  on without clearing the chosen mic and camera.
+
 ## 1.9.2 (2026-12-20)
 
 - Fixed an audio dropout that could last over half a second after a stall
