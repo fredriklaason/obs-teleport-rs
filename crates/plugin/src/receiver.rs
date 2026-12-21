@@ -1013,6 +1013,7 @@ impl<K: Kind> InputSource for Receiver<K> {
         settings.set_default_int(AUDIO_TRACK, 1);
         settings.set_default_bool(MONITOR_ONLY, false);
         settings.set_default_string(HOLD, DEFAULT_HOLD);
+        settings.set_default_bool(lineup::ENABLED, true);
         settings.set_default_string(lineup::MIC, "");
         settings.set_default_string(lineup::CAMERA, "");
     }

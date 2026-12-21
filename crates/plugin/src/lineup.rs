@@ -20,6 +20,8 @@ use obs::{
 
 use crate::receiver::lock;
 
+/// Off keeps the chosen devices but takes back the delay.
+pub const ENABLED: &CStr = c"sync-enabled";
 pub const MIC: &CStr = c"sync-mic";
 pub const CAMERA: &CStr = c"sync-camera";
 /// What this source added to the microphone's Sync Offset, in ns, and
@@ -48,6 +50,8 @@ struct State {
     /// The chosen microphone and camera (UUIDs; empty for none).
     mic: String,
     camera: String,
+    /// "Delay mic and camera" is on.
+    enabled: bool,
     /// The last delay picked since OBS started, in ns. Use each saved
     /// contribution until a connection picks a new one.
     delay: Option<u64>,
@@ -87,15 +91,17 @@ impl Lineup {
         sync
     }
 
-    /// Follows the Microphone and Camera lists.
+    /// Follows the switch and the Microphone and Camera lists.
     pub fn choose(&self, settings: DataRef<'_>) {
         let (mic, camera) = (settings.string(MIC), settings.string(CAMERA));
+        let enabled = settings.bool(ENABLED);
         let mut state = lock(&self.0);
-        if (&state.mic, &state.camera) == (&mic, &camera) {
+        if (&state.mic, &state.camera, state.enabled) == (&mic, &camera, enabled) {
             return;
         }
         state.mic = mic;
         state.camera = camera;
+        state.enabled = enabled;
         drop(state);
         self.queue();
     }
@@ -143,7 +149,7 @@ impl Lineup {
 
     pub fn queue(&self) {
         {
-            let state = lock(&self.0);
+            let mut state = lock(&self.0);
             // Nothing chosen and nothing to take back.
             if [
                 &state.mic,
@@ -154,6 +160,7 @@ impl Lineup {
             .iter()
             .all(|uuid| uuid.is_empty())
             {
+                state.note.clear();
                 return;
             }
         }
@@ -166,7 +173,7 @@ impl Lineup {
     fn apply(&self) {
         let mut state = lock(&self.0);
         let state = &mut *state;
-        let (mic, camera) = if state.removed {
+        let (mic, camera) = if state.removed || !state.enabled {
             (String::new(), String::new())
         } else {
             (state.mic.clone(), state.camera.clone())
@@ -174,6 +181,10 @@ impl Lineup {
         // A camera with its own sound has it delayed by the filter already.
         let mic = if mic == camera { String::new() } else { mic };
         let mut notes = Vec::new();
+        let chosen = !(state.mic.is_empty() && state.camera.is_empty());
+        if !state.removed && !state.enabled && chosen {
+            notes.push("Mic and camera delay is off.".into());
+        }
 
         // The microphone: in nanoseconds, as OBS keeps it.
         let mic_target = state.delay.map(|d| d as i64);
@@ -428,6 +439,9 @@ fn listed(source: &SourceInfo, kinds: &[&str], flag: u32) -> bool {
 pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
     let mut sources = obs::input_sources();
     sources.sort_by_key(|s| s.name.to_lowercase());
+    props.add_bool(ENABLED, "Delay mic and camera").long_description(
+        "Turn off to remove the delay from the chosen mic and camera while keeping them selected.",
+    );
     let both = [MIC_KINDS, CAMERA_KINDS].concat();
     let lists = [
         (

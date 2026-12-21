@@ -938,6 +938,8 @@ their true colour on the receiver.
   can switch types while keeping its name and enabled state. The new
   filter must be attached before the old one is removed. Removing the
   receiver takes back its mic offset and removes only its own filter.
+  Turning off its "Delay mic and camera" switch (`sync-enabled`, on by
+  default) does the same but keeps the picked devices.
 - **Latency readout.** At the decoder’s handoff to the receiver sink,
   `latency = now - (capture_ts + offset)`. Playback delay and OBS compositing
   are excluded. The stages include sender queue + encode, network + receive
