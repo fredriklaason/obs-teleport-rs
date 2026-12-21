@@ -91,7 +91,7 @@ pub fn rss_bytes() -> Option<u64> {
 /// them. Resident memory does not fall when memory is freed: the allocator
 /// keeps the pages for the next allocation, so it shows the most a run held
 /// at once. This falls with every free, and what a leak holds stays in it.
-/// Read on macOS.
+/// Read on macOS and with glibc.
 pub fn heap_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -101,7 +101,14 @@ pub fn heap_bytes() -> Option<u64> {
         unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &raw mut stats) };
         Some(stats.size_in_use as u64)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: mallinfo2 has no preconditions; it locks and sums every
+        // arena. Large blocks are mapped on their own and counted apart.
+        let info = unsafe { libc::mallinfo2() };
+        Some((info.uordblks + info.hblkhd) as u64)
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
     None
 }
 
