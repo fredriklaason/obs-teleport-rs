@@ -40,6 +40,7 @@ use crate::util::{
     BufferPool, Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, hang_up, lock,
     sleep_unless, timed_out,
 };
+use crate::version::Version;
 
 /// A JPEG frame this much older than the newest shown is a restarted source
 /// clock (a device reopened), not a late frame, and is shown.
@@ -209,6 +210,8 @@ pub enum Status {
         /// this connection goes another way.
         blocked_cable: Option<SocketAddr>,
         sender: String,
+        /// The plugin version the sender runs, if its Hello says.
+        version: Option<Version>,
         /// The video codec the sender sends.
         codec: Codec,
         /// First valid clock round trip, before media starts arriving.
@@ -411,7 +414,7 @@ impl Shared {
     /// being behind.
     fn dropped_behind(&self, timestamp_ns: u64) {
         let capture = self.to_local(timestamp_ns);
-        lock(&self.stats).dropped_behind(capture);
+        lock(&self.stats).dropped_behind(clock::now(), capture);
         self.last_behind_ns.store(clock::now(), Ordering::Relaxed);
         self.behind.hit(&self.config.name);
     }
@@ -456,7 +459,7 @@ impl Shared {
         }
         let shown = frame.filter(|f| f.format().is_some());
         let (Some(frame), Some(capture)) = (shown, self.to_local(meta.timestamp_ns)) else {
-            lock(&self.stats).dropped();
+            lock(&self.stats).dropped(clock::now());
             return;
         };
         // A later StreamInfo can arrive while a frame is decoding.
@@ -480,7 +483,7 @@ impl Shared {
             return;
         }
         let Some(capture) = self.to_local(meta.timestamp_ns) else {
-            lock(&self.stats).dropped();
+            lock(&self.stats).dropped(clock::now());
             return;
         };
         // A later StreamInfo can arrive while a frame is decoding.
@@ -505,7 +508,7 @@ impl Shared {
         let behind = timestamp_ns.saturating_sub(meta.timestamp_ns);
         if generation == meta.generation && behind > 0 && behind < TIMESTAMP_RESTART_NS {
             drop(newest);
-            lock(&self.stats).dropped();
+            lock(&self.stats).dropped(clock::now());
             return;
         }
         *newest = (meta.generation, meta.timestamp_ns);
@@ -1529,10 +1532,12 @@ fn stream(
     // silence this long means it hung with the connection still open:
     // end it and reconnect rather than show "Connected" forever.
     read.set_timeout(SILENCE_TIMEOUT)?;
+    let version = Version::parse(&sender.plugin_version);
     log::info!(
-        "{}: connected to '{}' at {addr} ({})",
+        "{}: connected to '{}'{} at {addr} ({})",
         shared.config.name,
         sender.name,
+        crate::version::suffix(version),
         describe_link(route.link)
     );
     let first_rtt_ns = lock(&shared.clock_path).rtt_ns();
@@ -1542,6 +1547,7 @@ fn stream(
         link: route.link,
         blocked_cable: route.blocked_cable,
         sender: sender.name.clone(),
+        version,
         codec: sender.codecs.first().cloned().unwrap_or(Codec::Jpeg),
         encrypted,
         unwanted_video: !shared.config.video && !subscribed,
@@ -2926,7 +2932,7 @@ fn read_messages(
                 liveness.ponged(pong.t1);
                 record_pong(shared, pong);
             }
-            Message::SenderStats(stats) => lock(&shared.stats).sender = Some(stats),
+            Message::SenderStats(stats) => lock(&shared.stats).sender_stats(clock::now(), stats),
             Message::AudioTiming(timing) => {
                 lock(&shared.stats).sender_audio = Some(timing);
                 shared.sink.audio_timing(timing);

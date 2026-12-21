@@ -121,6 +121,10 @@ slowly moving soft gradients trailing by one brightness level.
 Add a "Teleport RS" source and pick the sender under Stream.
 In Paired mode, paste the sender's pairing code. Click OK to connect.
 
+- **Check**, the first line under **Connection**, says what is wrong and
+  what to do about it, or **Good**. It looks for a slow cable, JPEG on Wi-Fi, frames
+  dropped in the last minute, a blocked direct cable, a missing audio
+  track, extra audio buffering and an outdated version on either PC.
 - **Connection** shows the network, encryption, codec, actual audio track
   and playback timing. In the **Timing** row, **latency** is the median
   time from capture through decoding. **Playback delay** is the target
@@ -380,7 +384,8 @@ addresses, give each end a fixed address instead (for example 10.0.0.1
 and 10.0.0.2, no gateway), and pick the cable under Network Interface on
 the sender (Show Advanced).
 
-**Stutter or dropped frames.** Try wired gigabit Ethernet. In our
+**Stutter or dropped frames.** Click **Refresh** on the receiver and read
+the **Check** line first. Try wired gigabit Ethernet. In our
 detailed pan, JPEG 90 averaged 324 Mbit/s at 1080p60 and 502 Mbit/s at
 1440p60. The rate changes with the scene.
 For 4K60, prefer 2.5 GbE (see [Which network?](#which-network)). If the

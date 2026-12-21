@@ -52,6 +52,7 @@ use crate::util::{
     BufferPool, Episode, ReadHandle, SILENCE_TIMEOUT, STATS_LOG_INTERVAL_NS, duration, hang_up,
     lock, read_lock, timed_out, write_lock,
 };
+use crate::version::Version;
 
 /// How much video a receiver may have queued before its video is dropped.
 const MAX_QUEUED: Duration = Duration::from_millis(500);
@@ -1404,7 +1405,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         *deadline = None;
     }
 
-    let conn = Arc::new(Conn::new(
+    let mut conn = Conn::new(
         addr,
         hello.name.clone(),
         socket.try_clone().ok(),
@@ -1412,7 +1413,9 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
         hello.codecs.contains(&Codec::AudioTiming),
         hello.codecs.contains(&Codec::AudioSilence),
         subscribe,
-    ));
+    );
+    conn.version = Version::parse(&hello.plugin_version);
+    let conn = Arc::new(conn);
     conn.answer_ping(first_ping.0, first_ping.1);
     let writer_thread = {
         let (conn, shared) = (conn.clone(), shared.clone());
@@ -1457,8 +1460,9 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, key: u64) {
     }
     shared.receivers_changed();
     log::info!(
-        "{context}: receiver '{}' connected from {addr}{}",
+        "{context}: receiver '{}'{} connected from {addr}{}",
         hello.name,
+        crate::version::suffix(conn.version),
         if subscribed {
             conn.wanted()
         } else {
@@ -1609,6 +1613,8 @@ struct Item {
 pub struct ReceiverInfo {
     pub addr: SocketAddr,
     pub name: String,
+    /// The plugin version it runs, if its Hello says.
+    pub version: Option<Version>,
     /// Media queued for it, in milliseconds: the longer of its video and
     /// its audio, each by its own timestamps.
     pub queued_ms: u32,
@@ -1693,6 +1699,7 @@ impl Item {
 struct Conn {
     addr: SocketAddr,
     name: String,
+    version: Option<Version>,
     /// Takes JPEG frames in parts.
     parts: bool,
     /// Takes JPEG frames in tiles.
@@ -1824,6 +1831,7 @@ impl Conn {
         Conn {
             addr,
             name,
+            version: None,
             parts,
             tiles,
             stale: Mutex::new(Stale::default()),
@@ -2023,6 +2031,7 @@ impl Conn {
         ReceiverInfo {
             addr: self.addr,
             name: self.name.clone(),
+            version: self.version,
             queued_ms,
             dropped_frames: self.dropped.load(Ordering::Relaxed),
             video: self.video,

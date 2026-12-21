@@ -3,6 +3,7 @@
 //! never imports the `obs` crate.
 
 pub mod audio_timeline;
+pub mod check;
 pub mod clock;
 pub mod discovery;
 mod governor;
@@ -13,6 +14,7 @@ pub mod sender;
 pub mod stats;
 mod tcpinfo;
 mod util;
+pub mod version;
 
 pub use discovery::{Announcer, Discovery, Interface, Peer, interfaces};
 pub use receiver::{
@@ -20,6 +22,7 @@ pub use receiver::{
 };
 pub use sender::{ReceiverInfo, Receivers, Sender, SenderConfig};
 pub use stats::Stats;
+pub use version::Version;
 
 /// Re-exported so the plugin builds frames and colour data without its own
 /// dependency on these crates' versions.

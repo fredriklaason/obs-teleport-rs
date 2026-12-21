@@ -1146,6 +1146,15 @@ fn a_paired_receiver_gets_encrypted_frames() {
     let sink = Arc::new(Recorder::default());
     let _receiver = paired_receiver(&discovery, sender.port(), sink.clone(), Some(pairing));
     wait_connected(&sender, &[&sink]);
+    // Each end knows the version of the other.
+    let ours = engine::Version::ours();
+    assert!(ours.is_some());
+    assert_eq!(sender.receivers()[0].version, ours);
+    let events = sink.wait_for("nothing", |_| true);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Status(Status::Connected { version, .. }) if *version == ours
+    )));
     sink.wait_for("an encrypted connection", |e| {
         e.iter().any(|e| {
             matches!(

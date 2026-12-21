@@ -37,6 +37,10 @@ pub struct Stats {
     pub mbit_per_s: f64,
     /// Frames lost on the receiver plus frames the sender dropped for it.
     pub dropped_frames: u64,
+    /// Those dropped in the last minute, but for frames that waited while
+    /// this receiver connected; and the frames decoded in it.
+    pub dropped_last_minute: u64,
+    pub decoded_last_minute: u64,
     /// Audio packets received on the selected track, and how many did
     /// not follow on from the one before (see `AUDIO_GAP_NS`).
     pub audio_packets: u64,
@@ -151,6 +155,8 @@ pub(crate) struct Recorder {
     presented: VecDeque<Presented>,
     arrivals: VecDeque<(u64, usize)>,
     dropped: u64,
+    /// Drops of the last minute: (when noticed, how many).
+    drops: VecDeque<(u64, u64)>,
     session: Session,
     period: Period,
     pub(crate) sender: Option<proto::SenderStats>,
@@ -193,8 +199,30 @@ impl Recorder {
         session.audio_next_ns = Some(timestamp_ns + duration);
     }
 
-    pub(crate) fn dropped(&mut self) {
+    pub(crate) fn dropped(&mut self, now: u64) {
         self.dropped += 1;
+        self.note_drops(now, 1);
+    }
+
+    /// The sender's latest counters for this connection.
+    pub(crate) fn sender_stats(&mut self, now: u64, stats: proto::SenderStats) {
+        let before = self.sender.map_or(0, |s| s.dropped_frames);
+        self.note_drops(now, stats.dropped_frames.saturating_sub(before));
+        self.sender = Some(stats);
+    }
+
+    fn note_drops(&mut self, now: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.drops.push_back((now, count));
+        while self
+            .drops
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) > MINUTE)
+        {
+            self.drops.pop_front();
+        }
     }
 
     /// A frame dropped because this receiver is behind, captured at
@@ -209,13 +237,14 @@ impl Recorder {
     /// dropped for the next. That is the change-over and not the link, so
     /// the frame counts as dropped but in no report: a sender that lowers
     /// its quality when frames are dropped would lower it at such a move.
-    pub(crate) fn dropped_behind(&mut self, capture: Option<u64>) {
+    pub(crate) fn dropped_behind(&mut self, now: u64, capture: Option<u64>) {
         self.dropped += 1;
         let waited = capture
             .zip(self.period.reading_since)
             .is_some_and(|(capture, since)| capture < since);
         if !waited {
             self.period.behind = self.period.behind.saturating_add(1);
+            self.note_drops(now, 1);
         }
     }
 
@@ -429,6 +458,17 @@ impl Recorder {
             fps_out: self.presented.iter().filter(|p| recent(p.at)).count() as f64,
             mbit_per_s: bytes as f64 * 8.0 / 1e6,
             dropped_frames: self.dropped + self.sender.map_or(0, |s| s.dropped_frames),
+            dropped_last_minute: self
+                .drops
+                .iter()
+                .filter(|(at, _)| now.saturating_sub(*at) <= MINUTE)
+                // The sender's counter is the peer's word: never overflow.
+                .fold(0, |sum: u64, (_, count)| sum.saturating_add(*count)),
+            decoded_last_minute: self
+                .presented
+                .iter()
+                .filter(|p| now.saturating_sub(p.at) <= MINUTE)
+                .count() as u64,
             audio_packets: self.session.audio_packets,
             audio_gaps: self.session.audio_gaps,
             sender_audio_buffering_ms: self
@@ -462,7 +502,7 @@ mod tests {
             let now = i * frame;
             recorder.arrived(now, 100_000);
             if i == 10 {
-                recorder.dropped();
+                recorder.dropped(now);
             } else {
                 recorder.presented(now + 2_000_000, now, now + 1_000_000, 500_000);
             }
@@ -539,7 +579,7 @@ mod tests {
         for i in 0..10 {
             recorder.transit(2_100 * ms + (4 + i) * ms, 2_100 * ms);
         }
-        recorder.dropped_behind(Some(2_150 * ms));
+        recorder.dropped_behind(2_200 * ms, Some(2_150 * ms));
         let report = recorder.report(3 * SECOND);
         assert_eq!(
             report,
@@ -630,20 +670,50 @@ mod tests {
         // A frame the sender sent 60 ms before that, dropped for the one
         // after it; then one captured since, dropped as this receiver fell
         // behind.
-        recorder.dropped_behind(Some(940 * ms));
+        recorder.dropped_behind(1_010 * ms, Some(940 * ms));
         assert_eq!(recorder.report(1_500 * ms).dropped, 0);
-        recorder.dropped_behind(Some(1_520 * ms));
+        recorder.dropped_behind(1_600 * ms, Some(1_520 * ms));
         assert_eq!(recorder.report(2 * SECOND).dropped, 1);
         // With the sender's clock not placed there is no telling which.
-        recorder.dropped_behind(None);
+        recorder.dropped_behind(2_100 * ms, None);
         assert_eq!(recorder.report(2_500 * ms).dropped, 1);
         // All three were dropped.
         assert_eq!(recorder.dropped, 3);
         // The next connection is read from its own start.
         recorder.reset();
         recorder.report(10 * SECOND);
-        recorder.dropped_behind(Some(9_950 * ms));
+        recorder.dropped_behind(10_010 * ms, Some(9_950 * ms));
         assert_eq!(recorder.report(10_500 * ms).dropped, 0);
+    }
+
+    #[test]
+    fn drops_of_the_last_minute_leave_out_older_ones_and_the_change_over() {
+        let mut recorder = Recorder::default();
+        let recent = |recorder: &Recorder, now| {
+            let stats = recorder.snapshot(now).unwrap();
+            (stats.dropped_last_minute, stats.dropped_frames)
+        };
+        let sender = |dropped_frames| proto::SenderStats {
+            queued_ms: 0,
+            dropped_frames,
+            encode_us: 0,
+        };
+        recorder.report(SECOND);
+        // Waited while the receiver connected: in the total only.
+        recorder.dropped_behind(SECOND, Some(SECOND / 2));
+        recorder.dropped(2 * SECOND);
+        recorder.sender_stats(3 * SECOND, sender(4));
+        recorder.sender_stats(4 * SECOND, sender(4));
+        recorder.sender_stats(40 * SECOND, sender(10));
+        recorder.presented(40 * SECOND, 39 * SECOND, 39 * SECOND, 0);
+        assert_eq!(recent(&recorder, 41 * SECOND), (11, 12));
+        assert_eq!(recent(&recorder, 90 * SECOND), (6, 12));
+        assert_eq!(recent(&recorder, 101 * SECOND), (0, 12));
+        // A counter that jumps about, as only a faulty sender's would.
+        for dropped in [u64::MAX - 100, 0, u64::MAX - 100] {
+            recorder.sender_stats(102 * SECOND, sender(dropped));
+        }
+        assert_eq!(recent(&recorder, 102 * SECOND).0, u64::MAX);
     }
 
     #[test]
