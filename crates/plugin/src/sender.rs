@@ -319,7 +319,15 @@ impl Slot {
             return;
         }
         for r in receivers {
-            table.row("Receiver", &[&r.name, &r.addr.to_string()]);
+            let version = r.version.map(|v| format!("v{v}"));
+            table.row(
+                "Receiver",
+                &[
+                    &r.name,
+                    &r.addr.to_string(),
+                    version.as_deref().unwrap_or_default(),
+                ],
+            );
             let video = if r.video {
                 format!("{} dropped", r.dropped_frames)
             } else {
@@ -333,6 +341,12 @@ impl Slot {
                     &r.link_text().unwrap_or_default(),
                 ],
             );
+            if let Some(update) = engine::Version::ours()
+                .zip(r.version)
+                .and_then(|(ours, theirs)| ours.update_text(&r.name, theirs))
+            {
+                table.row("Update", &[&update]);
+            }
         }
         let quality = sender.quality();
         if config.adaptive_quality && config.codec == Codec::Jpeg && quality < config.quality {

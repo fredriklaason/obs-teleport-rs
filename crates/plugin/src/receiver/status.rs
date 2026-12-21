@@ -28,20 +28,40 @@ pub(super) fn describe(
         None => table.row("Status", &["Select a stream and click OK to connect."]),
         Some(Status::Searching) => table.row("Status", &["Looking for the sender…"]),
         Some(Status::Connecting(addr)) => table.row("Connecting", &[&addr.to_string()]),
-        Some(Status::Connected {
-            addr,
-            link,
-            blocked_cable,
-            sender,
-            codec,
-            encrypted,
-            unwanted_video,
-            sends_video,
-            failed_over,
-            moved_from,
-            ..
-        }) => {
-            table.row("Receiving", &[sender, &addr.to_string()]);
+        Some(
+            status @ Status::Connected {
+                addr,
+                link,
+                sender,
+                version,
+                codec,
+                encrypted,
+                sends_video,
+                failed_over,
+                moved_from,
+                ..
+            },
+        ) => {
+            // First, so it is the one thing to read.
+            let buffering = timing
+                .sender_audio_buffering_ms
+                .or_else(|| stats.and_then(|s| s.sender_audio_buffering_ms));
+            let problems = engine::check::problems(status, audio, stats, buffering);
+            if problems.is_empty() && stats.is_some() {
+                table.row("Check", &["Good. No problems found."]);
+            }
+            for (i, problem) in problems.iter().enumerate() {
+                table.row(if i == 0 { "Check" } else { "" }, &[problem]);
+            }
+            let version = version.map(|v| format!("v{v}"));
+            table.row(
+                "Receiving",
+                &[
+                    sender,
+                    &addr.to_string(),
+                    version.as_deref().unwrap_or_default(),
+                ],
+            );
             let security = if *encrypted {
                 "Encrypted"
             } else {
@@ -77,13 +97,9 @@ pub(super) fn describe(
                         };
                         table.row("Audio", &[&format!("Track {}", n + 1), &gaps]);
                     }
-                    (AudioWanted::Only(n), None) => table.row(
-                        "Audio",
-                        &[&format!(
-                            "Track {} unavailable. Enable it on the sender.",
-                            n + 1
-                        )],
-                    ),
+                    (AudioWanted::Only(n), None) => {
+                        table.row("Audio", &[&format!("Track {} unavailable", n + 1)])
+                    }
                     (AudioWanted::None, None) => table.row("Audio", &["Off"]),
                     (AudioWanted::Track(_), None) => table.row("Audio", &["No audio"]),
                 }
@@ -110,35 +126,11 @@ pub(super) fn describe(
                     delay.as_deref().unwrap_or_default(),
                 ],
             );
-            if let Some(buf_ms) = timing
-                .sender_audio_buffering_ms
-                .or_else(|| stats.and_then(|s| s.sender_audio_buffering_ms))
-            {
-                table.row(
-                    "Audio buffer",
-                    &[&format!(
-                        "Sender OBS added ~{buf_ms} ms of audio buffering. Restart OBS on the sender to lower delay."
-                    )],
-                );
-            }
 
             if let Some(lost) = failed_over {
                 table.row("Route", &[&failover_text(*lost, *link)]);
             } else if let Some(from) = moved_from {
                 table.row("Route", &[&moved_up_text(*from, *link)]);
-            }
-            if blocked_cable.is_some() {
-                table.row(
-                    "Cable",
-                    &[&format!(
-                        "{} {}",
-                        engine::receiver::cable_blocked_text(sender),
-                        engine::receiver::BLOCKED_HOW
-                    )],
-                );
-            }
-            if *unwanted_video {
-                table.row("Update", &["Update Teleport RS on the sender to save bandwidth. It still sends video to this audio track."]);
             }
         }
         Some(Status::PairingRequired { sender, rejected }) => {
@@ -271,6 +263,8 @@ fn codec_name(codec: &Codec) -> &'static str {
 mod tests {
     use std::net::SocketAddr;
 
+    use engine::Version;
+
     use super::*;
 
     fn connected(link: Link, blocked_cable: Option<SocketAddr>) -> Status {
@@ -279,6 +273,7 @@ mod tests {
             link,
             blocked_cable,
             sender: "Studio".into(),
+            version: Version::ours(),
             codec: Codec::Jpeg,
             first_rtt_ns: Some(550_000),
             encrypted: true,
@@ -342,6 +337,8 @@ mod tests {
             decoded_frames: 708,
             mbit_per_s: 68.0,
             dropped_frames: 0,
+            dropped_last_minute: 0,
+            decoded_last_minute: 708,
             audio_packets: 500,
             audio_gaps: 0,
             sender_audio_buffering_ms: None,
@@ -388,6 +385,22 @@ mod tests {
             assert!(!text.contains(part));
             assert!(advanced.contains(part), "{advanced}");
         }
+    }
+
+    #[test]
+    fn the_first_row_is_the_problem_or_good_and_the_peers_version_is_shown() {
+        let mut status = connected(Link::UNKNOWN, Some("169.254.3.9:7000".parse().unwrap()));
+        if let Status::Connected { version, .. } = &mut status {
+            *version = Version::parse("1.0.0");
+        }
+        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
+        assert!(text.contains("v1.0.0") && !text.contains("Good."), "{text}");
+        assert_eq!(text.matches("The direct cable").count(), 1);
+        assert!(text.find("The direct cable") < text.find("Receiving"));
+        // Nothing is known yet: say nothing.
+        let status = connected(Link::UNKNOWN, None);
+        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
+        assert!(!text.contains("Check"), "{text}");
     }
 
     #[test]

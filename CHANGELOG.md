@@ -9,6 +9,10 @@ the commit message. -->
 
 - A **Delay mic and camera** switch turns the local device delay off and
   on without clearing the chosen mic and camera.
+- The receiver's status now starts with a **Check** line: what is wrong and
+  how to fix it, such as a 100 Mbit/s cable or JPEG on Wi-Fi, or **Good**.
+- Both PCs show the Teleport RS version on the other one, and say which to
+  update when they are a release apart.
 
 ## 1.9.2 (2026-12-20)
 

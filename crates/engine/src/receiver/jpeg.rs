@@ -424,7 +424,7 @@ impl Parts {
                     // Counted where it was given up or found no buffer.
                     Err(media::jpeg::Error::Abandoned) => {}
                     Err(media::jpeg::Error::Stale) => {
-                        lock(&shared.stats).dropped();
+                        lock(&shared.stats).dropped(clock::now());
                         shared.want_tile_resync();
                     }
                     Err(e) => {
@@ -466,7 +466,7 @@ impl Parts {
             if matches!(incoming.frame, Frame::Tiles(_)) {
                 shared.want_tile_resync();
             }
-            lock(&shared.stats).dropped();
+            lock(&shared.stats).dropped(clock::now());
             shared.decode_errors.hit(format_args!(
                 "{}: incomplete frame: {why}",
                 shared.config.name
