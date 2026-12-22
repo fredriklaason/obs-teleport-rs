@@ -14,10 +14,11 @@ use engine::media::{FrameRef, OwnedFrame};
 use engine::proto::{AudioTiming, ColorInfo, Transfer};
 use engine::{AudioFrame, AudioWanted, FrameSink, ReceiverConfig, Status, Target};
 use obs::{
-    DataRef, InfoKind, InputSource, Level, Monitoring, Properties, RawAudioTap, SourceRef,
-    SourceSignal, TextKind, sys,
+    DataRef, InfoKind, InputSource, Level, Monitoring, Properties, PropertiesView, RawAudioTap,
+    SourceRef, SourceSignal, TextKind, sys,
 };
 
+mod split;
 mod status;
 
 use crate::lifecycle::Lifecycle;
@@ -25,13 +26,22 @@ use crate::lineup::{self, Lineup};
 use crate::{ADVANCED, bridge, streams};
 use engine::audio_timeline::{AudioClock, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
+use split::Split;
 
 pub(crate) const STREAM: &CStr = c"stream";
 const REFRESH: &CStr = c"refresh";
 const STATUS: &CStr = c"status";
 const ECHO: &CStr = c"echo";
+/// Split into separate faders: the button, and the line that says what it
+/// will do or why it is missing.
+const SPLIT: &CStr = c"split-faders";
+const SPLIT_INFO: &CStr = c"split-info";
+/// A track that an Audio Track source plays too.
+const DOUBLED: &CStr = c"doubled-audio";
 const STATISTICS: &CStr = c"statistics";
 const SYNC_GROUP: &CStr = c"sync-settings";
+/// Why the sync group is greyed out.
+const SYNC_OFF: &CStr = c"sync-off";
 pub(crate) const MANUAL_ADDRESS: &CStr = c"manual-address";
 const UNBUFFERED: &CStr = c"unbuffered";
 const INTERFACE: &CStr = c"interface";
@@ -91,6 +101,7 @@ pub struct Receiver<K: Kind> {
     sink: Arc<Sink>,
     id: String,
     running: Arc<Mutex<Option<Running>>>,
+    split: Arc<Split>,
     /// Keep [`MONITOR_ONLY`] in step with the source's audio settings, and
     /// take back what [`Lineup`] added when the user deletes the source.
     _signals: Vec<SourceSignal>,
@@ -244,6 +255,15 @@ impl Choice {
     /// the picture until the new receiver replaces or clears it.
     fn same_target(&self, other: &Choice) -> bool {
         (&self.stream, &self.manual) == (&other.stream, &other.manual)
+    }
+}
+
+/// The sender the settings choose, as [`Sink::published`] names it: the
+/// manual address, else the stream's id. Empty for none.
+fn target(settings: DataRef<'_>) -> String {
+    match settings.string(MANUAL_ADDRESS).trim() {
+        "" => settings.string(STREAM),
+        manual => manual.to_owned(),
     }
 }
 
@@ -753,17 +773,21 @@ struct Readout {
 }
 
 impl<K: Kind> Receiver<K> {
-    /// Take one snapshot for both the summary and the advanced statistics.
-    fn readout(&self) -> Readout {
-        let status = lock(&self.sink.status).clone();
-        // The lifecycle thread holds this while it stops a receiver, which
-        // can take a second: the dialog shows the status without the track
-        // and rates then, rather than freezing OBS's UI.
-        let guard = match self.running.try_lock() {
+    /// The running receiver, for the dialog. The lifecycle thread holds the
+    /// lock while it stops a receiver, which can take a second: the dialog
+    /// goes without then, rather than freezing OBS's UI.
+    fn try_running(&self) -> Option<MutexGuard<'_, Option<Running>>> {
+        match self.running.try_lock() {
             Ok(running) => Some(running),
             Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => None,
-        };
+        }
+    }
+
+    /// Take one snapshot for both the summary and the advanced statistics.
+    fn readout(&self) -> Readout {
+        let status = lock(&self.sink.status).clone();
+        let guard = self.try_running();
         let running = guard.as_ref().and_then(|running| running.as_ref());
         let audio = running.map(|r| (r.choice.audio, r.receiver.sender_tracks()));
         let stats = running.and_then(|r| r.receiver.stats());
@@ -795,6 +819,8 @@ impl<K: Kind> Receiver<K> {
             summary.row("Playback", &["Showing the last frame"]);
         }
         summary.row("Sync", &[&self.sink.sync.note()]);
+        let problem = self.split.problem(self.sink.source.settings().view());
+        summary.row("Separate faders", &[&problem]);
 
         let echo = echo_tracks(&self.sink, &crate::program::sent_audio());
         let echo = if echo == 0 {
@@ -814,6 +840,87 @@ impl<K: Kind> Receiver<K> {
             echo,
             statistics,
         }
+    }
+
+    /// The sender this source is connected to, if it is the one `settings`
+    /// choose: the dialog may already show another.
+    fn sender(&self, settings: DataRef<'_>) -> Option<split::Sender> {
+        let target = target(settings);
+        if lock(&self.sink.published).0 != target {
+            return None;
+        }
+        let Some(Status::Connected { sender, addr, .. }) = lock(&self.sink.status).clone() else {
+            return None;
+        };
+        let tracks = self.try_running()?.as_ref()?.receiver.sender_tracks();
+        Some(split::Sender {
+            target,
+            name: sender,
+            addr,
+            tracks: tracks & TRACK_MIXERS as u8,
+        })
+    }
+
+    /// Whether a pairing code matters for the stream in `settings`. A source
+    /// with a code refuses open streams, so one that is set always shows.
+    fn wants_code(&self, settings: DataRef<'_>) -> bool {
+        if !settings.string(MANUAL_ADDRESS).trim().is_empty()
+            || !settings.string(PAIRING_CODE).is_empty()
+        {
+            return true;
+        }
+        let stream = settings.string(STREAM);
+        let asked = matches!(
+            *lock(&self.sink.status),
+            Some(Status::PairingRequired { .. })
+        );
+        let current = lock(&self.sink.published).0 == stream;
+        asked && current || streams::found().iter().any(|s| s.id == stream && s.paired)
+    }
+
+    /// Shows and hides what depends on the settings in the dialog and on the
+    /// connection. Returns whether anything came or went, so OBS has to build
+    /// the view again.
+    fn update_view(&self, props: &PropertiesView<'_>, settings: DataRef<'_>) -> bool {
+        let mut changed = false;
+        let mut show = |name: &CStr, visible: bool| {
+            if let Some(property) = props.get(name) {
+                changed |= property.is_visible() != visible;
+                property.set_visible(visible);
+            }
+        };
+        show(PAIRING_CODE, self.wants_code(settings));
+        if !K::VIDEO {
+            return changed;
+        }
+        self.split.review(settings);
+        let sent = self.sender(settings).map_or(0, |sender| sender.tracks);
+        let prepared = self.split.prepared(settings);
+        let doubled = split::doubled(settings, sent);
+        let info = match &prepared {
+            Some(wish) => format!(
+                "Click <b>OK</b> to add a source for each of the {} tracks. This source then plays video only.",
+                wish.sender.tracks.count_ones()
+            ),
+            None if sent.count_ones() == 1 => "To get separate faders, turn on <b>Separate audio tracks</b> in <b>Tools → Teleport RS</b> on the sending PC.".into(),
+            None => String::new(),
+        };
+        show(SPLIT, prepared.is_some() || sent.count_ones() > 1);
+        show(SPLIT_INFO, !info.is_empty());
+        show(DOUBLED, doubled.is_some());
+        if let Some(button) = props.get(SPLIT) {
+            button.set_enabled(prepared.is_none());
+        }
+        if let Some(line) = props.get(SPLIT_INFO) {
+            line.set_description(&info);
+        }
+        if let (Some(line), Some(track)) = (props.get(DOUBLED), doubled) {
+            line.set_description(&format!(
+                "<b>Track {} plays twice</b><br>A Teleport RS Audio Track source plays it too. Set <b>Audio Track</b> to <b>None (video only)</b>.",
+                track + 1
+            ));
+        }
+        changed
     }
 
     /// Follows "Show frames immediately". A change picks the
@@ -938,6 +1045,7 @@ impl<K: Kind> InputSource for Receiver<K> {
         }
         let mut signals = follow_audio_settings(source);
         let sync = if K::VIDEO {
+            split::load(settings);
             Lineup::load(settings)
         } else {
             Lineup::default()
@@ -957,6 +1065,7 @@ impl<K: Kind> InputSource for Receiver<K> {
             sink: Arc::new(Sink::new(source, K::VIDEO, sync)),
             id,
             running: Arc::new(Mutex::new(None)),
+            split: Arc::default(),
             _signals: signals,
             _video_reset: video_reset,
             kind: PhantomData,
@@ -976,16 +1085,26 @@ impl<K: Kind> InputSource for Receiver<K> {
 
     fn update(&self, settings: DataRef<'_>) {
         apply_monitoring(self.sink.source, settings);
+        let mut split = None;
         if K::VIDEO {
             self.sink.sync.choose(settings);
+            split = self.split.take(settings);
         }
         self.set_immediate(settings);
         self.apply(settings);
+        if let Some(wish) = split {
+            // After the swap `apply` queued, so this source's own sound has
+            // stopped before the new sources start.
+            let (split, picture) = (self.split.clone(), self.sink.source.uuid());
+            self.lifecycle
+                .run(move || obs::queue_ui_task(move || split.run(&picture, &wish)));
+        }
     }
 
     fn save(&self, settings: DataRef<'_>) {
         if K::VIDEO {
             self.sink.sync.save(settings);
+            split::keep_values(settings);
         }
         let stream = settings.string(STREAM);
         // The UI can save a new choice before its asynchronous swap.
@@ -1036,8 +1155,12 @@ impl<K: Kind> InputSource for Receiver<K> {
                 list = list.item(&stream.label, &stream.id);
             }
             if !current.is_empty() && !found {
-                list.item("(not found yet)", &current);
+                list = list.item("(not found yet)", &current);
             }
+            list.on_modified(|receiver, props, settings| {
+                receiver.update_view(props, settings);
+                true
+            });
             props.add_button(REFRESH, "Refresh", |receiver, props| {
                 let readout = receiver.readout();
                 if let Some(status) = props.get(STATUS) {
@@ -1050,6 +1173,7 @@ impl<K: Kind> InputSource for Receiver<K> {
                 if let (Some(stats), Some(text)) = (props.get(STATISTICS), readout.statistics) {
                     stats.set_description(&text);
                 }
+                receiver.update_view(props, receiver.sink.source.settings().view());
                 let Some(list) = props.get(STREAM) else {
                     return true;
                 };
@@ -1078,11 +1202,33 @@ impl<K: Kind> InputSource for Receiver<K> {
             for n in 1..=6 {
                 tracks = tracks.int_item(&format!("Track {n}"), n);
             }
-            tracks.long_description(if K::VIDEO {
-                "Play one track from the sender. If it’s missing, the lowest available track plays. Choose None when using separate Teleport RS Audio Track sources."
-            } else {
-                "Add a Teleport RS Audio Track source for each track you want to mix separately. Enable those tracks on the sender."
-            });
+            tracks
+                .long_description(if K::VIDEO {
+                    "Play one track from the sender. If it’s missing, the lowest available track plays. Choose None when using separate Teleport RS Audio Track sources."
+                } else {
+                    "The track this source plays. Tick it under Separate audio tracks on the sending PC. To add a source for every track at once, use Split into separate faders in the Teleport RS source."
+                })
+                .on_modified(|receiver, props, settings| {
+                    receiver.update_view(props, settings);
+                    true
+                });
+            if K::VIDEO {
+                props
+                    .add_button(SPLIT, "Split into separate faders", |receiver, props| {
+                        let settings = receiver.sink.source.settings();
+                        if let Some(sender) = receiver.sender(settings.view())
+                            && sender.tracks.count_ones() > 1
+                        {
+                            receiver.split.prepare(settings.view(), sender);
+                        }
+                        receiver.update_view(props, settings.view());
+                        true
+                    })
+                    .long_description(
+                        "Add a Teleport RS Audio Track source for each track the sender sends, so each gets its own fader in the Audio Mixer. This source’s Audio Track is set to None, so nothing plays twice.",
+                    );
+                props.add_info(SPLIT_INFO, "", InfoKind::Normal);
+            }
             props
                 .add_bool(MONITOR_ONLY, "Play Only on This PC (Monitoring)")
                 .long_description(
@@ -1090,6 +1236,33 @@ impl<K: Kind> InputSource for Receiver<K> {
                 );
             props.add_info(ECHO, &readout.echo, InfoKind::Warning)
                 .visible(!readout.echo.is_empty());
+            if K::VIDEO {
+                props.add_info(DOUBLED, "", InfoKind::Warning);
+            }
+        });
+        if K::VIDEO {
+            props.add_group(SYNC_GROUP, "Sync local devices with the stream", |props| {
+                lineup::properties(props, self.sink.source.settings().view());
+                props.add_info(
+                    SYNC_OFF,
+                    "Off while <b>Show frames immediately</b> is on, under <b>Show Advanced</b>.",
+                    InfoKind::Normal,
+                );
+            });
+        }
+        crate::advanced_group(props, |props| {
+            props
+                .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
+                .long_description(
+                    "Enter the sender’s IP and port, for example 192.168.1.20:7000. Clear this field to use the Stream list again.",
+                )
+                // Not on every keystroke: OBS builds the view again, and the
+                // cursor jumps to the end of the field.
+                .on_modified(|receiver, props, settings| receiver.update_view(props, settings));
+            crate::interface_list(props, INTERFACE, "Connect From", "Any interface")
+                .long_description(
+                    "Choose a specific connection to receive over, such as Ethernet.",
+                );
             if K::VIDEO {
                 let mut list = props.add_list(HOLD, "On disconnect");
                 for (label, value) in HOLDS {
@@ -1104,28 +1277,16 @@ impl<K: Kind> InputSource for Receiver<K> {
                         "Leave off for smoother video and automatic mic and camera sync. Turning this on reduces delay but can cause stutter and disables local sync.",
                     )
                     .on_modified(|_, props, settings| {
+                        let immediate = settings.bool(UNBUFFERED);
                         if let Some(sync) = props.get(SYNC_GROUP) {
-                            sync.set_enabled(!settings.bool(UNBUFFERED));
+                            sync.set_enabled(!immediate);
+                        }
+                        if let Some(why) = props.get(SYNC_OFF) {
+                            why.set_visible(immediate);
                         }
                         true
                     });
             }
-        });
-        if K::VIDEO {
-            props.add_group(SYNC_GROUP, "Sync local devices with the stream", |props| {
-                lineup::properties(props, self.sink.source.settings().view());
-            });
-        }
-        crate::advanced_group(props, |props| {
-            props
-                .add_text(MANUAL_ADDRESS, "Manual Address", TextKind::Default)
-                .long_description(
-                    "Enter the sender’s IP and port, for example 192.168.1.20:7000. Clear this field to use the Stream list again.",
-                );
-            crate::interface_list(props, INTERFACE, "Connect From", "Any interface")
-                .long_description(
-                    "Choose a specific connection to receive over, such as Ethernet.",
-                );
             if let Some(stats) = readout.statistics {
                 props.add_info(STATISTICS, &stats, InfoKind::Normal);
             }

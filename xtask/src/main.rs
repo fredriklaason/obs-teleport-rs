@@ -23,6 +23,8 @@ mod chaos;
 mod obslog;
 mod package;
 mod relay;
+#[cfg(target_os = "macos")]
+mod split;
 mod tone;
 mod tools;
 
@@ -5130,6 +5132,17 @@ unsafe fn run_smoke(
                             #[cfg(not(target_os = "macos"))]
                             {
                                 Ok(String::from("  echo: macOS only"))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                shrink_canvas(libobs, reset_video)?;
+                                split::exercise(&api, &lib)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from("  split into separate faders: macOS only"))
                             }
                         })),
                 )
