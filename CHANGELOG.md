@@ -5,7 +5,7 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
+## 1.9.3 (2026-12-22)
 
 - **Tools → Teleport RS** now sets up both PCs. On the streaming PC, pick a
   stream and click **Add to current scene**: it fills the canvas.
@@ -23,6 +23,10 @@ the commit message. -->
   update when they are a release apart.
 - Fixed a moment of old sound that a slow receiving PC could replay when
   it moved to a better connection.
+- Fixed sound briefly waiting behind a video frame when the sender's audio
+  timing changed.
+- Update both PCs for all improvements. You can upgrade from 1.9.2 in
+  either order.
 
 ## 1.9.2 (2026-12-20)
 
