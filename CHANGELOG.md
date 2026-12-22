@@ -7,6 +7,14 @@ the commit message. -->
 
 ## Unreleased
 
+- **Tools → Teleport RS** now sets up both PCs. On the streaming PC, pick a
+  stream and click **Add to current scene**: it fills the canvas.
+- **Split into separate faders** adds a source for each audio track with one
+  click, and stops the picture source from playing the same sound twice.
+- Shorter settings: only what applies is shown. Security, the "avoid drops"
+  options, On disconnect and Show frames immediately are in Show Advanced.
+- If sending cannot start, for example because the port is taken, the
+  sender now says why and what to change.
 - A **Delay mic and camera** switch turns the local device delay off and
   on without clearing the chosen mic and camera.
 - The receiver's status now starts with a **Check** line: what is wrong and

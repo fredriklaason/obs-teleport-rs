@@ -50,21 +50,20 @@ installs and removal.
 1. **On the gaming PC**, open your game scene in OBS. Check that the game
    is visible in Program and the game audio meter moves. Open **Tools → Teleport RS**,
    tick **Send this OBS's output** and click **OK**. Leave OBS running.
-2. **On the streaming PC**, open **Sources → + → Teleport RS**. Choose
-   the gaming PC under **Stream** and click **OK**. The source brings in
-   the picture and audio track 1 together.
+2. **On the streaming PC**, open **Tools → Teleport RS**. Choose the gaming
+   PC under **Receive a stream** and click **Add to current scene**. The
+   picture fills the scene and brings audio track 1 with it.
 3. **Record a short test on the streaming PC.** Talk while you play and
    watch the recording back. Check the game sound, your voice and the
    camera before you click **Start Streaming** on that PC.
 
-Start with wired gigabit Ethernet and **JPEG Quality 90**. Leave **Lower
-quality to avoid drops** and **Show frames immediately** off for fixed
-quality and buffered playback. These are the defaults. Updates keep your
-saved settings.
+The defaults suit wired gigabit Ethernet, so there is nothing else to
+set. On Wi-Fi, [choose HEVC](#which-network). Updates keep your saved settings.
 
-**Open** mode is unencrypted. Use it only on a trusted network. On a
-shared network, choose **Paired** on the gaming PC and paste its
-**Pairing Code** into the receiving source. Keep the code off stream.
+Streams are unencrypted by default, which is fine on a network you trust.
+On a shared network, open **Show Advanced** on the gaming PC and set
+**Security** to **Paired**. The streaming PC then asks for the **Pairing
+Code**. Keep it off stream.
 
 ### Separate audio on the streaming PC
 
@@ -72,17 +71,16 @@ Want to turn down voice chat without touching the game volume? Give each
 sound its own track. For example, put the game on track 1, chat on track 2
 and music on track 3.
 
-1. On the gaming PC, open **Edit → Advanced Audio Properties**. Assign
-   each sound to its own track, then enable those tracks in **Tools → Teleport RS**.
-2. On the streaming PC, set the picture source's **Audio Track** to
-   **None (video only)** so you won't hear the same sound twice.
-3. Add a **Teleport RS Audio Track** source for each track. Choose the
-   same stream, select a different track for each and name the faders
-   **Game**, **Chat** and **Music**.
+1. On the gaming PC, open **Edit → Advanced Audio Properties** and assign
+   each sound to its own track. In **Tools → Teleport RS**, turn on
+   **Separate audio tracks**, tick those tracks and click **OK**.
+2. On the streaming PC, open the Teleport RS source's properties, click
+   **Split into separate faders**, then **OK**.
+3. Rename the new sources **Game**, **Chat** and **Music**.
 
 **Camera or mic on the streaming PC?** In the picture source, pick them
 under **Sync local devices with the stream**. Teleport RS uses the
-picture's playback target to delay them. Leave **Show frames immediately** off for this.
+picture's playback target to delay them.
 
 The [audio guide](docs/SETUP.md#separate-audio-on-the-streaming-pc)
 shows the routing diagram and how to hear alerts in your gaming headset
@@ -126,7 +124,7 @@ for sharper coloured HUD text (~630 Mbit/s at JPEG 90).
 On Wi-Fi, try **HEVC** in **Tools → Teleport RS**. Start at 8 Mbps on
 a busy link and try 16 Mbps if playback stays smooth.
 For a link that sometimes slows down, enable **Lower bitrate to avoid
-drops** and set the highest bitrate you want. Choose **H.264** if either
+drops** under **Show Advanced** and set the highest bitrate you want. Choose **H.264** if either
 computer lacks HEVC support.
 [Compare networks and quality settings](docs/SETUP.md#which-network).
 
@@ -174,10 +172,10 @@ hiccup.
 
 | What you see or hear | What to check |
 |---|---|
-| The gaming PC is missing | Check **Send this OBS's output**, click **OK**, then click **Refresh** on the receiver. Allow OBS through the Windows firewall on your private network. |
+| The gaming PC is missing | On the gaming PC, tick **Send this OBS's output** and click **OK**. On the streaming PC, click **Refresh**. Allow OBS through the Windows firewall on your private network. |
 | Picture with no game sound | Check that the game is on the track the sender shares and the receiving source plays. Track 1 is the default on both PCs. |
-| Echo or doubled audio | If you use separate audio sources, set the picture source to **None (video only)**. For returning alerts, use **Play Only on This PC (Monitoring)**. |
-| Stutter during busy scenes | Click **Refresh status** on the sender. Check the network on the receiver and leave **Show frames immediately** off. If the link fills up, try **Lower quality to avoid drops**. |
+| Echo or doubled audio | If you use separate audio sources, set the picture source's **Audio Track** to **None (video only)**. For returning alerts, use **Play Only on This PC (Monitoring)**. |
+| Stutter during busy scenes | Click **Refresh status** on the sender. Check the network on the receiver and leave **Show frames immediately** off. If the link fills up, try **Lower quality to avoid drops** under **Show Advanced**. |
 
 See the [full setup guide](docs/SETUP.md) for individual sources,
 extra canvases, manual addresses and pairing. If you're still stuck,

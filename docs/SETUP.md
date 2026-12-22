@@ -60,34 +60,39 @@ To update, install the new package over the old one with OBS closed.
 
 ### Send a stream
 
-Pick the option that matches what you want to share.
+To send everything this OBS shows, open **Tools → Teleport RS**, tick
+**Send this OBS's output** and click **OK**. The same dialog chooses the
+codec, the audio tracks and any extra canvases. Nothing is encoded until a
+receiver connects.
 
-- Whole output: Tools → Teleport RS → "Send this OBS's output". This dialog
-  also chooses the codec, the audio tracks and any extra canvases to send.
-  Nothing is encoded until a receiver connects.
+You can also send just a part of it:
+
 - One source: add the "Teleport RS" filter to it, or "Teleport RS (Video)" or
   "Teleport RS (Audio)" for one half. These filters work on async sources
   such as cameras and media.
 - A scene or another sync source, such as Display Capture: add "Teleport RS
   (Any Source)" under Effect Filters.
 
-The **Stream** section shows who is receiving the stream. Click
-**Refresh status** for current queue times, drops and link estimates.
-Changes in Tools take effect when you click OK. Filter edits apply
-automatically.
+The **Stream** section shows who is receiving the stream, what to do next
+if nobody is, and why if sending could not start. Click **Refresh status**
+for current queue times, drops and link estimates. Changes in Tools take
+effect when you click OK. Filter edits apply automatically.
 
-Video settings appear only on senders that can send video.
+Only the settings that apply are shown. The last five in this table are
+under **Show Advanced**.
 
 | Setting | Meaning |
 |---|---|
 | Stream Name | The name shown on the receiving PC. Leave it blank to use the computer name. |
 | Codec (whole output only) | Use JPEG for low delay on Ethernet. Try HEVC or H.264 through an OBS hardware encoder to save bandwidth on Wi-Fi. |
 | JPEG Quality or Bitrate | JPEG defaults to quality 90. For HEVC and H.264, set a target bitrate in Mbit/s. |
+| Separate audio tracks (whole output only) | Off sends track 1, the normal stream mix. Turn it on to choose which tracks to send, for [separate faders](#separate-audio-on-the-streaming-pc) on the other PC. |
+| Pairing Code | Shown while Security is Paired. Click Show, then copy the code to your receiver. Keep it off stream. Clearing the field creates a new code and disconnects every receiver. |
+| Security | Open is unencrypted and meant for trusted networks. Paired encrypts the connection and requires a code. |
+| Encoder (HEVC/H.264) | Automatic picks a hardware encoder and falls back if it fails. |
 | Lower quality to avoid drops (JPEG) | Off by default. When frames back up, quality drops in steps to a minimum of 70 or your setting if lower. It returns to your setting when the network has room. Tools → Teleport RS shows the current quality. |
 | Lower bitrate to avoid drops (HEVC/H.264) | Off by default. Uses the Bitrate setting as a ceiling. Click **Refresh status** to see the current adaptive target while a video receiver is connected. |
-| Keyframe Interval (HEVC/H.264) | Under Show Advanced. The default is 2 s. A shorter interval helps a receiver recover sooner after a stall. |
-| Security | Open is unencrypted and meant for trusted networks. Paired encrypts the connection and requires a code. |
-| Pairing Code | In Paired mode, click Show, then copy the code to your receiver. Keep it off stream. Clearing the field creates a new code and disconnects every receiver. |
+| Keyframe Interval (HEVC/H.264) | The default is 2 s. A shorter interval helps a receiver recover sooner after a stall. |
 
 **Faster Frame Capture** (in **Show Advanced**, on by default) reads the
 main JPEG output straight from the GPU instead of waiting for OBS's
@@ -118,8 +123,17 @@ slowly moving soft gradients trailing by one brightness level.
 
 ### Receive a stream
 
-Add a "Teleport RS" source and pick the sender under Stream.
-In Paired mode, paste the sender's pairing code. Click OK to connect.
+Open **Tools → Teleport RS**, pick the sender under **Receive a stream**
+and click **Add to current scene**. This adds a "Teleport RS" source scaled
+to fit your canvas, at once and without OK. If the stream is paired, paste
+its pairing code first. A stream you already receive in another scene is
+added as the same source, so it keeps one connection.
+
+You can also add a "Teleport RS" source under **Sources → +** and pick the
+sender under **Stream** there. Use **Transform → Fit to Screen** if the two
+PCs use different resolutions.
+
+In the source's properties:
 
 - **Check**, the first line under **Connection**, says what is wrong and
   what to do about it, or **Good**. It looks for a slow cable, JPEG on Wi-Fi, frames
@@ -130,12 +144,14 @@ In Paired mode, paste the sender's pairing code. Click OK to connect.
   time from capture through decoding. **Playback delay** is the target
   time from capture to playback. Both start at capture, so don't add them. Click
   **Refresh** to update the stream list and readings.
-- **Playback** lets you choose an audio track and what to show on disconnect.
-  Leave **Show frames immediately** off for smoother motion and local device
-  sync. Turning it on reduces delay but can cause stutter on an uneven link.
+- **Playback** lets you choose an audio track or split the sound into
+  [separate faders](#separate-audio-on-the-streaming-pc).
 - **Show Advanced** reveals manual network settings. On video sources it
-  also shows the timing breakdown, frame counts for this connection and
-  playback totals for the life of the source.
+  also has **On disconnect** and **Show frames immediately**. Leave the
+  latter off for smoother motion and local device sync. Turning it on
+  reduces delay but can cause stutter on an uneven link. Below them are
+  the timing breakdown, frame counts for this connection and playback
+  totals for the life of the source.
 
 **Buffered playback picks a target for each connection.** The source
 normally takes about 0.6 seconds to choose a delay on a fast local
@@ -176,7 +192,7 @@ normal delay when the buffering clears. Automatic adjustment for this
 stops at 250 ms, so sound can still lag behind the picture beyond that.
 See the [OBS measurements](PERFORMANCE.md#starting-and-staying-in-sync).
 
-"On disconnect" decides what the source shows while the
+**On disconnect** (in **Show Advanced**) decides what the source shows while the
 connection is down, for example while the sending OBS restarts its output
 after a codec change or the network drops for a moment. By default it
 keeps the sender's last frame for 5 s and then shows nothing, so a short
@@ -197,12 +213,14 @@ streaming PC’s mixer by sending their audio tracks or by sending each source.
 </p>
 
 - **By track.** On the gaming PC, put each in its own audio track (Edit →
-  Advanced Audio Properties) and tick those tracks in Tools → Teleport RS.
-  On the streaming PC, add a "Teleport RS Audio Track" source per track,
-  each with the same Stream and its own Audio Track. These connections
-  carry no video. Each 48 kHz stereo track uses about 3.1 Mbit/s before
-  network overhead. Set the "Teleport RS" source's Audio Track to "None (video
-  only)" so nothing plays twice.
+  Advanced Audio Properties). In Tools → Teleport RS, turn on **Separate
+  audio tracks**, tick those tracks and click OK. On the streaming PC, open
+  the "Teleport RS" source's properties, click **Split into separate faders**
+  and then OK. This adds a "Teleport RS Audio Track" source for each track
+  to every scene that shows the picture, and sets the picture's Audio Track
+  to "None (video only)" so nothing plays twice. Rename them as you like.
+  These connections carry no video. Each 48 kHz stereo track uses about
+  3.1 Mbit/s before network overhead.
 - **By source.** Add the "Teleport RS (Audio)" filter to a source on the
   gaming PC (Discord, music, a microphone) and receive it with a "Teleport
   RS" source on the streaming PC. Each is its own stream.
@@ -313,7 +331,7 @@ other traffic and large keyframes. A bitrate target is an average and
 cannot guarantee a peak wire rate. See the [local comparison](PERFORMANCE.md).
 
 If the connection is usually fast but sometimes slows down, try **Lower
-bitrate to avoid drops** on the sending PC. Set Bitrate to the highest
+bitrate to avoid drops** (in **Show Advanced**) on the sending PC. Set Bitrate to the highest
 target you want. Teleport RS starts at up to 16 Mbps and increases the
 target after two clear seconds. It can drop to 4 Mbps or your setting if
 lower. All video receivers share the encoder, so one slow video receiver
@@ -391,13 +409,13 @@ detailed pan, JPEG 90 averaged 324 Mbit/s at 1080p60 and 502 Mbit/s at
 For 4K60, prefer 2.5 GbE (see [Which network?](#which-network)). If the
 sender's OBS log says "receiver lagging", the link or the receiving PC
 can't keep up. If that happens only now and then (another download, a
-busy switch), turn on "Lower quality to avoid drops". On Wi-Fi
+busy switch), turn on "Lower quality to avoid drops" under Show Advanced. On Wi-Fi
 or a 100 Mbit link, lower JPEG Quality or switch the codec to HEVC or
 H.264. Leave "Show frames immediately" off.
 
 **"Needs a pairing code" or "rejected the pairing code".** The sender uses
-Paired mode. Copy its pairing code into the receiver's Pairing Code field. A
-receiver with a code set refuses unencrypted senders, so clear it for Open
+Paired mode. Copy its pairing code into the Pairing Code field, which the
+receiving source shows when the stream needs one. A receiver with a code set refuses unencrypted senders, so clear it for Open
 senders.
 
 **"Sender OBS added ~… ms of audio buffering."** OBS on the sending (gaming) PC
