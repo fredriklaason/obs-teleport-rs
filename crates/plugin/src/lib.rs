@@ -11,6 +11,9 @@ mod logger;
 mod program;
 mod receiver;
 mod sender;
+// The Tools dialog and the receiver use the rest of these.
+#[allow(dead_code)]
+mod streams;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

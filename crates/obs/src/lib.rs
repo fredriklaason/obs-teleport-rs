@@ -21,6 +21,7 @@ mod newer;
 mod output;
 mod properties;
 mod readback;
+mod scene;
 mod signal;
 mod source;
 mod sources;
@@ -49,6 +50,7 @@ pub use readback::{
     MainReadback, READBACK_STALLED, ReadbackFormat, ReadbackPlane, ReadbackSink,
     release_readback_cache,
 };
+pub use scene::{Placement, Scene, free_source_name};
 pub use signal::{GlobalSignal, SignalData, SourceSignal};
 pub use source::{
     InputSource, Monitoring, SettingsSource, SourceHandle, SourceRef, Trc, VideoOut,
