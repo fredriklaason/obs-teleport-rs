@@ -387,11 +387,26 @@ size, only while a receiver is connected. It sends JPEG; an encoder on a view
 is left for later. The Tools dialog sends each ticked extra canvas as its own
 stream ("<name> (<canvas>)", automatic port) with the program's codec and
 security settings, re-applied on `canvas_create`/`canvas_remove`. Every
-program and canvas sender taps the ticked mixes (tracks 1–6) with
+program and canvas sender taps track 1, or with Separate audio tracks on
+the ticked mixes (tracks 1–6), with
 `obs_add_raw_audio_callback`; `StreamInfo` lists them up front and each
 receiver plays one (its choice, else the lowest sent). The taps run while
 any receiver is connected and the video output only while one takes
 video, so audio-only receivers need no video capture.
+
+**Setting up both PCs.** The Tools dialog also adds a stream to the scene
+being edited (`plugin::add_stream`), at once rather than on OK. It reuses a
+source that already shows the stream, so there is one connection, fits it
+to the canvas with scene item bounds, which hold when the sender's size
+changes, and leaves out senders running in this OBS. The chosen stream and
+its code are cleared once used and are never saved with the Tools settings.
+
+"Split into separate faders" (`plugin::receiver::split`) only prepares in
+the dialog; the sources are made when OBS applies the settings. OBS edits a
+source's settings in place, and Cancel, Discard, undo and redo put saved
+copies back, so the button writes a wish with a random id, which counts
+once and only in the source that wrote it. The picture's own track stops
+before the new sources start.
 
 Faster Frame Capture (program sender, JPEG, on by default since 1.9;
 a saved choice either way is kept) skips the raw
