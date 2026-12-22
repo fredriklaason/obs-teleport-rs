@@ -4,11 +4,15 @@
 //! Each sent canvas is a [`Route`]: one sender, a raw output for JPEG, an
 //! encoded output for H.264/HEVC, and raw taps on the chosen audio mixes. An
 //! output captures only while its route has a receiver; while it captures,
-//! OBS locks its output settings (the dialog's warning says so).
+//! OBS locks its output settings (the help of the dialog's first box says so).
 //!
 //! The program route can instead read JPEG's frames straight from the
 //! canvas, a tick sooner ([`obs::MainReadback`], "Faster Frame Capture"),
 //! falling back to the raw output where that cannot work.
+//!
+//! The dialog is the setup of both PCs: it also adds a stream to a scene
+//! ([`crate::add_stream`]), and shows the sender's settings only while this
+//! OBS sends.
 
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -17,22 +21,22 @@ use std::time::Duration;
 use engine::SenderConfig;
 use engine::proto::Codec;
 use obs::{
-    CanvasHandle, DataRef, EncodedOutput, InfoKind, InfoTable, Level, MainReadback, OutputHandle,
-    OutputRef, Packet, Properties, RawAudioTap, RawOutput, SettingsSource, SourceRef, VideoFormat,
-    VideoFrame, VideoRef,
+    CanvasHandle, Data, DataRef, EncodedOutput, InfoTable, Level, MainReadback, OutputHandle,
+    OutputRef, Packet, Properties, PropertiesView, RawAudioTap, RawOutput, SettingsSource,
+    SourceRef, VideoFormat, VideoFrame, VideoRef,
 };
 
-use crate::bridge;
 use crate::encoding::{self, Encoding};
-use crate::sender::{self, Slot};
+use crate::sender::{self, Progress, Slot};
+use crate::{ADVANCED, add_stream, bridge};
 
 pub const RAW_OUTPUT_ID: &CStr = c"obs-teleport-rs-output";
 pub const ENCODED_OUTPUT_ID: &CStr = c"obs-teleport-rs-encoded-output";
 pub const SETTINGS_ID: &CStr = c"obs-teleport-rs-settings";
 
 const ENABLED: &CStr = c"enabled";
-const INTRO: &CStr = c"intro";
-const ENABLED_WARNING: &CStr = c"enabled-warning";
+/// Send the ticked tracks; off sends track 1 alone.
+const SEPARATE_TRACKS: &CStr = c"separate-tracks";
 const TRACKS: [&CStr; 6] = [
     c"track-1", c"track-2", c"track-3", c"track-4", c"track-5", c"track-6",
 ];
@@ -54,13 +58,46 @@ fn canvas_key(uuid: &str) -> CString {
     CString::new(format!("canvas-{uuid}")).unwrap_or_default()
 }
 
-/// The mixes ticked in the settings, as `SenderConfig::audio_tracks` bits.
+const TRACK_1: u8 = 0b1;
+
+/// The mixes to send, as `SenderConfig::audio_tracks` bits.
 fn audio_tracks(settings: DataRef<'_>) -> u8 {
+    if settings.bool(SEPARATE_TRACKS) {
+        ticked_tracks(settings)
+    } else {
+        TRACK_1
+    }
+}
+
+fn ticked_tracks(settings: DataRef<'_>) -> u8 {
     TRACKS
         .iter()
         .enumerate()
         .filter(|(_, key)| settings.bool(key))
         .fold(0, |bits, (i, _)| bits | 1 << i)
+}
+
+/// Turns Separate audio tracks on in settings from before it existed, unless
+/// they send track 1 alone: they keep sending what they sent.
+fn keep_old_tracks(settings: DataRef<'_>) {
+    if !settings.is_set(SEPARATE_TRACKS) && ticked_tracks(settings) != TRACK_1 {
+        settings.set_bool(SEPARATE_TRACKS, true);
+    }
+}
+
+/// With Separate audio tracks off, ticks track 1 alone and saves no choice.
+/// A version from before it reads only the ticks, so it sends the same, and
+/// tracks ticked there count again here ([`keep_old_tracks`]).
+fn tick_sent_tracks(settings: DataRef<'_>) {
+    if settings.bool(SEPARATE_TRACKS) {
+        return;
+    }
+    settings.unset(SEPARATE_TRACKS);
+    for (i, key) in TRACKS.iter().enumerate() {
+        if settings.bool(key) != (i == 0) {
+            settings.set_bool(key, i == 0);
+        }
+    }
 }
 
 /// What a route owns in OBS. Released by [`Route::close`] on the apply
@@ -515,8 +552,9 @@ fn receivers_text() -> String {
     if routes.is_empty() {
         table.row("Status", &["Not sending"]);
     }
+    let mut progress = Progress::Off;
     for route in routes {
-        route.sender.add_receivers(&mut table);
+        progress = progress.max(route.sender.add_receivers(&mut table));
         if route.key == PROGRAM {
             let video = lock(&route.video);
             if video.on
@@ -540,6 +578,23 @@ fn receivers_text() -> String {
                 &[&format!("{:.1} Mbps", f64::from(rate.kbps()) / 1000.)],
             );
         }
+    }
+    match progress {
+        // The dialog shows this only with the box ticked.
+        Progress::Off => table.row("Next", &["Click OK to start sending."]),
+        Progress::Waiting => {
+            table.row(
+                "Next",
+                &["On the other PC, open Tools → Teleport RS and add this stream."],
+            );
+            if cfg!(target_os = "windows") {
+                table.row(
+                    "Not listed?",
+                    &["Allow OBS through the Windows firewall on private networks."],
+                );
+            }
+        }
+        Progress::Failed | Progress::Connected => {}
     }
     table.finish()
 }
@@ -726,17 +781,58 @@ impl EncodedOutput for EncodedCanvasOutput {
 }
 
 /// Holds the program sender's settings for Tools → Teleport RS.
-pub struct SettingsDialog;
+pub struct SettingsDialog {
+    source: SourceRef,
+}
+
+impl SettingsDialog {
+    /// The settings as they are now, edits in an open dialog included.
+    pub fn settings(&self) -> Data {
+        self.source.settings()
+    }
+}
+
+/// Shows the sender's settings while the box to send is ticked.
+fn show_sending(props: &PropertiesView<'_>, settings: DataRef<'_>) {
+    for name in [sender::STREAM_GROUP, CANVASES, ADVANCED] {
+        if let Some(property) = props.get(name) {
+            property.set_visible(settings.bool(ENABLED));
+        }
+    }
+    crate::show_advanced(props, settings);
+}
+
+fn track_properties(props: &mut Properties<SettingsDialog>) {
+    props
+        .add_bool(SEPARATE_TRACKS, "Separate audio tracks")
+        .long_description(
+            "Off sends track 1, the normal OBS stream mix. Turn it on to choose tracks and get a fader for each on the other PC, where you add a Teleport RS Audio Track source per track. Each stereo track uses ~3 Mbit/s.",
+        )
+        .on_modified(|_, props, settings| {
+            for key in TRACKS {
+                if let Some(track) = props.get(key) {
+                    track.set_visible(settings.bool(SEPARATE_TRACKS));
+                }
+            }
+            true
+        });
+    for (i, key) in TRACKS.iter().enumerate() {
+        props.add_bool(key, &format!("Track {}", i + 1));
+    }
+}
 
 impl SettingsSource for SettingsDialog {
     const ID: &'static CStr = SETTINGS_ID;
     const NAME: &'static CStr = c"Teleport RS";
 
-    fn create(_settings: DataRef<'_>, _source: SourceRef) -> Self {
-        SettingsDialog
+    fn create(settings: DataRef<'_>, source: SourceRef) -> Self {
+        keep_old_tracks(settings);
+        SettingsDialog { source }
     }
 
     fn update(&self, settings: DataRef<'_>) {
+        add_stream::forget(settings);
+        tick_sent_tracks(settings);
         apply(settings);
     }
 
@@ -744,6 +840,7 @@ impl SettingsSource for SettingsDialog {
         settings.set_default_bool(ENABLED, false);
         sender::sender_defaults(settings);
         encoding::defaults(settings);
+        settings.set_default_bool(SEPARATE_TRACKS, false);
         settings.set_default_bool(TRACKS[0], true);
         settings.set_default_bool(FAST_CAPTURE, true);
         settings.set_default_int(FAST_CAPTURE_AFTER, DEFAULT_FAST_CAPTURE_AFTER_MS);
@@ -756,39 +853,17 @@ impl SettingsSource for SettingsDialog {
         props
             .add_bool(ENABLED, "Send this OBS's output")
             .long_description(
-                "Share your Program view and selected audio tracks. Encoding starts when a receiver connects.",
+                "Share your Program view and its sound with another PC. Encoding starts when a receiver connects. While video is sent, OBS can lock its Output settings.",
             )
             .on_modified(|_, props, settings| {
-                let sending = settings.bool(ENABLED);
-                if let Some(intro) = props.get(INTRO) {
-                    intro.set_visible(!sending);
-                }
-                if let Some(warning) = props.get(ENABLED_WARNING) {
-                    warning.set_visible(sending);
-                }
+                show_sending(props, settings);
                 true
             });
-        props.add_info(
-            INTRO,
-            "On the receiving PC, add a <b>Teleport RS</b> source and select this stream.",
-            InfoKind::Normal,
-        );
-        props.add_info(
-            ENABLED_WARNING,
-            "Sending video can lock OBS Output settings until receivers disconnect.",
-            InfoKind::Warning,
-        );
-        sender::stream_properties(props, self, |_| receivers_text(), Some(echo_text));
-        props.add_group(c"video-settings", "Video", encoding::properties);
-        props.add_group(c"audio-settings", "Audio tracks to send", |props| {
-            for (i, key) in TRACKS.iter().enumerate() {
-                let property = props.add_bool(key, &format!("Track {}", i + 1));
-                if i == 0 {
-                    property.long_description(
-                        "Track 1 is the default OBS stream mix (~3 Mbit/s per stereo track). For separate faders, enable more tracks and add a Teleport RS Audio Track source for each on the other PC.",
-                    );
-                }
-            }
+        props.add_group(sender::STREAM_GROUP, "Stream", |props| {
+            sender::name_properties(props);
+            encoding::properties(props);
+            track_properties(props);
+            sender::status_properties(props, self, |_| receivers_text(), Some(echo_text));
         });
         let canvases = obs::extra_canvases();
         if !canvases.is_empty() {
@@ -797,13 +872,13 @@ impl SettingsSource for SettingsDialog {
                     props
                         .add_bool(&canvas_key(&canvas.uuid), &canvas.name)
                         .long_description(
-                            "Shares this canvas as its own stream using the codec and security settings above. Each connected canvas encodes and uses bandwidth separately.",
+                            "Shares this canvas as its own stream with the same codec, audio tracks and security. Each connected canvas encodes and uses bandwidth separately.",
                         );
                 }
             });
         }
         sender::advanced_properties(props, |props| {
-            encoding::keyframe_property(props);
+            encoding::advanced_properties(props);
             sender::advanced_jpeg_properties(props);
             props
                 .add_bool(FAST_CAPTURE, "Faster Frame Capture")
@@ -828,6 +903,7 @@ impl SettingsSource for SettingsDialog {
                     "Keeps full chroma resolution instead of 4:2:0 for much sharper coloured HUD text and thin UI lines. Uses ~30% more bandwidth (~640 Mbit/s at 1440p60 Q90 — still less than 4:2:0 Q95); recommended on 2.5 GbE.",
                 );
         });
+        add_stream::properties(props);
         crate::help_link(props);
     }
 }

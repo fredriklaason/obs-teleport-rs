@@ -24,6 +24,7 @@ mod obslog;
 mod package;
 mod relay;
 mod tone;
+mod tools;
 
 const PLUGIN: &str = "obs-teleport-rs";
 const REPOSITORY: &str = "https://github.com/fredriklaason/obs-teleport-rs";
@@ -673,7 +674,7 @@ unsafe fn run_smoke(
     // where the plugin removes its frontend callback.
     let frontend_path = frontend_library(libobs).ok_or("no obs-frontend-api next to libobs")?;
     // SAFETY: the frontend library of the same OBS install.
-    let _frontend = unsafe { open_global(&frontend_path) }?;
+    let frontend = unsafe { open_global(&frontend_path) }?;
 
     // SAFETY: in every `func` call, each alias is the symbol's signature in the
     // OBS 32 headers; `lib` stays loaded until this function returns.
@@ -896,6 +897,11 @@ unsafe fn run_smoke(
                 return Err("audio filter offers video quality controls".into());
             }
             let settings = (api.data_create)();
+            if id == c"obs-teleport-rs-settings" {
+                // Its settings show only while it sends.
+                (api.data_set_bool)(settings, c"enabled".as_ptr(), true);
+                (api.property_modified)(get(c"enabled"), settings);
+            }
             (api.data_set_bool)(settings, c"advanced".as_ptr(), true);
             (api.property_modified)(get(c"advanced"), settings);
             let network = if id.to_bytes().ends_with(b"-source") {
@@ -4981,6 +4987,7 @@ unsafe fn run_smoke(
                         .iter()
                         .map(|(id, hidden)| lifecycle(&api, id, hidden)),
                 )
+                .chain(std::iter::once_with(|| tools::dialogs(&api, &lib)))
                 .chain(std::iter::once_with(|| any_source_on_scene(&api)))
                 .chain(std::iter::once_with(|| connect(&api)))
                 .chain(std::iter::once_with(|| {
@@ -5005,6 +5012,28 @@ unsafe fn run_smoke(
                     {
                         let _ = reset_video;
                         Ok(String::from("  H.264 through OBS's encoder: macOS only"))
+                    }
+                }))
+                // After the step that sets up OBS's video.
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        tools::tracks(&api, &lib)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Ok(String::from("  audio tracks the program sends: macOS only"))
+                    }
+                }))
+                .chain(std::iter::once_with(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        tools::receive(&api, &lib, &frontend)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = &frontend;
+                        Ok(String::from("  adding a stream to a scene: macOS only"))
                     }
                 }))
                 .chain(std::iter::once_with(|| {

@@ -2,6 +2,7 @@
 //! source, the sender filters, the program outputs and the Tools-dialog
 //! settings source, and owns the process-wide discovery.
 
+mod add_stream;
 mod any_source;
 mod bridge;
 mod encoding;
@@ -11,8 +12,6 @@ mod logger;
 mod program;
 mod receiver;
 mod sender;
-// The Tools dialog and the receiver use the rest of these.
-#[allow(dead_code)]
 mod streams;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use engine::Discovery;
 
 use obs::frontend::{self, EventCallback, FrontendEvent};
-use obs::{Data, FilterKind, GlobalSignal, Level, SourceHandle, sys};
+use obs::{Data, DataRef, FilterKind, GlobalSignal, Level, SourceHandle, sys};
 
 use crate::lifecycle::Lifecycle;
 
@@ -127,12 +126,19 @@ fn advanced_group<S: 'static>(
     props
         .add_bool(ADVANCED, "Show Advanced")
         .on_modified(|_, props, settings| {
-            if let Some(group) = props.get(ADVANCED_GROUP) {
-                group.set_visible(settings.bool(ADVANCED));
-            }
+            show_advanced(props, settings);
             true
         });
     props.add_group(ADVANCED_GROUP, "Advanced settings", build);
+}
+
+/// Shows the advanced settings while their box is ticked and itself shown:
+/// the Tools dialog hides it while it sends nothing.
+fn show_advanced(props: &obs::PropertiesView<'_>, settings: DataRef<'_>) {
+    let offered = props.get(ADVANCED).is_some_and(|p| p.is_visible());
+    if let Some(group) = props.get(ADVANCED_GROUP) {
+        group.set_visible(offered && settings.bool(ADVANCED));
+    }
 }
 
 /// The guide button at the end of every settings view: opens the README's
@@ -275,8 +281,12 @@ fn on_frontend_event(event: FrontendEvent) {
                 drop(ui.canvases.take());
                 program::shutdown();
                 obs::release_readback_cache();
+                let settings = ui.settings.source().settings();
+                // The dialog may still be open with a code typed in it.
+                add_stream::forget(settings.view());
                 let saved = obs::module_config_path(CONFIG_FILE)
-                    .is_some_and(|path| ui.settings.source().settings().save_json_file(&path));
+                    .is_some_and(|path| settings.save_json_file(&path));
+                drop(settings);
                 if !saved {
                     obs::log!(Level::Warning, "could not save {CONFIG_FILE}");
                 }

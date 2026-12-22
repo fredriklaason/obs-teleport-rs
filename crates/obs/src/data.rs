@@ -73,6 +73,12 @@ impl DataRef<'_> {
         unsafe { sys::obs_data_set_bool(self.raw, key.as_ptr(), value) };
     }
 
+    /// Removes the value set for `key`, so its default counts again.
+    pub fn unset(&self, key: &CStr) {
+        // SAFETY: `raw` is valid per `from_raw`; OBS ignores missing keys.
+        unsafe { sys::obs_data_unset_user_value(self.raw, key.as_ptr()) };
+    }
+
     pub fn set_default_string(&self, key: &CStr, value: &str) {
         let value = cstring(value);
         // SAFETY: `raw` is valid per `from_raw`; OBS copies both strings.

@@ -68,7 +68,7 @@ const PREFERRED: &[(Codec, &[&str])] = &[
     ),
 ];
 
-/// The program sender's video settings.
+/// The program sender's codec and its one knob: JPEG quality, or bitrate.
 pub fn properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_list(CODEC, "Codec")
@@ -94,23 +94,24 @@ pub fn properties<S: 'static>(props: &mut Properties<S>) {
         });
     crate::sender::program_jpeg_properties(props);
     props
+        .add_int(BITRATE, "Bitrate (Mbps)", 4, 1_000, 1)
+        .long_description(
+            "Target bitrate, or the highest with Lower bitrate to avoid drops (under Show Advanced). 100 Mbps suits Ethernet; on Wi-Fi, start at 8–16 Mbps (HEVC) and raise it if playback stays smooth.",
+        );
+}
+
+/// The program sender's encoder settings under Show Advanced.
+pub fn advanced_properties<S: 'static>(props: &mut Properties<S>) {
+    props
         .add_list(ENCODER, "Encoder")
         .long_description(
             "Leave on Automatic to pick a hardware encoder (NVENC, VideoToolbox, AMF, QSV or VA-API) with automatic fallback if it fails. Choosing x264 encodes on the CPU.",
-        );
-    props
-        .add_int(BITRATE, "Bitrate (Mbps)", 4, 1_000, 1)
-        .long_description(
-            "Target bitrate, or the ceiling with adaptive bitrate. 100 Mbps suits Ethernet; on Wi-Fi, start at 8–16 Mbps (HEVC) and raise it if playback stays smooth.",
         );
     props
         .add_bool(ADAPTIVE_BITRATE, "Lower bitrate to avoid drops")
         .long_description(
             "Starts at up to 16 Mbps and climbs toward your setting while clear, stepping down as low as 4 Mbps on congestion. One slow video receiver lowers the rate for all receivers. Requires an encoder that supports live bitrate changes; toggling this restarts the stream.",
         );
-}
-
-pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
     let mut list = props.add_list(KEYFRAME_INTERVAL, "Keyframe Interval");
     for (seconds, label) in KEYFRAME_INTERVALS {
         list = list.item(label, &seconds.to_string());
@@ -120,9 +121,10 @@ pub fn keyframe_property<S: 'static>(props: &mut Properties<S>) {
     );
 }
 
-/// Shows the settings that apply: JPEG quality and its adapting for JPEG; encoder, bitrate
-/// and adaptive bitrate, then under Show Advanced: keyframe interval for HEVC and H.264,
-/// skipping flicker and Faster Frame Capture for JPEG (the program dialog's only).
+/// Shows the settings that apply: JPEG quality or bitrate, then under Show
+/// Advanced: encoder, adaptive bitrate and keyframe interval for HEVC and
+/// H.264; adaptive quality, skipping flicker and Faster Frame Capture for
+/// JPEG. Their groups hide them all while nothing is sent.
 pub fn show_codec_settings(props: &mut PropertiesView<'_>, settings: DataRef<'_>) {
     let encoded = codec(settings) != Codec::Jpeg;
     for (name, visible) in [

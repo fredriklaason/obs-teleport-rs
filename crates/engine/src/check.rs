@@ -46,7 +46,7 @@ pub fn problems(
         && wanted.playing(available).is_none()
     {
         problems.push(format!(
-            "Audio track {} is not sent. Enable it on '{sender}'.",
+            "Audio track {} is not sent. Tick it under Separate audio tracks on '{sender}'.",
             n + 1
         ));
     }
@@ -82,7 +82,7 @@ pub fn problems(
             ))
         } else if lost.is_some() && jpeg {
             Some(format!(
-                "The network or a PC can't keep up. Try Lower quality to avoid drops on '{sender}'."
+                "The network or a PC can't keep up. Try Lower quality to avoid drops (under Show Advanced) on '{sender}'."
             ))
         } else if lost.is_some() {
             Some(format!(
@@ -207,7 +207,11 @@ mod tests {
     fn dropped_frames_are_one_line_with_their_likely_cause() {
         for (medium, codec, cause) in [
             (Medium::Wireless, Codec::Jpeg, "Wi-Fi is often too slow"),
-            (Medium::Wired, Codec::Jpeg, "Try Lower quality to avoid"),
+            (
+                Medium::Wired,
+                Codec::Jpeg,
+                "Try Lower quality to avoid drops (under Show Advanced) on 'Studio'.",
+            ),
             (Medium::Wired, Codec::H264, "Try a lower bitrate"),
         ] {
             let found = found(&over(medium, 1000, codec), 240);
@@ -250,7 +254,7 @@ mod tests {
         assert_eq!(
             problems(&wired, missing, None, Some(106)),
             [
-                "Audio track 2 is not sent. Enable it on 'Studio'.",
+                "Audio track 2 is not sent. Tick it under Separate audio tracks on 'Studio'.",
                 "Sender OBS added ~106 ms of audio buffering. Restart OBS on the sender to lower delay.",
             ]
         );
