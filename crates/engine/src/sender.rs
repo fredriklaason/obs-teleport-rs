@@ -627,7 +627,7 @@ impl Shared {
                 .store(pack_audio_timing(timing), Ordering::Relaxed);
             let mut bytes = Vec::new();
             if proto::encode(&Message::AudioTiming(timing), &mut bytes).is_ok() {
-                self.broadcast_to(Item::control(Arc::new(bytes)), |c| c.audio_timing);
+                self.broadcast_to(Item::audio_timing(Arc::new(bytes)), |c| c.audio_timing);
             }
         }
     }
@@ -1650,6 +1650,9 @@ enum Kind {
     Control,
     Video,
     Audio,
+    /// How sound is timed. It says nothing of the video queued before it, so
+    /// it goes where sound goes.
+    AudioTiming,
 }
 
 impl Item {
@@ -1661,6 +1664,12 @@ impl Item {
             catch_up: false,
             part: None,
             bytes,
+        }
+    }
+    fn audio_timing(bytes: Arc<Vec<u8>>) -> Item {
+        Item {
+            kind: Kind::AudioTiming,
+            ..Item::control(bytes)
         }
     }
     fn video(timestamp_ns: u64, keyframe: bool, bytes: Arc<Vec<u8>>) -> Item {
@@ -1682,6 +1691,10 @@ impl Item {
     /// A part after the first of a frame: it rides on its first part.
     fn continues(&self) -> bool {
         self.part.is_some_and(|(index, _)| index > 0)
+    }
+    /// Goes ahead of queued video.
+    fn sound(&self) -> bool {
+        matches!(self.kind, Kind::Audio | Kind::AudioTiming)
     }
     fn audio(timestamp_ns: u64, bytes: Arc<Vec<u8>>) -> Item {
         Item {
@@ -1798,13 +1811,13 @@ impl Queue {
         let Some(first) = self.items.front() else {
             return;
         };
-        let audio = first.kind == Kind::Audio;
+        let sound = first.sound();
         let mut total = 0;
         while batch.len() < MAX_BATCH_ITEMS
             && let Some(next) = self.items.front()
         {
             if !batch.is_empty()
-                && ((audio && next.continues()) || total + next.bytes.len() > MAX_BATCH_BYTES)
+                && ((sound && next.continues()) || total + next.bytes.len() > MAX_BATCH_BYTES)
             {
                 break;
             }
@@ -1945,7 +1958,7 @@ impl Conn {
         };
         let lagging = queue.items.len() - queue.continuations >= MAX_QUEUED_MESSAGES
             || span > MAX_QUEUED.as_nanos() as u64;
-        if lagging && item.kind != Kind::Control {
+        if lagging && matches!(item.kind, Kind::Video | Kind::Audio) {
             if item.kind == Kind::Video {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 self.awaiting_keyframe.store(true, Ordering::Relaxed);
@@ -1967,7 +1980,7 @@ impl Conn {
         if item.part == Some((0, false)) {
             queue.taking = Some(item.timestamp_ns);
         }
-        if item.kind == Kind::Audio {
+        if item.sound() {
             let at = queue.audio_slot();
             queue.items.insert(at, item);
         } else {
@@ -2579,6 +2592,7 @@ mod tests {
             .iter()
             .map(|i| match (i.kind, i.part) {
                 (Kind::Control, _) => "C".to_owned(),
+                (Kind::AudioTiming, _) => "T".to_owned(),
                 (Kind::Audio, _) => format!("A{}", i.timestamp_ns),
                 (Kind::Video, None) => format!("V{}", i.timestamp_ns),
                 (Kind::Video, Some((index, _))) => format!("V{}.{index}", i.timestamp_ns),
@@ -2622,6 +2636,28 @@ mod tests {
             queued(&conn),
             ["A12", "V1.1", "V2", "C", "A13", "A14", "V3", "V4.0", "V4.1"]
         );
+    }
+
+    #[test]
+    fn news_of_the_audio_timing_does_not_make_sound_wait_for_a_frame() {
+        let conn = video_conn();
+        let push = |item: Item| assert!(conn.push(item, "test"));
+        let bytes = || Arc::new(Vec::new());
+        push(Item::part(1, 0, false, bytes()));
+        push(Item::audio(10, bytes()));
+        push(Item::part(1, 1, false, bytes()));
+        push(Item::part(1, 2, true, bytes()));
+        push(Item::audio_timing(bytes()));
+        push(Item::audio(11, bytes()));
+        assert_eq!(queued(&conn), ["A10", "T", "A11", "V1.0", "V1.1", "V1.2"]);
+
+        // It leaves the strips to the pacing decision, as sound does.
+        let mut queue = lock(&conn.queue);
+        queue.items.drain(..4);
+        queue.items.push_front(Item::audio_timing(bytes()));
+        let mut batch = Vec::new();
+        queue.take_batch(&mut batch);
+        assert_eq!(batch.len(), 1);
     }
 
     #[test]
