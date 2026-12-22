@@ -50,6 +50,12 @@ impl DataRef<'_> {
         unsafe { sys::obs_data_get_bool(self.raw, key.as_ptr()) }
     }
 
+    /// Whether `key` holds a value of its own, not just a default.
+    pub fn is_set(&self, key: &CStr) -> bool {
+        // SAFETY: `raw` is valid per `from_raw`.
+        unsafe { sys::obs_data_has_user_value(self.raw, key.as_ptr()) }
+    }
+
     /// Sets `key`. Interior NULs in `value` are dropped.
     pub fn set_string(&self, key: &CStr, value: &str) {
         let value = cstring(value);

@@ -22,20 +22,20 @@ mod status;
 
 use crate::lifecycle::Lifecycle;
 use crate::lineup::{self, Lineup};
-use crate::{ADVANCED, bridge};
+use crate::{ADVANCED, bridge, streams};
 use engine::audio_timeline::{AudioClock, Mixed};
 use engine::pacer::{self, Basis, Pacer, Timing};
 
-const STREAM: &CStr = c"stream";
+pub(crate) const STREAM: &CStr = c"stream";
 const REFRESH: &CStr = c"refresh";
 const STATUS: &CStr = c"status";
 const ECHO: &CStr = c"echo";
 const STATISTICS: &CStr = c"statistics";
 const SYNC_GROUP: &CStr = c"sync-settings";
-const MANUAL_ADDRESS: &CStr = c"manual-address";
+pub(crate) const MANUAL_ADDRESS: &CStr = c"manual-address";
 const UNBUFFERED: &CStr = c"unbuffered";
 const INTERFACE: &CStr = c"interface";
-const PAIRING_CODE: &CStr = c"pairing-code";
+pub(crate) const PAIRING_CODE: &CStr = c"pairing-code";
 /// OBS audio track to play, 1–6; 0 for none (video only).
 const AUDIO_TRACK: &CStr = c"audio-track";
 /// Play Only on This PC: ticked while the source is in no stream (no track
@@ -1031,9 +1031,9 @@ impl<K: Kind> InputSource for Receiver<K> {
                 )
                 .item(NO_STREAM, "");
             let mut found = false;
-            for (label, id) in stream_items() {
-                found |= id == current;
-                list = list.item(&label, &id);
+            for stream in streams::found() {
+                found |= stream.id == current;
+                list = list.item(&stream.label, &stream.id);
             }
             if !current.is_empty() && !found {
                 list.item("(not found yet)", &current);
@@ -1055,8 +1055,8 @@ impl<K: Kind> InputSource for Receiver<K> {
                 };
                 list.clear_items();
                 list.add_item(NO_STREAM, "");
-                for (label, id) in stream_items() {
-                    list.add_item(&label, &id);
+                for stream in streams::found() {
+                    list.add_item(&stream.label, &stream.id);
                 }
                 true
             })
@@ -1136,32 +1136,3 @@ impl<K: Kind> InputSource for Receiver<K> {
 
 /// The Stream list's first entry: receive nothing.
 const NO_STREAM: &str = "None (not receiving)";
-
-/// (label, sender id) for every sender discovery knows, sorted by label.
-fn stream_items() -> Vec<(String, String)> {
-    let Some(discovery) = crate::discovery() else {
-        return Vec::new();
-    };
-    let mut items: Vec<(String, String)> = discovery
-        .peers()
-        .into_iter()
-        .map(|peer| {
-            let what = match (peer.announce.has_video, peer.announce.has_audio) {
-                (true, false) => " (video)",
-                (false, true) => " (audio)",
-                _ => "",
-            };
-            let addr = peer
-                .socket_addrs()
-                .first()
-                .map(|a| format!(" — {a}"))
-                .unwrap_or_default();
-            (
-                format!("{}{what}{addr}", peer.announce.name),
-                peer.announce.id,
-            )
-        })
-        .collect();
-    items.sort();
-    items
-}
