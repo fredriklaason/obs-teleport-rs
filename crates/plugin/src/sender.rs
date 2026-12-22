@@ -26,6 +26,7 @@ pub const ADAPTIVE_QUALITY: &CStr = c"adaptive-quality";
 /// "Skip still areas that only flicker": tiles that differ from what
 /// receivers hold only by capture noise are not sent.
 pub const SKIP_NOISE: &CStr = c"skip-noise";
+pub const STREAM_GROUP: &CStr = c"stream-settings";
 const PORT: &CStr = c"port";
 const INTERFACE: &CStr = c"interface";
 /// Stable sender id, generated once and kept in the settings.
@@ -40,63 +41,62 @@ const OPEN: &str = "open";
 /// JPEG quality above which bandwidth grows a lot for little visible gain.
 const QUALITY_WARN_ABOVE: i64 = 90;
 
-/// Stream identity, pairing and current receivers. Refresh only reads the
-/// running sender, leaving any pending edits in the dialog alone.
+/// A filter's stream: its name, pairing code and current receivers.
 pub fn stream_properties<S: 'static>(
+    props: &mut Properties<S>,
+    source: &S,
+    status: fn(&S) -> String,
+) {
+    props.add_group(STREAM_GROUP, "Stream", |props| {
+        name_properties(props);
+        status_properties(props, source, status, None);
+    });
+}
+
+/// The stream's name and, while Security is Paired, its code.
+pub fn name_properties<S: 'static>(props: &mut Properties<S>) {
+    props
+        .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
+        .long_description(
+            "Choose a name you'll recognize on the other PC, like Gaming PC or Webcam. Leave blank to use this computer's name.",
+        );
+    props
+        .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
+        .long_description(
+            "Copy this code to the receiving PC. Keep it off stream. Clearing it creates a new code and disconnects all receivers.",
+        )
+        .on_modified(|_, _, settings| {
+            let before = settings.string(PAIRING_CODE);
+            pairing_code(settings);
+            settings.string(PAIRING_CODE) != before
+        });
+}
+
+/// Current receivers, and the echo warning if there is one. Refresh only
+/// reads the running sender, leaving any pending edits in the dialog alone.
+pub fn status_properties<S: 'static>(
     props: &mut Properties<S>,
     source: &S,
     status: fn(&S) -> String,
     echo: Option<fn() -> String>,
 ) {
-    props.add_group(c"stream-settings", "Stream", |props| {
+    props.add_info(RECEIVERS, &status(source), InfoKind::Normal);
+    if let Some(echo) = echo {
+        let warning = echo();
         props
-            .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
-            .long_description(
-                "Choose a name you'll recognize on the other PC, like Gaming PC or Webcam. Leave blank to use this computer's name.",
-            );
-        props
-            .add_list(SECURITY, "Security")
-            .item("Open — no encryption", OPEN)
-            .item("Paired — encrypted", PAIRED)
-            .long_description(
-                "Open lets anyone on your network connect. On a shared network, choose Paired and give the code only to your receivers.",
-            )
-            .on_modified(|_, props, settings| {
-                let paired = settings.string(SECURITY) != OPEN;
-                if let Some(code) = props.get(PAIRING_CODE) {
-                    code.set_visible(paired);
-                }
-                if paired {
-                    pairing_code(settings);
-                }
-                true
-            });
-        props
-            .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
-            .long_description(
-                "Copy this code to the receiving PC. Keep it off stream. Clearing it creates a new code and disconnects all receivers.",
-            )
-            .on_modified(|_, _, settings| {
-                let before = settings.string(PAIRING_CODE);
-                pairing_code(settings);
-                settings.string(PAIRING_CODE) != before
-            });
-        props.add_info(RECEIVERS, &status(source), InfoKind::Normal);
-        if let Some(echo) = echo {
-            let warning = echo();
-            props.add_info(ECHO, &warning, InfoKind::Warning).visible(!warning.is_empty());
+            .add_info(ECHO, &warning, InfoKind::Warning)
+            .visible(!warning.is_empty());
+    }
+    props.add_button(c"refresh", "Refresh status", move |source, props| {
+        if let Some(info) = props.get(RECEIVERS) {
+            info.set_description(&status(source));
         }
-        props.add_button(c"refresh", "Refresh status", move |source, props| {
-            if let Some(info) = props.get(RECEIVERS) {
-                info.set_description(&status(source));
-            }
-            if let (Some(echo), Some(info)) = (echo, props.get(ECHO)) {
-                let warning = echo();
-                info.set_description(&warning);
-                info.set_visible(!warning.is_empty());
-            }
-            true
-        });
+        if let (Some(echo), Some(info)) = (echo, props.get(ECHO)) {
+            let warning = echo();
+            info.set_description(&warning);
+            info.set_visible(!warning.is_empty());
+        }
+        true
     });
 }
 
@@ -124,14 +124,14 @@ fn jpeg_properties_with_hint<S: 'static>(props: &mut Properties<S>, has_full_chr
         },
         InfoKind::Warning,
     );
+}
+
+pub fn advanced_jpeg_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_bool(ADAPTIVE_QUALITY, "Lower quality to avoid drops")
         .long_description(
             "Temporarily steps JPEG quality down (as low as 70, or your setting if lower) when the network backs up, then climbs back once clear. One slow video receiver lowers quality for all receivers.",
         );
-}
-
-pub fn advanced_jpeg_properties<S: 'static>(props: &mut Properties<S>) {
     props
         .add_bool(SKIP_NOISE, "Skip still areas that only flicker (experimental)")
         .long_description(
@@ -155,6 +155,23 @@ pub fn advanced_properties<S: 'static>(
     extra: impl FnOnce(&mut Properties<S>),
 ) {
     crate::advanced_group(props, |props| {
+        props
+            .add_list(SECURITY, "Security")
+            .item("Open — no encryption", OPEN)
+            .item("Paired — encrypted", PAIRED)
+            .long_description(
+                "Open lets anyone on your network connect. On a shared network, choose Paired: a pairing code appears under Stream Name. Give it only to your receivers.",
+            )
+            .on_modified(|_, props, settings| {
+                let paired = settings.string(SECURITY) != OPEN;
+                if let Some(code) = props.get(PAIRING_CODE) {
+                    code.set_visible(paired);
+                }
+                if paired {
+                    pairing_code(settings);
+                }
+                true
+            });
         props
             .add_int(PORT, "Port", 0, u16::MAX.into(), 1)
             .long_description(
@@ -291,23 +308,79 @@ fn friendly_name(device: &str, person: Option<&str>) -> Option<String> {
     }
 }
 
+/// The ids of the senders running in this OBS. A copied filter keeps its id,
+/// so one can be here twice.
+static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether this OBS sends the stream with this id.
+pub fn runs_here(id: &str) -> bool {
+    lock(&RUNNING).iter().any(|running| running == id)
+}
+
+/// An id in [`RUNNING`] until dropped.
+struct RunningId(String);
+
+impl RunningId {
+    fn new(id: &str) -> Self {
+        lock(&RUNNING).push(id.to_owned());
+        RunningId(id.to_owned())
+    }
+}
+
+impl Drop for RunningId {
+    fn drop(&mut self) {
+        let mut running = lock(&RUNNING);
+        if let Some(at) = running.iter().position(|id| *id == self.0) {
+            running.swap_remove(at);
+        }
+    }
+}
+
+struct Running {
+    config: SenderConfig,
+    sender: Sender,
+    /// Dropped after `sender`, which takes its announcement back.
+    _id: RunningId,
+}
+
 /// A running sender and the config it was started with. Readers (OBS's video
 /// and audio threads) push through a read lock; a restart takes the sender
 /// out under the write lock and drops it after releasing it, so its joins
 /// never wait on a thread that waits on the lock.
-pub struct Slot(RwLock<Option<(SenderConfig, Sender)>>);
+pub struct Slot {
+    running: RwLock<Option<Running>>,
+    /// Why the sender asked for last could not start.
+    failure: Mutex<Option<String>>,
+}
+
+/// What a [`Slot`] is doing, the furthest along last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Progress {
+    Off,
+    Failed,
+    Waiting,
+    Connected,
+}
 
 impl Slot {
     pub const fn new() -> Self {
-        Slot(RwLock::new(None))
+        Slot {
+            running: RwLock::new(None),
+            failure: Mutex::new(None),
+        }
     }
 
     /// One block per stream, including receivers that only take audio.
-    pub fn add_receivers(&self, table: &mut InfoTable) {
-        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        let Some((config, sender)) = guard.as_ref() else {
-            table.row("Status", &["Not sending"]);
-            return;
+    pub fn add_receivers(&self, table: &mut InfoTable) -> Progress {
+        let guard = self.running.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(Running { config, sender, .. }) = guard.as_ref() else {
+            let Some(why) = &*lock(&self.failure) else {
+                table.row("Status", &["Not sending"]);
+                return Progress::Off;
+            };
+            table.row("Status", &["Could not start sending"]);
+            table.row("", &[why]);
+            return Progress::Failed;
         };
         let receivers = sender.receivers();
         table.row(
@@ -316,7 +389,7 @@ impl Slot {
         );
         if receivers.is_empty() {
             table.row("Status", &["Waiting for a receiver"]);
-            return;
+            return Progress::Waiting;
         }
         for r in receivers {
             let version = r.version.map(|v| format!("v{v}"));
@@ -367,13 +440,14 @@ impl Slot {
                 )],
             );
         }
+        Progress::Connected
     }
 
     /// (receiver address, audio tracks sent to it) for every receiver that
     /// gets audio.
     pub fn audio_receivers(&self) -> Vec<(std::net::IpAddr, u8)> {
-        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        let Some((config, sender)) = guard.as_ref() else {
+        let guard = self.running.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(Running { config, sender, .. }) = guard.as_ref() else {
             return Vec::new();
         };
         sender
@@ -385,9 +459,9 @@ impl Slot {
     }
 
     pub fn with(&self, f: impl FnOnce(&Sender)) {
-        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, sender)) = guard.as_ref() {
-            f(sender);
+        let guard = self.running.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = guard.as_ref() {
+            f(&running.sender);
         }
     }
 
@@ -400,8 +474,8 @@ impl Slot {
         desired: Option<SenderConfig>,
         on_receivers: impl Fn(engine::Receivers) + Send + Sync + 'static,
     ) {
-        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.as_ref().map(|(config, _)| config) == desired.as_ref() {
+        let mut guard = self.running.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().map(|running| &running.config) == desired.as_ref() {
             return;
         }
         let old = guard.take();
@@ -411,11 +485,13 @@ impl Slot {
             drop(old);
             on_receivers(engine::Receivers::default());
         }
+        *lock(&self.failure) = None;
 
         let Some(config) = desired else {
             return;
         };
         let Some(discovery) = crate::discovery() else {
+            *lock(&self.failure) = Some("Restart OBS to try again.".into());
             obs::log!(
                 Level::Error,
                 "discovery is unavailable; cannot send '{}'",
@@ -423,6 +499,8 @@ impl Slot {
             );
             return;
         };
+        // Before discovery can list it.
+        let id = RunningId::new(&config.id);
         match Sender::start(config.clone(), &discovery, on_receivers) {
             Ok(sender) => {
                 obs::log!(
@@ -431,14 +509,36 @@ impl Slot {
                     config.name,
                     sender.port()
                 );
-                *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some((config, sender));
+                *self.running.write().unwrap_or_else(PoisonError::into_inner) = Some(Running {
+                    config,
+                    sender,
+                    _id: id,
+                });
             }
-            Err(e) => obs::log!(
-                Level::Error,
-                "could not start sender '{}': {e}",
-                config.name
-            ),
+            Err(e) => {
+                obs::log!(
+                    Level::Error,
+                    "could not start sender '{}': {e}",
+                    config.name
+                );
+                *lock(&self.failure) = Some(start_failure(&e, config.port));
+            }
         }
+    }
+}
+
+/// Why a sender did not start and what to do about it. Only a chosen port or
+/// interface fails in practice.
+fn start_failure(error: &std::io::Error, port: u16) -> String {
+    match error.kind() {
+        std::io::ErrorKind::AddrInUse => format!(
+            "Port {port} is in use. Under Show Advanced, choose another or 0 for any free one."
+        ),
+        std::io::ErrorKind::AddrNotAvailable => {
+            "The chosen Network Interface is not connected. Choose another under Show Advanced."
+                .into()
+        }
+        _ => format!("{error}."),
     }
 }
 
@@ -710,7 +810,7 @@ impl Filter for SenderFilter {
         // Not `defer_update`: OBS's Filters dialog never applies a deferred
         // filter's settings, only saves them for the next start.
         crate::version_header(props);
-        stream_properties(props, self, |s| s.sender.receivers_text(), None);
+        stream_properties(props, self, |s| s.sender.receivers_text());
         let has_video = self.kind.has_video();
         if has_video {
             props.add_group(c"video-settings", "Video", jpeg_properties);

@@ -81,8 +81,9 @@ fn common_files(dir: &Path, install: &str) -> Result<(), String> {
          1. Install on both PCs and open OBS on each. Use wired Ethernet.\n\
          2. On the gaming PC, open Tools > Teleport RS and enable\n\
             \"Send this OBS's output\". Use Open only on a trusted network.\n\
-         3. On the streaming PC, add a Teleport RS source and pick the stream.\n\
-            Check the picture and audio meter before going live.\n\n\
+         3. On the streaming PC, open Tools > Teleport RS, pick the stream and\n\
+            click \"Add to current scene\". Check the picture and audio meter\n\
+            before going live.\n\n\
          Documentation and source code: {REPOSITORY}\n\
          Licence: GPL-2.0-or-later (see LICENSE).\n"
     );

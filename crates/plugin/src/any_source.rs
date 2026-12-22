@@ -175,7 +175,7 @@ impl ViewFilter for AnySourceFilter {
     fn properties(&self, props: &mut Properties<Self>) {
         // Not `defer_update`: see `SenderFilter::properties`.
         crate::version_header(props);
-        sender::stream_properties(props, self, |s| s.sender.receivers_text(), None);
+        sender::stream_properties(props, self, |s| s.sender.receivers_text());
         props.add_group(c"video-settings", "Video", |props| {
             sender::jpeg_properties(props);
             props

@@ -473,7 +473,7 @@ impl PropertyView<'_> {
 
     /// Sets the help shown when hovering the property's "?" icon.
     pub fn set_long_description(&self, text: &str) {
-        let text = cstring(&wrapping_tooltip(text));
+        let text = cstring(&rich_text(text));
         // SAFETY: `raw` is valid for the borrow; OBS copies the string.
         unsafe { sys::obs_property_set_long_description(self.raw.as_ptr(), text.as_ptr()) };
     }
@@ -577,10 +577,11 @@ impl InfoTable {
     }
 }
 
-/// `text` as rich text, so Qt word-wraps the tooltip. Qt shows a plain-text
-/// tooltip as one unwrapped line, and a sentence or two of help is wider
-/// than the screen.
-fn wrapping_tooltip(text: &str) -> String {
+/// `text` as rich text that reads the same. Qt word-wraps such a tooltip: it
+/// shows a plain-text one as one line, and a sentence or two of help is
+/// wider than the screen. And an info line shows names from other PCs in it
+/// as they are: Qt interprets markup there too.
+pub fn rich_text(text: &str) -> String {
     let mut html = String::with_capacity(text.len() + 16);
     html.push_str("<qt>");
     push_html_text(&mut html, text);
@@ -602,7 +603,7 @@ fn push_html_text(html: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InfoTable, wrapping_tooltip};
+    use super::{InfoTable, rich_text};
 
     #[test]
     fn info_rows_escape_peer_text_and_skip_missing_values() {
@@ -618,7 +619,7 @@ mod tests {
     #[test]
     fn a_tooltip_is_rich_text_with_its_markup_characters_escaped() {
         assert_eq!(
-            wrapping_tooltip("Paired senders only: <id> & code.\nSee Help."),
+            rich_text("Paired senders only: <id> & code.\nSee Help."),
             "<qt>Paired senders only: &lt;id&gt; &amp; code.<br>See Help.</qt>"
         );
     }

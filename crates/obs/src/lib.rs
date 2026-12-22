@@ -44,7 +44,7 @@ pub use log::{Level, log};
 pub use module::{__module_pointer, module_config_path, runtime_version, set_module_pointer};
 pub use output::{OutputHandle, OutputRef, RawOutput, register_output};
 pub use properties::{
-    InfoKind, InfoTable, Properties, PropertiesView, Property, PropertyView, TextKind,
+    InfoKind, InfoTable, Properties, PropertiesView, Property, PropertyView, TextKind, rich_text,
 };
 pub use readback::{
     MainReadback, READBACK_STALLED, ReadbackFormat, ReadbackPlane, ReadbackSink,
