@@ -13,6 +13,8 @@ the commit message. -->
   how to fix it, such as a 100 Mbit/s cable or JPEG on Wi-Fi, or **Good**.
 - Both PCs show the Teleport RS version on the other one, and say which to
   update when they are a release apart.
+- Fixed a moment of old sound that a slow receiving PC could replay when
+  it moved to a better connection.
 
 ## 1.9.2 (2026-12-20)
 
