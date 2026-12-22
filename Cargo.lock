@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "engine",
  "libc",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "bindgen",
  "cc",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "obs"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -904,14 +904,14 @@ dependencies = [
 
 [[package]]
 name = "obs-sys"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "bindgen",
 ]
 
 [[package]]
 name = "obs-teleport-rs"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "engine",
  "gethostname",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "blake2",
  "getrandom 0.4.4",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "engine",
  "libloading 0.9.1",
