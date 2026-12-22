@@ -2110,29 +2110,51 @@ impl Kept {
             return;
         };
         // From the latest start old enough on, so what is kept begins
-        // where a frame can be decoded and reaches back that far.
-        let mut from = self
+        // where a frame can be decoded and reaches back that far. Frames in
+        // tiles and keyframes start rarely. A frame shown already is decoded
+        // again and kept from the sink only while within
+        // TIMESTAMP_RESTART_NS of the newest shown, so a later start
+        // replaces one that old. It also replaces having none: nothing
+        // before the first start decodes.
+        let old = self
             .messages
             .iter()
-            .rposition(|m| m.start && m.at <= cutoff)
-            .unwrap_or(0);
-        // Frames in tiles start rarely. One shown already is decoded again
-        // and kept from the sink only while within TIMESTAMP_RESTART_NS of
-        // the newest shown, so a later start replaces a start that old.
-        if self.tiles
-            && self
-                .messages
-                .get(from)
-                .is_some_and(|m| m.start && now.duration_since(m.at) > STANDBY_KEEP * 2)
-            && let Some(later) = self.messages.iter().skip(from + 1).position(|m| m.start)
-        {
-            from += 1 + later;
+            .rposition(|m| m.start && m.at <= cutoff);
+        let from = match old {
+            Some(i) if now.duration_since(self.messages[i].at) <= STANDBY_KEEP * 2 => i,
+            _ => {
+                let next = old.map_or(0, |i| i + 1);
+                let later = self.messages.iter().skip(next).position(|m| m.start);
+                later.map_or(old.unwrap_or(0), |i| next + i)
+            }
+        };
+        // Sound goes by age alone. What is older has played: replayed from
+        // over TIMESTAMP_RESTART_NS ago, it would play again. What is newer
+        // may not have, even if it came before that start.
+        let is_audio = |m: &KeptMessage| matches!(m.message, Message::Audio(_));
+        let (late, mut dropped): (Vec<_>, Vec<_>) = self
+            .messages
+            .drain(..from)
+            .partition(|m| is_audio(m) && m.at > cutoff);
+        for m in late.into_iter().rev() {
+            self.messages.push_front(m);
         }
-        let mut dropped: Vec<KeptMessage> = self.messages.drain(..from).collect();
-        // With no start (audio alone), by age.
-        while self.messages.front().is_some_and(|m| {
-            m.at <= cutoff && matches!(m.message, Message::Audio(_) | Message::StreamInfo(_))
-        }) {
+        if self.messages.back().is_some_and(is_audio) {
+            let bytes = &mut self.bytes;
+            self.messages.retain(|m| {
+                let keep = !is_audio(m) || m.at > cutoff;
+                if !keep {
+                    *bytes -= kept_bytes(&m.message);
+                }
+                keep
+            });
+        }
+        // With no start (audio alone), formats go by age too.
+        while self
+            .messages
+            .front()
+            .is_some_and(|m| m.at <= cutoff && matches!(m.message, Message::StreamInfo(_)))
+        {
             dropped.extend(self.messages.pop_front());
         }
         for m in dropped {
@@ -3303,6 +3325,97 @@ mod race_tests {
         kept.keep(part(5, 1, true, true), later + ms(10));
         assert_eq!(kept.messages[0].message, part(5, 0, false, true));
         assert!(kept.ready(later + ms(20)));
+    }
+
+    fn standby_sound(timestamp_ns: u64) -> Message {
+        Message::Audio(proto::Audio {
+            timestamp_ns,
+            track: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 1,
+            data: vec![4; 8],
+        })
+    }
+
+    /// How long ago each message kept was read, at `now`.
+    fn kept_ages(kept: &Kept, now: Instant) -> Vec<(bool, u64)> {
+        kept.messages
+            .iter()
+            .map(|m| {
+                let age = now.duration_since(m.at).as_millis() as u64;
+                (matches!(m.message, Message::Audio(_)), age)
+            })
+            .collect()
+    }
+
+    /// The first frame read on a standby path often codes only some tiles.
+    /// Nothing decodes from it, so it must not keep a second of sound that
+    /// played already from being dropped once a whole frame comes.
+    #[test]
+    fn standby_begins_at_the_first_whole_frame_and_keeps_only_late_sound() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let frame = |timestamp_ns, whole| {
+            Message::VideoPart(proto::VideoPart {
+                timestamp_ns,
+                index: 0,
+                last: true,
+                tiles: true,
+                data: if whole {
+                    vec![0, 2, 0, 0b11, 1, 0, 0, 0, 0xAA]
+                } else {
+                    vec![0, 2, 0, 0]
+                },
+            })
+        };
+        let mut kept = Kept::default();
+        for ms in (0..1_200).step_by(20) {
+            kept.keep(frame(ms, false), at(ms));
+            kept.keep(standby_sound(ms), at(ms));
+        }
+        assert!(!kept.ready(at(1_200)));
+        kept.keep(frame(1_200, true), at(1_200));
+        kept.keep(frame(1_220, false), at(1_220));
+        kept.keep(standby_sound(1_220), at(1_220));
+        assert!(kept.ready(at(1_220)));
+        let ages = kept_ages(&kept, at(1_220));
+        let oldest = ages.iter().map(|(_, age)| *age).max().unwrap();
+        assert!(oldest < STANDBY_KEEP.as_millis() as u64, "{ages:?}");
+        // The sound just before that frame may not have played yet.
+        assert_eq!(ages.iter().filter(|(audio, _)| *audio).count(), 14);
+        let video: Vec<u64> = ages.iter().filter(|m| !m.0).map(|m| m.1).collect();
+        assert_eq!(video, [20, 0]);
+        let bytes: usize = kept.messages.iter().map(|m| kept_bytes(&m.message)).sum();
+        assert_eq!(kept.bytes, bytes);
+    }
+
+    /// Keyframes come 2 s apart. A replay from the one before last would
+    /// show frames, and play sound, from too long ago to be told from a
+    /// restarted clock.
+    #[test]
+    fn standby_leaves_out_a_long_group_of_pictures_once_the_next_begins() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut kept = Kept::default();
+        for ms in (0..=2_020).step_by(20) {
+            let video = Video {
+                timestamp_ns: ms,
+                keyframe: ms % 2_000 == 0,
+                catch_up: false,
+                data: vec![1; 16],
+                alpha: Vec::new(),
+            };
+            kept.keep(Message::Video(video), at(ms));
+            kept.keep(standby_sound(ms), at(ms));
+            let ages = kept_ages(&kept, at(ms));
+            let sound = ages.iter().filter(|m| m.0).map(|m| m.1).max().unwrap();
+            assert!(sound < STANDBY_KEEP.as_millis() as u64, "{ms}: {sound}");
+        }
+        assert!(kept.ready(at(2_020)));
+        let ages = kept_ages(&kept, at(2_020));
+        let video: Vec<u64> = ages.iter().filter(|m| !m.0).map(|m| m.1).collect();
+        assert_eq!(video, [20, 0]);
     }
 
     #[test]
