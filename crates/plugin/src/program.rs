@@ -806,7 +806,7 @@ fn track_properties(props: &mut Properties<SettingsDialog>) {
     props
         .add_bool(SEPARATE_TRACKS, "Separate audio tracks")
         .long_description(
-            "Off sends track 1, the normal OBS stream mix. Turn it on to choose tracks and get a fader for each on the other PC, where you add a Teleport RS Audio Track source per track. Each stereo track uses ~3 Mbit/s.",
+            "Off sends track 1, the normal OBS stream mix. Turn it on to choose tracks. On the other PC, Split into separate faders in the Teleport RS source then gives each its own fader. Each stereo track uses ~3 Mbit/s.",
         )
         .on_modified(|_, props, settings| {
             for key in TRACKS {
