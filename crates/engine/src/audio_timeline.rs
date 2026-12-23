@@ -51,6 +51,9 @@ pub const PLACE_AHEAD_NS: u64 = 2_000_000;
 /// Leave a placement margin before ordinary clock corrections can cross
 /// OBS's smoothing threshold on their own.
 const RESET_FROM_NS: u64 = OBS_SMOOTHING_NS - PLACE_AHEAD_NS;
+/// OBS counts samples, so rounding can leave a window one short that ends
+/// just before the sound does here. Count it when judging a dropped queue.
+const ROUNDING_NS: u64 = 100_000;
 
 /// How far OBS's mixer has got: the end of the last window it mixed, and a
 /// window's length, both in ns on OBS's clock.
@@ -74,11 +77,18 @@ pub struct AudioTimeline {
     /// Where the samples handed so far end, by OBS's sample-after-sample
     /// count (`next_audio_ts_min` in libobs).
     next: Option<u64>,
-    /// Start of a newly placed queue until the mixer first reaches it.
+    /// Start of a queue OBS began afresh, until the mixer first reaches it.
     placed: Option<u64>,
     /// How much later than that OBS plays them: a window for each window
     /// it mixed before they were there.
     late: u64,
+    /// Where the sound ended when OBS last got a packet, `late` included.
+    ends: u64,
+    /// OBS's `pending_stop`: two such windows in a row set it and only a
+    /// full one clears it, not a packet, so the next two can drop the queue.
+    stopping: bool,
+    /// How far OBS had mixed when it last got a packet.
+    mixed: u64,
 }
 
 impl AudioTimeline {
@@ -90,6 +100,13 @@ impl AudioTimeline {
         self.next.map_or(0, |next| {
             mixed.until.saturating_sub(next.saturating_add(self.late))
         })
+    }
+
+    /// Whether `short` undersized mixes without new samples made libobs
+    /// clear the queue and forget its place (`discard_if_stopped`): a packet
+    /// appended then lands where the sound ended, in the past.
+    fn dropped(&self, short: u64) -> bool {
+        short >= if self.stopping { 2 } else { 3 }
     }
 
     /// Once the accumulated shift reaches the smoothing limit, a packet
@@ -122,29 +139,33 @@ impl AudioTimeline {
         if rate == 0 || frames == 0 {
             return Some(0);
         }
+        let mixed = mixed.filter(|m| m.window > 0);
+        // Windows OBS mixed without enough audio since it last got a packet,
+        // whatever was left out in between.
+        let short = mixed.filter(|_| self.next.is_some()).map_or(0, |m| {
+            (m.until + ROUNDING_NS)
+                .saturating_sub(self.ends)
+                .div_ceil(m.window)
+        });
+        if short == 0 && mixed.is_some_and(|m| m.until > self.mixed.max(self.placed.unwrap_or(0))) {
+            self.stopping = false;
+        }
+        let dropped = self.dropped(short);
         let plays_at = match self.next {
             Some(next) if next.abs_diff(timestamp) < OBS_SMOOTHING_NS => {
-                // Windows OBS mixed past the audio it had: each moved the
-                // source on a window, with nothing played.
-                if let Some(mixed) = mixed.filter(|m| m.window > 0) {
-                    let shortfall = self.shortfall_ns(mixed);
-                    if shortfall > 0 {
-                        let windows = shortfall.div_ceil(mixed.window);
-                        // After three undersized mixes without new samples,
-                        // libobs can clear the queue (discard_if_stopped).
-                        // Wait for a fresh placement instead of appending to
-                        // a cursor that may no longer exist, even at 96 kHz.
-                        if windows >= 3 {
-                            return None;
-                        }
-                        let missed = windows * mixed.window;
-                        // discard_audio moves the cursor to the end of the
-                        // window. If even the first partial window was short,
-                        // only the time since placement was actually lost.
-                        self.late += self.placed.map_or(missed, |start| {
-                            missed.min(mixed.until.saturating_sub(start))
-                        });
+                if let Some(mixed) = mixed {
+                    // Wait for a fresh placement instead of appending to a
+                    // cursor that may no longer exist, even at 96 kHz.
+                    if dropped {
+                        return None;
                     }
+                    // Windows OBS mixed past the audio it had: each moved
+                    // the source on a window, with nothing played. In a
+                    // queue begun mid-window, only the time since was lost.
+                    let missed = self.shortfall_ns(mixed).div_ceil(mixed.window) * mixed.window;
+                    self.late += self.placed.map_or(missed, |start| {
+                        missed.min(mixed.until.saturating_sub(start))
+                    });
                     if self.placed.is_some_and(|start| mixed.until > start) {
                         self.placed = None;
                     }
@@ -168,7 +189,9 @@ impl AudioTimeline {
                     return None;
                 }
                 self.late = 0;
-                self.placed = Some(timestamp);
+                // With its place kept, OBS fills the gap with silence from
+                // there, and a short window costs all of it.
+                self.placed = (self.next.is_none() || dropped).then_some(timestamp);
                 timestamp
             }
         };
@@ -184,7 +207,11 @@ impl AudioTimeline {
         };
         let out = u64::from(frames.saturating_add_signed(step));
         // OBS's own arithmetic: `util_mul_div64(frames, 1e9, rate)`.
-        self.next = Some(plays_at + out * 1_000_000_000 / u64::from(rate));
+        let next = plays_at + out * 1_000_000_000 / u64::from(rate);
+        self.next = Some(next);
+        self.ends = next + self.late;
+        self.stopping |= short >= 2;
+        self.mixed = mixed.map_or(0, |m| m.until);
         Some(step)
     }
 }
@@ -656,6 +683,37 @@ mod tests {
                 "packet {i}"
             );
         }
+    }
+
+    #[test]
+    fn windows_missed_across_a_left_out_packet_wait_for_a_fresh_placement() {
+        const WINDOW: u64 = 20_000_000;
+        let mixed = |until| {
+            Some(Mixed {
+                until,
+                window: WINDOW,
+            })
+        };
+        let start = 1_000_000_000;
+        let mut timeline = AudioTimeline::new();
+        assert_eq!(
+            timeline.adjust(start, 960, RATE, mixed(start - WINDOW)),
+            Some(0)
+        );
+        // Two windows past the 20 ms of sound, and a packet too old to use.
+        let next = start + 20_000_000;
+        assert_eq!(
+            timeline.adjust(next, 960, RATE, mixed(next + 2 * WINDOW)),
+            None
+        );
+        // A third: OBS has dropped its place, so a packet close to it would
+        // be put there, in the past.
+        let mixed = mixed(next + 3 * WINDOW);
+        assert_eq!(timeline.adjust(next + 65_000_000, 960, RATE, mixed), None);
+        assert_eq!(
+            timeline.adjust(next + 85_000_000, 960, RATE, mixed),
+            Some(0)
+        );
     }
 
     #[test]
