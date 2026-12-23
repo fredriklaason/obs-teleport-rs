@@ -13,8 +13,7 @@
 //! video message, stall it, slow it down, follow a restarted sender to its
 //! new port, and run the sender's clock fast or slow by rewriting every
 //! sender timestamp. The stream is in Open mode there, so messages are
-//! readable. Two links can share one [`Faults`], as two paths to one
-//! sender, and either can go silent on its own ([`Link::set_silent`]).
+//! readable. A link can also go silent ([`Link::set_silent`]).
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -129,24 +128,18 @@ impl Link {
     /// Listens on a free localhost port and relays every connection to
     /// `upstream`, its downstream direction limited to `mbps`.
     pub fn start(upstream: SocketAddr, mbps: f64) -> io::Result<Link> {
-        Link::listen("127.0.0.1:0", mbps, None, upstream)
+        Link::listen(mbps, None, upstream)
     }
 
     /// The same, relaying messages with `faults` applied; the upstream
-    /// address is the one `faults` holds. Listens on `on` (an address with
-    /// port 0).
-    pub fn with_faults(faults: Arc<Faults>, mbps: f64, on: &str) -> io::Result<Link> {
+    /// address is the one `faults` holds.
+    pub fn with_faults(faults: Arc<Faults>, mbps: f64) -> io::Result<Link> {
         let upstream = *faults.upstream.lock().unwrap();
-        Link::listen(on, mbps, Some(faults), upstream)
+        Link::listen(mbps, Some(faults), upstream)
     }
 
-    fn listen(
-        on: &str,
-        mbps: f64,
-        faults: Option<Arc<Faults>>,
-        upstream: SocketAddr,
-    ) -> io::Result<Link> {
-        let listener = TcpListener::bind(on)?;
+    fn listen(mbps: f64, faults: Option<Arc<Faults>>, upstream: SocketAddr) -> io::Result<Link> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));

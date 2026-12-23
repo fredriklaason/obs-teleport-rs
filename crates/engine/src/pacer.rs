@@ -276,7 +276,6 @@ enum Startup {
     #[default]
     Normal,
     Quick,
-    Takeover,
     Retry(u64),
 }
 
@@ -285,7 +284,7 @@ impl Startup {
     fn sample_from(self) -> u64 {
         match self {
             Self::Normal => SAMPLE_FROM_NS,
-            Self::Quick | Self::Takeover => EARLY_SAMPLE_NS,
+            Self::Quick => EARLY_SAMPLE_NS,
             Self::Retry(from) => from,
         }
     }
@@ -535,20 +534,6 @@ impl Timing {
         if first_rtt_ns.is_some_and(|rtt| rtt <= 2_000_000) {
             self.startup = Startup::Quick;
         }
-    }
-
-    /// A new connection that took over from another to the same sender
-    /// when that one's path went quiet (docs/DESIGN.md §5): forget the old
-    /// one's delay, and pick the new one from `MIN_SAMPLES` frames from
-    /// `EARLY_SAMPLE_NS` in, without waiting for [`SETTLE_NS`].
-    /// The receiver kept its clock estimate of the sender across the move,
-    /// so there is little to settle, and the picture is frozen until the
-    /// delay is picked.
-    pub fn took_over(&mut self) {
-        *self = Timing {
-            startup: Startup::Takeover,
-            ..Timing::default()
-        };
     }
 
     pub fn delay(&self) -> Option<u64> {
@@ -844,7 +829,7 @@ impl Timing {
         }
         let elapsed = now.saturating_sub(self.start.unwrap_or(now));
         // Retry at most once. Keep the sender's reported hold, and leave
-        // failover and immediate playback on their short paths.
+        // immediate playback on its short path.
         if basis == Basis::Picture
             && matches!(self.startup, Startup::Normal | Startup::Quick)
             && elapsed < GIVE_UP_NS - DRAIN_NS - SAMPLE_NS
@@ -858,15 +843,8 @@ impl Timing {
             };
             return None;
         }
-        let takeover = self.startup == Startup::Takeover;
         let picked = match basis {
             Basis::Immediate => Some(0),
-            Basis::Picture if takeover && self.samples >= MIN_SAMPLES => {
-                Some(pick_delay(self.settle_late(), interval))
-            }
-            // The picture source's delay so far; it picks again on its own
-            // move, and the track follows.
-            Basis::Follow(Some(delay)) if takeover => Some(delay),
             _ if elapsed < self.startup.sample_from() + SAMPLE_NS => None,
             Basis::Picture if self.samples >= MIN_SAMPLES => {
                 Some(pick_delay(self.settle_late(), interval))
@@ -1308,46 +1286,6 @@ mod tests {
         );
         timing.reset();
         assert_eq!(timing.delay(), None);
-    }
-
-    #[test]
-    fn a_connection_that_took_over_picks_its_delay_from_its_first_frames() {
-        let mut timing = Timing::default();
-        timing.took_over();
-        let start = 10_000 * MS;
-        // The connection's first frames are late; they do not count.
-        assert_eq!(
-            timing.video(start, start - 40 * MS, Basis::Picture, T),
-            None
-        );
-        let mut now = start + T;
-        assert_eq!(timing.video(now, now - 40 * MS, Basis::Picture, T), None);
-        now = start + EARLY_SAMPLE_NS;
-        let mut picked = None;
-        for i in 0..MIN_SAMPLES {
-            // One frame held up once does not set the delay.
-            let late = if i == 3 { 30 * MS } else { 6 * MS };
-            picked = timing.video(now, now - late, Basis::Picture, T);
-            if i + 1 < MIN_SAMPLES {
-                assert_eq!(picked, None, "frame {i}");
-            }
-            now += T;
-        }
-        assert_eq!(picked, Some(pick_delay(6 * MS, T)));
-        assert!(now - start < SAMPLE_FROM_NS);
-        // The next connection settles as usual.
-        timing.reset();
-        assert_eq!(timing.video(now, now - 6 * MS, Basis::Picture, T), None);
-
-        // An audio track alone follows its picture source at once.
-        let mut track = Timing::default();
-        track.took_over();
-        assert_eq!(
-            track.audio(0, Basis::Follow(Some(25 * MS)), T),
-            Some(25 * MS)
-        );
-        track.took_over();
-        assert_eq!(track.audio(0, Basis::Follow(None), T), None);
     }
 
     #[test]
@@ -1969,18 +1907,6 @@ mod tests {
             None,
         );
         assert_eq!(timing.delay(), Some(pick_delay(6 * MS, T)));
-
-        // A connection that took over counts sound from its first frames too.
-        let mut moved = Timing::default();
-        moved.took_over();
-        stream(
-            &mut moved,
-            t0,
-            t0 + SETTLE_NS / 2,
-            |_| 6 * MS,
-            Some(28 * MS),
-        );
-        assert_eq!(moved.delay(), Some(pick_audio_delay(27 * MS, 27 * MS)));
     }
 
     #[test]

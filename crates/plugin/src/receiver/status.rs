@@ -1,6 +1,5 @@
-//! Connection status and path changes shown in the source properties.
+//! Connection status shown in the source properties.
 
-use engine::netinfo::{Link, Medium};
 use engine::pacer::Playback;
 use engine::proto::Codec;
 use engine::{AudioWanted, Stats, Status};
@@ -37,8 +36,6 @@ pub(super) fn describe(
                 codec,
                 encrypted,
                 sends_video,
-                failed_over,
-                moved_from,
                 ..
             },
         ) => {
@@ -126,12 +123,6 @@ pub(super) fn describe(
                     delay.as_deref().unwrap_or_default(),
                 ],
             );
-
-            if let Some(lost) = failed_over {
-                table.row("Route", &[&failover_text(*lost, *link)]);
-            } else if let Some(from) = moved_from {
-                table.row("Route", &[&moved_up_text(*from, *link)]);
-            }
         }
         Some(Status::PairingRequired { sender, rejected }) => {
             let hint = if *rejected {
@@ -212,36 +203,6 @@ pub(super) fn details(stats: Option<&Stats>, submitted: u64, playback: Playback)
     table.finish()
 }
 
-/// "Lost the wired path; now on Wi-Fi 866 Mbit/s.": the connection moved
-/// from a path that went quiet to another (docs/DESIGN.md §5).
-fn failover_text(lost: Link, now: Link) -> String {
-    let lost = match lost.medium {
-        Medium::Wired => "Lost the wired path",
-        Medium::Wireless => "Lost the Wi-Fi path",
-        Medium::Virtual => "Lost the virtual path",
-        Medium::Unknown => "Lost the path it was on",
-    };
-    match now.to_string() {
-        now if now.is_empty() => format!("{lost}; now on another."),
-        now => format!("{lost}; now on {now}."),
-    }
-}
-
-/// "Moved from Wi-Fi to wired 1 Gbit/s.": the connection moved to a better
-/// path while the one it was on still worked (docs/DESIGN.md §5).
-fn moved_up_text(from: Link, now: Link) -> String {
-    let from = match from.medium {
-        Medium::Wired => "Moved from another wired path",
-        Medium::Wireless => "Moved from Wi-Fi",
-        Medium::Virtual => "Moved from a virtual path",
-        Medium::Unknown => "Moved from the path it was on",
-    };
-    match now.to_string() {
-        now if now.is_empty() => format!("{from} to a better one."),
-        now => format!("{from} to {now}."),
-    }
-}
-
 fn codec_name(codec: &Codec) -> &'static str {
     match codec {
         // A sender names only stream codecs; the capability is JPEG anyway.
@@ -264,6 +225,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use engine::Version;
+    use engine::netinfo::{Link, Medium};
 
     use super::*;
 
@@ -279,8 +241,6 @@ mod tests {
             encrypted: true,
             unwanted_video: false,
             sends_video: true,
-            failed_over: None,
-            moved_from: None,
         }
     }
 
@@ -418,34 +378,6 @@ mod tests {
         .finish();
         assert!(text.contains("A &amp; &lt;B&gt;"));
         assert!(text.contains("Track 2 unavailable"));
-    }
-
-    #[test]
-    fn a_path_that_took_over_says_which_was_lost() {
-        let wifi = Link {
-            medium: Medium::Wireless,
-            mbps: Some(866),
-        };
-        let wired = Link {
-            medium: Medium::Wired,
-            mbps: Some(1000),
-        };
-        let mut status = connected(wifi, None);
-        if let Status::Connected { failed_over, .. } = &mut status {
-            *failed_over = Some(wired);
-        }
-        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
-        assert!(text.contains("Lost the wired path; now on Wi-Fi 866 Mbit/s."));
-        assert_eq!(
-            failover_text(Link::UNKNOWN, Link::UNKNOWN),
-            "Lost the path it was on; now on another."
-        );
-        let mut status = connected(wired, None);
-        if let Status::Connected { moved_from, .. } = &mut status {
-            *moved_from = Some(wifi);
-        }
-        let text = describe(Some(&status), None, None, TimingReadout::default()).finish();
-        assert!(text.contains("Moved from Wi-Fi to wired 1 Gbit/s."));
     }
 
     #[test]

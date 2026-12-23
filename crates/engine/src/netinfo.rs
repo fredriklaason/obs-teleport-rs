@@ -131,8 +131,8 @@ mod imp {
 
     fn classify(ty: u8, baud: u64, functional: Option<u32>) -> Link {
         // macOS reports a VM bridge as functionally wired. Trust the
-        // bridge type first or starting a VM can pull a working stream
-        // off Wi-Fi until the bridge disappears and failover kicks in.
+        // bridge type first, or a stream that connects while a VM runs
+        // takes the bridge over Wi-Fi and is lost when the VM stops.
         if ty == IFT_BRIDGE {
             return Link {
                 medium: Medium::Virtual,

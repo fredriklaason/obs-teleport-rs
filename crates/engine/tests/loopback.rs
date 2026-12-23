@@ -22,7 +22,7 @@ const WAIT: Duration = Duration::from_secs(10);
 /// keeps time. Side by side, the first starve the second: beside
 /// a_receiver_of_tiles_that_cannot_keep_up_drops_frames_and_stays_current,
 /// which takes three cores for a second, the receiver of
-/// a_connection_left_behind_by_a_failover_does_not_lower_the_quality dropped
+/// a_connection_left_behind_on_a_dead_path_does_not_lower_the_quality dropped
 /// frames and its sender lowered the quality for it, in a third of the runs
 /// on CI's macOS machines.
 ///
@@ -2747,70 +2747,6 @@ fn with_a_tolerance_a_late_joiner_and_a_resync_get_every_tile_then_only_what_mov
     assert!(late.shown(at(i)) == first.shown(at(i)));
 }
 
-#[test]
-fn with_a_tolerance_a_receiver_that_moves_path_shows_the_right_picture() {
-    let discovery = Arc::new(Discovery::new().unwrap());
-    let id = "tolerant-paths";
-    let sender = tolerant_sender(&discovery, id, false);
-    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
-    let sink = Arc::new(Recorder::default());
-    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
-    wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, sender.port());
-    let stop = AtomicBool::new(false);
-    let pushed = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let _stop = StopOnDrop(&stop);
-        scope.spawn(|| {
-            // The left half never changes beyond the noise; the right half
-            // steps every frame.
-            let mut i = 0u8;
-            while !stop.load(Ordering::Acquire) {
-                push_halves_noisy(
-                    &sender,
-                    50,
-                    40 + (i % 8) * 20,
-                    u32::from(i),
-                    engine::clock::now(),
-                );
-                pushed.fetch_add(1, Ordering::Relaxed);
-                i = i.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        });
-        wait_for_frame_since(&sink, engine::clock::now());
-        wired.set_silent(true);
-        let before = sink.wait_for("a snapshot", |_| true).len();
-        wait_for_frame_over_connection(&sink, 2);
-        // A few frames over the new path.
-        sink.wait_for("frames over the new path", |events| {
-            let frames = events[before..]
-                .iter()
-                .filter(|e| matches!(e, Event::Video { .. }));
-            frames.count() > 3
-        });
-        wired.set_silent(false);
-        stop.store(true, Ordering::Release);
-        let events = sink.wait_for("a snapshot", |_| true);
-        let after: Vec<_> = events[before..]
-            .iter()
-            .filter_map(|e| match e {
-                Event::Video { luma, end_luma, .. } => Some((*luma, *end_luma)),
-                _ => None,
-            })
-            .collect();
-        assert!(after.len() > 3, "{after:?}");
-        for (left, right) in after {
-            assert!(left.abs_diff(50) <= 3, "left {left}");
-            assert!(
-                (0..8).any(|k| right.abs_diff(40 + k * 20) <= 3),
-                "right {right}"
-            );
-        }
-    });
-    drop(receiver);
-}
-
 /// Asserts every frame the model read since frame `from` was shown, and
 /// returns how many tiles each coded, out of how many.
 fn coded_since(model: &TileModel, from: usize) -> Vec<(usize, usize)> {
@@ -4054,13 +3990,14 @@ fn only_plays_its_track_or_nothing_while_track_falls_back() {
     assert_eq!(Only(7).playing(0xff), None);
 }
 
-// ---- another path when the one in use goes silent ----
+// ---- when the path to the sender goes silent ----
 
 /// A TCP relay that can go silent in both directions without closing
-/// anything, as a path does when its cable is pulled: one path to a sender.
+/// anything, as a path does in an outage: one path to a sender.
 struct Path {
     addr: SocketAddr,
-    silent: Arc<AtomicBool>,
+    /// Whether the connections it takes now are silent; see `cut_off`.
+    silent: Arc<Mutex<Arc<AtomicBool>>>,
     accepted: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<TcpStream>>>,
@@ -4070,21 +4007,10 @@ struct Path {
 
 impl Path {
     fn to(upstream: SocketAddr) -> Path {
-        Path::listen("127.0.0.1:0", upstream, Duration::ZERO)
-    }
-
-    /// A path on every address whose bytes from the sender arrive `delay`
-    /// late: a slower path, as Wi-Fi is beside a cable, and a round trip
-    /// whose halves differ.
-    fn slow(upstream: SocketAddr, delay: Duration) -> Path {
-        Path::listen("[::]:0", upstream, delay)
-    }
-
-    fn listen(on: &str, upstream: SocketAddr, delay: Duration) -> Path {
-        let listener = std::net::TcpListener::bind(on).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let silent = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let accepted = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
@@ -4111,22 +4037,15 @@ impl Path {
                     let mut list = sockets.lock().unwrap();
                     list.push(client.try_clone().unwrap());
                     list.push(server.try_clone().unwrap());
-                    for (from, to, delay) in [
-                        (
-                            client.try_clone().unwrap(),
-                            server.try_clone().unwrap(),
-                            Duration::ZERO,
-                        ),
-                        (
-                            server.try_clone().unwrap(),
-                            client.try_clone().unwrap(),
-                            delay,
-                        ),
+                    for (from, to) in [
+                        (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server.try_clone().unwrap(), client.try_clone().unwrap()),
                     ] {
-                        let (silent, stop) = (silent.clone(), stop.clone());
-                        threads.lock().unwrap().push(std::thread::spawn(move || {
-                            relay(from, to, &silent, &stop, delay)
-                        }));
+                        let (silent, stop) = (silent.lock().unwrap().clone(), stop.clone());
+                        threads
+                            .lock()
+                            .unwrap()
+                            .push(std::thread::spawn(move || relay(from, to, &silent, &stop)));
                     }
                 }
             })
@@ -4143,7 +4062,16 @@ impl Path {
     }
 
     fn set_silent(&self, silent: bool) {
-        self.silent.store(silent, Ordering::Release);
+        self.silent.lock().unwrap().store(silent, Ordering::Release);
+    }
+
+    /// Nothing passes any more on the connections it carries, and nothing
+    /// closes them, as when a cable is pulled. New ones work, as they do
+    /// once another cable is in.
+    fn cut_off(&self) {
+        let mut silent = self.silent.lock().unwrap();
+        silent.store(true, Ordering::Release);
+        *silent = Arc::new(AtomicBool::new(false));
     }
 
     fn accepted(&self) -> usize {
@@ -4151,47 +4079,29 @@ impl Path {
     }
 }
 
-/// Copies `from` to `to`, each read `delay` after it was read. While the
-/// path is silent it holds what it read and reads nothing more, so what is
-/// sent backs up into the sender's socket, as it does behind a pulled
-/// cable.
-fn relay(
-    mut from: TcpStream,
-    mut to: TcpStream,
-    silent: &AtomicBool,
-    stop: &AtomicBool,
-    delay: Duration,
-) {
+/// Copies `from` to `to`. While the path is silent it holds what it read
+/// and reads nothing more, so what is sent backs up into the sender's
+/// socket, as it does behind a pulled cable.
+fn relay(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, stop: &AtomicBool) {
     let hold = || {
         while silent.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        hold();
+        match from.read(&mut buf) {
+            Ok(n) if n > 0 => {
                 hold();
-                match from.read(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
                 }
             }
-        });
-        for (read_at, bytes) in rx {
-            std::thread::sleep((read_at + delay).saturating_duration_since(Instant::now()));
-            hold();
-            if to.write_all(&bytes).is_err() {
-                break;
-            }
+            _ => break,
         }
-        let _ = to.shutdown(std::net::Shutdown::Write);
-    });
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
 }
 
 impl Drop for Path {
@@ -4348,7 +4258,7 @@ fn push_frames(sender: &Sender, stop: &AtomicBool) {
 /// sender's clock, which early in a connection can run ahead by half its
 /// first exchange's round trip: a frame from just before `since_ns` can
 /// then read as after it, and so can one shown already. So this suits a
-/// moment when no frame is on its way; for a receiver that moved, see
+/// moment when no frame is on its way; for a receiver that reconnected, see
 /// [`wait_for_frame_over_connection`].
 fn wait_for_frame_since(sink: &Recorder, since_ns: u64) -> Vec<Event> {
     sink.wait_for("a frame captured since", |e| {
@@ -4357,8 +4267,8 @@ fn wait_for_frame_since(sink: &Recorder, since_ns: u64) -> Vec<Event> {
 }
 
 /// Waits until a frame is shown after the receiver's connection number
-/// `nth` came up: video over the path it moved to, when the path before
-/// went silent and can have carried nothing since.
+/// `nth` came up, when the one before went silent and can have carried
+/// nothing since.
 fn wait_for_frame_over_connection(sink: &Recorder, nth: usize) -> Vec<Event> {
     sink.wait_for("a frame over the next connection", |events| {
         let mut connected = 0;
@@ -4373,233 +4283,40 @@ fn wait_for_frame_over_connection(sink: &Recorder, nth: usize) -> Vec<Event> {
     })
 }
 
+/// A connection that dies without closing is given up after 5 s of silence,
+/// and the receiver connects again with the last picture still up.
 #[test]
-fn a_receiver_whose_path_goes_silent_moves_to_another_within_a_second() {
+fn a_receiver_whose_connection_dies_gives_it_up_and_reconnects() {
     let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = path_sender("failover-paths", "failover", false);
-    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
+    let sender = path_sender("dead-path", "dead path", false);
+    let path = Path::to(([127, 0, 0, 1], sender.port()).into());
     let sink = Arc::new(Recorder::default());
-    // Discovery does not know the sender's other addresses yet, so the
-    // receiver connects over the remembered one, which can go silent.
-    let id = "failover-paths";
-    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
+    let receiver = path_receiver(&discovery, "dead-path", path.addr, sink.clone());
     wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, sender.port());
 
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| push_frames(&sender, &stop));
         wait_for_frame_since(&sink, engine::clock::now());
-
-        let silent_at = Instant::now();
-        wired.set_silent(true);
+        let cut_at = Instant::now();
+        path.cut_off();
         let events = wait_for_frame_over_connection(&sink, 2);
-        let frozen = silent_at.elapsed();
-        eprintln!("frames again {frozen:?} after the path went silent");
-        // Quiet for 500 ms, then a handshake on the other path. In OBS the
-        // pacer then waits 1 s more for the new connection: the plan's
-        // bound is 2 s in all.
+        let frozen = cut_at.elapsed();
+        stop.store(true, Ordering::Release);
         assert!(
-            frozen < Duration::from_millis(1000),
+            (Duration::from_millis(4500)..Duration::from_secs(8)).contains(&frozen),
             "frozen for {frozen:?}"
         );
         assert_eq!(clears(&events), 0, "blanked: {events:?}");
-        assert!(!disconnected(&events), "{events:?}");
-        let connected = connections(&events);
-        assert_eq!(connected.len(), 2, "{connected:?}");
-        let Status::Connected {
-            addr, failed_over, ..
-        } = &connected[1]
-        else {
-            unreachable!()
-        };
-        assert_ne!(*addr, wired.addr);
-        assert!(failed_over.is_some(), "{:?}", connected[1]);
-        assert_eq!(wired.accepted(), 1, "the silent path was tried again");
-
-        // The sender served the new connection at once; the old one ends
-        // once its path carries the receiver's close.
-        wired.set_silent(false);
-        let deadline = Instant::now() + WAIT;
-        while sender.receiver_count() != 1 {
-            assert!(Instant::now() < deadline, "the old connection never ended");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        stop.store(true, Ordering::Release);
+        assert_eq!(connections(&events).len(), 2, "{events:?}");
+        assert_eq!(path.accepted(), 2);
     });
     drop(receiver);
 }
 
-/// Frames in tiles across a failover: the left tile changes every tenth
-/// frame, the right one every frame, so most frames skip the left one. The
-/// connection over the new path starts from a frame of every tile, and
-/// every frame shown on either side of the move holds both tiles as pushed.
 #[test]
-fn a_receiver_of_tiles_that_fails_over_shows_every_tile_as_pushed() {
-    let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = path_sender("tiles-failover-paths", "tiles failover", false);
-    let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
-    let sink = Arc::new(Recorder::default());
-    let id = "tiles-failover-paths";
-    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
-    wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, sender.port());
-
-    let pushed = Mutex::new(Vec::<(u64, u8, u8)>::new());
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let _stop = StopOnDrop(&stop);
-        scope.spawn(|| {
-            let mut i = 0usize;
-            while !stop.load(Ordering::Acquire) {
-                let left = 60 + 40 * ((i / 10) % 4) as u8;
-                let right = 40 + 4 * (i % 50) as u8;
-                let now = engine::clock::now();
-                push_halves(&sender, left, right, now);
-                pushed.lock().unwrap().push((now, left, right));
-                i += 1;
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        });
-        wait_for_frame_since(&sink, engine::clock::now());
-        std::thread::sleep(Duration::from_millis(500));
-        wired.set_silent(true);
-        wait_for_frame_over_connection(&sink, 2);
-        // Forty frames over the new path, through several changes of the
-        // left tile (a slow machine shows fewer than that in a second).
-        sink.wait_for("frames over the new path", |events| {
-            let mut connected = 0;
-            let over_it = events.iter().filter(|event| match event {
-                Event::Status(Status::Connected { .. }) => {
-                    connected += 1;
-                    false
-                }
-                Event::Video { .. } => connected >= 2,
-                _ => false,
-            });
-            over_it.count() >= 40
-        });
-        wired.set_silent(false);
-        let deadline = Instant::now() + WAIT;
-        while sender.receiver_count() != 1 {
-            assert!(Instant::now() < deadline, "the old connection never ended");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        stop.store(true, Ordering::Release);
-    });
-    let events = sink.events.lock().unwrap().clone();
-    drop(receiver);
-    let pushed = pushed.into_inner().unwrap();
-    let (mut connected, mut after_move) = (0, 0);
-    for event in &events {
-        let (timestamp_ns, left, right) = match event {
-            Event::Status(Status::Connected { .. }) => {
-                connected += 1;
-                continue;
-            }
-            Event::Video {
-                timestamp_ns,
-                luma,
-                end_luma,
-                ..
-            } => (*timestamp_ns, *luma, *end_luma),
-            _ => continue,
-        };
-        after_move += usize::from(connected >= 2);
-        // The frame pushed nearest the time it is stamped with.
-        let &(at, want_left, want_right) = pushed
-            .iter()
-            .min_by_key(|p| p.0.abs_diff(timestamp_ns))
-            .unwrap();
-        // Frames are pushed at least 16 ms apart, and a busy machine's
-        // estimate of the sender's clock is a few milliseconds off.
-        assert!(
-            at.abs_diff(timestamp_ns) < 8 * MS,
-            "no frame pushed near {timestamp_ns}"
-        );
-        assert!(
-            left.abs_diff(want_left) <= 2 && right.abs_diff(want_right) <= 2,
-            "connection {connected}: shown ({left}, {right}), pushed ({want_left}, {want_right})"
-        );
-    }
-    assert!(after_move > 20, "{after_move} frames after the move");
-}
-
-#[test]
-fn a_receiver_that_moves_to_a_slower_path_keeps_its_estimate_of_the_senders_clock() {
-    let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = path_sender("keeps-clock-paths", "keeps clock", false);
-    let upstream = ([127, 0, 0, 1], sender.port()).into();
-    let wired = Path::to(upstream);
-    // The sender's video and pongs arrive 40 ms late over the other path,
-    // its pings at once: a first exchange there alone puts the sender's
-    // clock 20 ms off.
-    let slow = Path::slow(upstream, Duration::from_millis(40));
-    let sink = Arc::new(Recorder::default());
-    let id = "keeps-clock-paths";
-    let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
-    wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, slow.addr.port());
-
-    // Frame k is pushed at pushed[k] with a brightness that names it.
-    let code = |k: usize| (20 + (k % 50) * 4) as u8;
-    let pushed = Mutex::new(Vec::new());
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let _stop = StopOnDrop(&stop);
-        scope.spawn(|| {
-            while !stop.load(Ordering::Acquire) {
-                let mut pushed = pushed.lock().unwrap();
-                let at = engine::clock::now();
-                push_frame(&sender, code(pushed.len()), at);
-                pushed.push(at);
-                drop(pushed);
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        });
-        wait_for_frame_since(&sink, engine::clock::now());
-        // A few exchanges over the path in use first.
-        std::thread::sleep(Duration::from_millis(1500));
-        wired.set_silent(true);
-        wait_for_frame_over_connection(&sink, 2);
-        // Long enough for a fresh estimate to have slewed only part way.
-        std::thread::sleep(Duration::from_millis(500));
-        stop.store(true, Ordering::Release);
-    });
-    let events = sink.events.lock().unwrap().clone();
-    let moved = connections(&events);
-    assert_eq!(moved.len(), 2, "{moved:?}");
-    assert!(
-        matches!(&moved[1], Status::Connected { addr, .. } if addr.port() == slow.addr.port()),
-        "{moved:?}"
-    );
-    // Sender and receiver share a clock, so a frame mapped right is shown
-    // stamped with its capture time.
-    let pushed = pushed.into_inner().unwrap();
-    let after: Vec<i64> = Recorder::videos(&events)
-        .into_iter()
-        .rev()
-        .take(20)
-        .map(|(t, luma)| {
-            (0..pushed.len())
-                .filter(|&k| code(k).abs_diff(luma) <= 1)
-                .map(|k| t as i64 - pushed[k] as i64)
-                .min_by_key(|off| off.abs())
-                .expect("a frame with that brightness was pushed")
-        })
-        .collect();
-    let worst = after.iter().map(|off| off.abs()).max().unwrap();
-    assert!(
-        worst < 3_000_000,
-        "frames over the new path stamped up to {} ms off their capture: {after:?}",
-        worst as f64 / 1e6
-    );
-    drop(receiver);
-}
-
-#[test]
-fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
+fn a_receiver_with_one_path_waits_out_a_silence() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = path_sender("one-path-only", "one path", false);
     let only = Path::to(([127, 0, 0, 1], sender.port()).into());
@@ -4612,8 +4329,7 @@ fn a_receiver_with_one_path_waits_out_a_silence_as_before() {
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| push_frames(&sender, &stop));
         wait_for_frame_since(&sink, engine::clock::now());
-        // Well past the point where another path would be tried, well
-        // within the 5 s after which the connection is given up.
+        // Well within the 5 s after which the connection is given up.
         only.set_silent(true);
         std::thread::sleep(Duration::from_millis(1500));
         let back_ns = engine::clock::now();
@@ -4662,8 +4378,11 @@ fn both_ends_of_a_silent_path_stop_promptly() {
     );
 }
 
+/// One cable is often several addresses (IPv4 and IPv6). A stall in it is
+/// no reason to try the others: the connection goes on where it stopped,
+/// and a new one would lose everything sent during the stall.
 #[test]
-fn a_path_quiet_for_a_moment_is_kept() {
+fn a_stalled_connection_is_kept_when_the_sender_has_other_addresses() {
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = path_sender("quiet-paths", "quiet", false);
     let wired = Path::to(([127, 0, 0, 1], sender.port()).into());
@@ -4684,9 +4403,8 @@ fn a_path_quiet_for_a_moment_is_kept() {
         let _stop = StopOnDrop(&stop);
         scope.spawn(|| push_frames(&sender, &stop));
         wait_for_frame_since(&sink, engine::clock::now());
-        // A path that stops for less than the failover wait.
         wired.set_silent(true);
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(1500));
         let back_ns = engine::clock::now();
         wired.set_silent(false);
         let events = wait_for_frame_since(&sink, back_ns);
@@ -4699,177 +4417,8 @@ fn a_path_quiet_for_a_moment_is_kept() {
     drop(receiver);
 }
 
-/// The engine's log, kept from the first call on for a failure to quote.
-/// Tests run side by side in one process, so [`engine_log`] picks out one
-/// test's lines by the names in them.
-struct KeptLog(Mutex<Vec<String>>);
-
-impl log::Log for KeptLog {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Info
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            let line = format!("{:.3} {}", engine::clock::now() as f64 / 1e9, record.args());
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line);
-        }
-    }
-    fn flush(&self) {}
-}
-
-static KEPT_LOG: KeptLog = KeptLog(Mutex::new(Vec::new()));
-
-fn keep_engine_log() {
-    if log::set_logger(&KEPT_LOG).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
-}
-
-/// The kept lines that name any of `names`, one per line.
-fn engine_log(names: &[&str]) -> String {
-    KEPT_LOG
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|line| names.iter().any(|name| line.contains(name)))
-        .fold(String::new(), |log, line| log + "\n" + line)
-}
-
 #[test]
-fn a_receiver_on_a_worse_path_moves_to_a_better_one_without_a_gap() {
-    let _cores = steady_cores();
-    keep_engine_log();
-    let discovery = Arc::new(Discovery::new().unwrap());
-    let sender = path_sender("comes-back-paths", "comes back", false);
-    // Loopback ranks below every other link, so the sender's addresses on
-    // this machine's network rank better than the path it starts on.
-    let worse = Path::to(([127, 0, 0, 1], sender.port()).into());
-    let sink = Arc::new(Recorder::default());
-    let id = "comes-back-paths";
-    let receiver = path_receiver(&discovery, id, worse.addr, sink.clone());
-    wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, sender.port());
-    // What this machine's network counts as is not the test's to choose. A
-    // virtual machine's card can be a virtual link, which ranks with
-    // loopback (CI's macOS machines): there is then no better path, and
-    // nothing to test here.
-    let links: Vec<(SocketAddr, engine::netinfo::Link)> = discovery
-        .find(&own(id))
-        .map(|peer| peer.addresses)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|addr| (addr, engine::netinfo::link_of(addr.ip())))
-        .collect();
-    if links
-        .iter()
-        .all(|(_, link)| link.medium == engine::netinfo::Medium::Virtual)
-    {
-        eprintln!("skipped: none of this machine's links ranks above loopback: {links:?}");
-        return;
-    }
-
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let _stop = StopOnDrop(&stop);
-        scope.spawn(|| {
-            let samples = [0.25f32; 768];
-            while !stop.load(Ordering::Acquire) {
-                let now = engine::clock::now();
-                push_frame(&sender, 100, now);
-                sender.push_audio(AUDIO_TRACK, &[&samples], 768, 48_000, now);
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        });
-        // The better path is tried 10 s into the connection and streams
-        // beside it for 1 s before the move. A try that fails is made again
-        // 10 s later, as it would be in OBS, so the wait covers a second
-        // try (its handshake or standby can take a few seconds to fail):
-        // one failed try no longer fails the test, two still do.
-        let deadline = Instant::now() + Duration::from_secs(35);
-        loop {
-            let events = sink.events.lock().unwrap().clone();
-            if connections(&events).len() >= 2 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "never moved, with the sender at {links:?} and now at {:?}: {events:?}\n\
-                 the engine's log:{}",
-                discovery.find(&own(id)).map(|peer| peer.addresses),
-                engine_log(&["comes back", id])
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_millis(500));
-        // The connection over the worse path ends with the move.
-        let deadline = Instant::now() + WAIT;
-        while sender.receiver_count() != 1 {
-            assert!(Instant::now() < deadline, "the old connection never ended");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        stop.store(true, Ordering::Release);
-    });
-    let events = sink.events.lock().unwrap().clone();
-    drop(receiver);
-
-    let moved = connections(&events);
-    assert_eq!(moved.len(), 2, "{moved:?}");
-    let Status::Connected {
-        addr,
-        moved_from,
-        failed_over,
-        ..
-    } = &moved[1]
-    else {
-        unreachable!()
-    };
-    assert_ne!(*addr, worse.addr);
-    assert!(moved_from.is_some() && failed_over.is_none(), "{moved:?}");
-    assert!(!disconnected(&events), "{events:?}");
-    assert_eq!(clears(&events), 0, "blanked: {events:?}");
-
-    // Every frame and audio packet once, in order, with no gap at the move.
-    let mut at_move = None;
-    let (mut videos, mut audios) = (Vec::new(), Vec::new());
-    for event in &events {
-        match event {
-            Event::Video { timestamp_ns, .. } => videos.push(*timestamp_ns),
-            Event::Audio { timestamp_ns, .. } => audios.push(*timestamp_ns),
-            Event::Status(Status::Connected {
-                moved_from: Some(_),
-                ..
-            }) => at_move = Some((videos.len(), audios.len())),
-            _ => {}
-        }
-    }
-    let (video_at, audio_at) = at_move.unwrap();
-    for (what, stamps, at) in [("video", &videos, video_at), ("audio", &audios, audio_at)] {
-        assert!(
-            stamps.windows(2).all(|w| w[1] > w[0]),
-            "{what} out of order or repeated around {at}: {:?}",
-            &stamps[at.saturating_sub(5)..(at + 5).min(stamps.len())]
-        );
-        let widest = |stamps: &[u64]| stamps.windows(2).map(|w| w[1] - w[0]).max().unwrap();
-        let gap = widest(&stamps[at.saturating_sub(10)..(at + 10).min(stamps.len())]);
-        eprintln!(
-            "{what}: {} ms at most between stamps either side of the move, {} ms over the 2 s before",
-            gap as f64 / 1e6,
-            widest(&stamps[at.saturating_sub(130)..at.saturating_sub(10)]) as f64 / 1e6
-        );
-        assert!(
-            gap < 100_000_000,
-            "{what} skipped {} ms at the move",
-            gap as f64 / 1e6
-        );
-    }
-}
-
-#[test]
-fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
+fn a_connection_left_behind_on_a_dead_path_does_not_lower_the_quality() {
     let _cores = steady_cores();
     let discovery = Arc::new(Discovery::new().unwrap());
     let sender = path_sender("left-behind-paths", "left behind", true);
@@ -4878,7 +4427,6 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
     let id = "left-behind-paths";
     let receiver = path_receiver(&discovery, id, wired.addr, sink.clone());
     wait_connected(&sender, &[&sink]);
-    let _others = announce_other_paths(&discovery, id, sender.port());
 
     // Noise, so each frame is some 200 kB and the silent path's socket
     // buffers fill within a second. Two pictures in turn: in tiles a
@@ -4926,13 +4474,13 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(sender.quality(), 90, "lowered before the path went silent");
 
-        // The path stays silent, as a pulled cable does: the sender ends
-        // the connection over it once it has heard nothing for 5 s, or
-        // sooner on its write timeout, 2 s after the socket buffers fill
-        // (how long they take to fill is the machine's). The quality is
-        // watched for as long as it lasts.
+        // The connection stays silent, as over a pulled cable: the sender
+        // ends it once it has heard nothing for 5 s, or sooner on its write
+        // timeout, 2 s after the socket buffers fill (how long they take to
+        // fill is the machine's). The quality is watched for as long as it
+        // lasts.
         let silent_at = Instant::now();
-        wired.set_silent(true);
+        wired.cut_off();
         let mut lowest = sender.quality();
         while silent_at.elapsed() < Duration::from_secs(5) || sender.receiver_count() != 1 {
             assert!(
@@ -4947,16 +4495,16 @@ fn a_connection_left_behind_by_a_failover_does_not_lower_the_quality() {
             "the connection left behind was gone {:?} after the path went silent",
             silent_at.elapsed()
         );
-        // It moved meanwhile.
+        // It reconnected meanwhile.
         wait_for_frame_over_connection(&sink, 2);
         stop.store(true, Ordering::Release);
         lowest
     });
     drop(receiver);
-    // Neither end of the move is a busy link: not the connection left
-    // behind, whose queue backs up, nor the one moved to, where the
-    // receiver drops a frame that waited while it changed over.
-    assert_eq!(lowest, 90, "the failover lowered the quality to {lowest}");
+    // Neither connection is a busy link: not the one left behind, whose
+    // queue backs up, nor the new one, where the receiver drops a frame
+    // that waited while it connected.
+    assert_eq!(lowest, 90, "the dead path lowered the quality to {lowest}");
 }
 
 #[test]

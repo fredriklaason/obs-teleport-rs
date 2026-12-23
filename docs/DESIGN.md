@@ -193,11 +193,9 @@ connection, and every later report would read as queueing. Until a period
 counts, a report gives its own median as the floor. The dropped count
 leaves out a frame captured before the receiver was reading the
 connection: it waited while the receiver connected. A sender sends video
-from the handshake on, and a connection that takes over from a silent one
-(§5) is read only once the old session has ended, so its first frame can
-be more than 50 ms old already and is skipped for the next (§8). That is
-the change-over and not the link. The frame still counts in the
-receiver's own total of dropped frames. The receiver estimates capacity
+from the handshake on, so its first frame can be more than 50 ms old
+already and is skipped for the next (§8). That is not the link. The frame
+still counts in the receiver's own total of dropped frames. The receiver estimates capacity
 from the spacing between parts. It divides the bytes after a frame's
 first part by the time from the first arrival to the last. A sender
 pacing its writes for audio (§8) aims above that estimate so a faster
@@ -283,61 +281,21 @@ for it with a Hello capability, as `VideoPart` is.
   and the rest closed before any Hello. Best is ranked by the local
   interface the socket uses (`engine::netinfo`): wired, unknown, Wi-Fi,
   virtual (VPN, VM bridges), then link speed, then connect time. A path
-  over a better kind of link that appears mid-stream is moved to (coming
-  back, below); one that is only faster is used on the next connection.
+  that appears mid-stream is used on the next connection.
   `netinfo` reads sysfs on Linux, `GetIfEntry2` on Windows, and
   `getifaddrs` plus the `SIOCGIFFUNCTIONALTYPE` ioctl on macOS (which
   reports Wi-Fi as Ethernet otherwise). Any of it may be unknown.
   On macOS, the link-layer bridge type takes precedence over a wired
-  functional type. Otherwise a temporary VM bridge can displace Wi-Fi
-  until the VM stops and the receiver has to fail over.
-- **Failover.** A watcher thread beside each streaming connection tries
-  the sender's other addresses (discovered and remembered, the current one
-  left out) when the connection goes quiet: its reader has waited 500 ms
-  in a read with nothing arriving and a ping has gone 250 ms unanswered
-  (the sender answers pings ahead of media). A connection that carried
-  media in the last second and has had nothing for 200 ms is pinged at
-  once, so this is known by about 500 ms. Candidate connects are polled
-  non-blocking on one worker thread and each connected path runs its
-  handshake and first pong on a tracked thread that is joined on cancel or
-  drop (no detached threads); the first to answer,
-  while the connection is still quiet, takes over: the old socket is shut
-  down and the next session starts on the new connection, with no race.
-  A connection that delivers again first cancels the attempt. To the rest
-  of the receiver it is a connection that ended and one that started; the
-  last frame is held meanwhile (§7). The other addresses include the
-  sender's other addresses on the same interface (its IPv4 and IPv6
-  addresses on one network), so with a single link an outage that the
-  link recovers from can also end in a switch: whichever answers first
-  while the old connection is still quiet. With no other address, the 5 s
-  silence timeout below applies as before. The sender serves the new
-  connection at once; the old one ends once the sender has heard nothing
-  over it for 5 s, sooner if its write timeout passes with the socket
-  buffers full, or when the path carries the receiver's close. It
-  is not ended by receiver id: duplicated sources share one. Its backed-up
-  queue does not lower the JPEG quality (§8): the sender counts a queue
-  that backed up, or video dropped for a receiver, only once that
-  receiver is heard from after it (a ping or a report), and nothing
-  arrives over the path it left.
-- **Coming back.** While a connection streams over a path whose kind of
-  link ranks below wired (by the ranking above), its watcher tries the
-  sender's other addresses every 10 s, closing before any Hello those
-  whose local link is not a better kind. One that answers runs the
-  handshake and streams beside the connection in use for 1 s: a thread
-  reads it, keeping the last 300 ms of media from a frame that decodes
-  alone, and another pings it, its pongs adding to the shared estimate of
-  the sender's clock (§7). Then, at its next message, its reader stops
-  and the watcher ends the old connection as failover does. The session
-  over the better path takes the queued messages directly, in order, then
-  reads from the socket. This avoids copying the history into a second
-  buffer that could stay allocated for the rest of the session. The
-  receiver skips sound and independent JPEG frames already played.
-  It decodes earlier tiled JPEG frames and H.264/HEVC from a keyframe
-  to rebuild the reference without showing the same picture twice.
-  The picture source keeps the delay it picked. The Connection section says
-  "Moved from Wi-Fi to wired 1 Gbit/s." A path only faster on the same
-  kind of link is not moved to, so two near-equal paths cannot take
-  turns.
+  functional type. Otherwise a stream that connects while a VM runs takes
+  the VM's bridge over Wi-Fi and is lost when the VM stops.
+- **One connection.** A receiver keeps the connection it has until it ends
+  or has carried nothing for 5 s (below), then races the addresses again.
+  Up to 1.9.4 it tried the sender's other addresses after 500 ms of
+  silence, and moved off Wi-Fi mid-stream when a cable answered. One link
+  is often several addresses (IPv4 and IPv6), so a stall in it could end a
+  connection that was about to go on, and everything sent during the stall
+  was lost ([measured](PERFORMANCE.md#one-connection)). A pulled cable now
+  takes 5 s to give up instead of about 0.6 s.
 - **Blocked cable.** A candidate that times out (not refused) at a
   link-local address, over a local wired interface that has only
   link-local addresses, is a direct cable the sender's firewall drops:
@@ -359,9 +317,8 @@ for it with a Hello capability, as `VideoPart` is.
   lasted, and a sender elsewhere read with no limit, ending a silent
   receiver's connection only when its own writes backed up.
 - Ending a connection from a thread other than its reader (a stop, a
-  failover or a move to another path, a sender's write timeout) shuts
-  its socket down (`util::hang_up`). That wakes the read waiting on it on
-  Unix. On Windows it does not: the read stays until something arrives or
+  sender's write timeout) shuts its socket down (`util::hang_up`). That
+  wakes the read waiting on it on Unix. On Windows it does not: the read stays until something arrives or
   its timeout passes, and over a path that carries nothing (a pulled
   cable) nothing arrives, so a receiver waited out its read timeout there
   and a sender until keepalive gave the connection up. There the waiting
@@ -612,8 +569,7 @@ dialog lists echoing sources. Each source warns next to its monitoring control.
   codes every tile. A frame given up, a strip that fails to decode (all
   of its tiles) and a refused first part (the whole reference) leave
   tiles unknown; the next frame that skips one is not shown and asks for
-  `TileResync`. A path on standby (§5) asks for every tile before the
-  receiver moves to it, so the session over it starts from a whole frame.
+  `TileResync`.
 - Output to OBS stays planar I420/I422/I444 with colour matrix and range, so OBS
   converts on the GPU as upstream does.
 
@@ -743,11 +699,7 @@ their true colour on the receiver.
   exchange maps a packet to the same local time on both, within
   5 µs (`cargo harness --sync`). A session whose first exchange is over 1 s
   from the shared estimate means the sender's clock changed (a reboot), and
-  the estimate starts over. A connection that takes over from a quiet one
-  (§5) keeps the estimate the receiver had: with no other receiver of that
-  sender to hold it, it used to start over from the new path's first
-  exchange, and a path slower one way than the other (40 ms from the
-  sender, none back) moved every timestamp 21 ms.
+  the estimate starts over.
 - **Timestamps.** Receiver frame timestamp = sender capture timestamp + offset,
   in the local `os_gettime_ns` domain. A/V sync therefore follows the sender's
   capture clock, as upstream does, but no longer depends on the first packet.
@@ -769,7 +721,7 @@ their true colour on the receiver.
   of both streams. A single stall would otherwise set a high delay for
   the whole connection. The retry keeps the sender's reported audio
   hold and the original three-second deadline. It does not apply to
-  immediate playback or a standby taking over.
+  immediate playback.
   After at least 10 frames, take the second largest capture-to-arrival
   time plus half its distance above the
   median (half a second of a jumpy link undersamples its tail, so its
@@ -843,11 +795,7 @@ their true colour on the receiver.
   simulated three hours of loading screens every 3 minutes, a busy
   receiver every 4, a link hiccup every 37 s, a slow minute and the raw
   output taking over moves it three times (up and back for the slow
-  minute, up for the raw output). A
-  connection that took over from a quiet one (§5) picks it from 10 frames
-  from 100 ms in instead, about 0.27 s at 60 fps: its clock estimate is
-  the one the receiver already had, and the first frame or two of any
-  connection come late, which is what the 100 ms leaves out.
+  minute, up for the raw output).
   After 3 s with too few samples, use the largest observed lateness
   instead. With no samples the picture target is zero.
   The pacer takes ownership of decoded buffers and returns reusable storage.
@@ -1012,8 +960,7 @@ their true colour on the receiver.
   sender restarting its output is back within moments. With buffered
   playback, OBS keeps showing the held frame while the next connection
   settles. This normally takes 600 ms on JPEG with a precise clock,
-  1 s otherwise, or about a quarter of a second after a failover at
-  60 fps. A startup burst can extend the wait (§7).
+  1 s otherwise. A startup burst can extend the wait (§7).
 
 ## 8. Backpressure
 
@@ -1069,15 +1016,14 @@ their true colour on the receiver.
   fallen by more than that same margin, the queue is draining. This
   only holds off a rise, as does a single high reading. A reported drop
   still counts as busy. Reports exclude frames that waited for the
-  receiver to connect (§4). Counting them cost a step of quality at
-  one failover in some twenty on loopback.
+  receiver to connect (§4).
   The sender also treats a local video drop or more than one frame
   interval of video backed up for 50 ms as busy. These checks cover
   receivers too old to report. Both require a message from the receiver
   after the problem began. A queue that drains before then no longer
   counts. Local drops remain pending for up to 2 s. After 2 s without
-  a reply the local queue stops counting too, so a connection left
-  behind after failover (§5) cannot keep lowering quality. Evidence from
+  a reply the local queue stops counting too, so a connection its
+  receiver has given up on cannot keep lowering quality. Evidence from
   reports expires after 1 s, including the first of a pair. The sender
   considers each report for a cut only once, even during the one-second
   wait between cuts.

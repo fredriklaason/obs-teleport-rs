@@ -1,33 +1,35 @@
 {
-  "seed": 42,
-  "case": 9928,
+  "seed": 1003,
+  "case": 128655,
   "rate": 44100,
-  "ppm": -41,
-  "phase_ns": 11675993,
-  "render_hz": 60,
+  "ppm": -288,
+  "phase_ns": 10067315,
+  "render_hz": 120,
   "events": [
     [
-      1520,
+      4110,
       {
-        "immediate": true
+        "fps": 144
       }
     ],
     [
-      1893,
+      4796,
       {
-        "packet": 480
+        "packet": 256
       }
     ],
     [
-      2563,
+      4996,
+      {
+        "buffer": 64
+      }
+    ],
+    [
+      5096,
       "reconnect"
     ],
     [
-      2713,
-      "takeover"
-    ],
-    [
-      2723,
+      6106,
       {
         "packet": 1024
       }

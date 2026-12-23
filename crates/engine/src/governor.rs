@@ -32,8 +32,8 @@ const BACKLOG_NS: u64 = 50_000_000;
 /// An active queue this deep at high quality can reach the sender's
 /// 500 ms limit before another step is due.
 const DEEP_QUEUE_NS: u64 = 25_000_000;
-/// A live receiver pings every 500 ms. A connection left behind after
-/// failover can back up and drop video without ever sending another ping.
+/// A live receiver pings every 500 ms. A connection its receiver has given
+/// up on can back up and drop video without ever sending another ping.
 const HEARD_AFTER_NS: u64 = 2_000_000_000;
 
 /// Ordered by severity so the busiest video receiver wins. Full only

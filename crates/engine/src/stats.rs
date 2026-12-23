@@ -230,13 +230,10 @@ impl Recorder {
     /// placed).
     ///
     /// One captured before this connection's media was read waited while
-    /// the receiver connected. A sender sends video from the handshake on,
-    /// and a connection that takes over from a silent one (docs/DESIGN.md
-    /// §5) is read only once the old session has ended, tens of
-    /// milliseconds later: its first frame can be late already, and is
-    /// dropped for the next. That is the change-over and not the link, so
-    /// the frame counts as dropped but in no report: a sender that lowers
-    /// its quality when frames are dropped would lower it at such a move.
+    /// the receiver connected: a sender sends video from the handshake on.
+    /// That is not the link, so the frame counts as dropped but in no
+    /// report: a sender that lowers its quality when frames are dropped
+    /// would lower it on every connect.
     pub(crate) fn dropped_behind(&mut self, now: u64, capture: Option<u64>) {
         self.dropped += 1;
         let waited = capture

@@ -1,5 +1,6 @@
 //! Bursts of related faults, without waiting for recovery between actions.
 //! The live clock keeps the encoder, audio capture and network active.
+use crate::link::Link;
 use crate::live::{Live, Picture};
 use engine::media::PixelFormat;
 use harness::Rng;
@@ -12,7 +13,6 @@ pub const NAMES: &[&str] = &[
     "overloaded-streamer",
     "overloaded-gaming-pc",
     "double-reconnect",
-    "failover-under-load",
     "scene-switch-storm",
     "device-recovery",
     "track-desync",
@@ -20,7 +20,6 @@ pub const NAMES: &[&str] = &[
     "shutdown-storm",
     "overnight-stream",
     "display-change",
-    "path-flapping",
     "asymmetric",
     "idle-to-motion",
     "multi-receiver",
@@ -33,6 +32,11 @@ pub const NAMES: &[&str] = &[
 
 fn tick(live: &mut Live, ms: u64) {
     live.tick(Instant::now() + Duration::from_millis(ms))
+}
+
+/// The one link a burst runs over.
+fn path(live: &Live) -> &Link {
+    live.link().expect("chaos link")
 }
 
 pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, String> {
@@ -52,8 +56,7 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
                         | "sleep-wake"
                         | "device-recovery"
                         | "audio-buffer-staircase"
-                ) && (live.paths().len() > 1
-                    || !matches!(*n, "failover-under-load" | "path-flapping"))
+                )
             })
             .collect();
         rng.pick(&options)
@@ -106,9 +109,7 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
             }
         }
         "bad-wifi" | "asymmetric" => {
-            for path in live.paths() {
-                path.set_upstream_silent(true)
-            }
+            path(live).set_upstream_silent(true);
             if name == "asymmetric" {
                 tick(live, 1600)
             } else {
@@ -117,7 +118,7 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
                     link.stall(ms(rng.pick(&[5, 10, 20, 30, 50, 100])));
                     tick(live, 125);
                     if i == 12 {
-                        live.revive_paths()
+                        path(live).set_silent(false)
                     }
                 }
             }
@@ -139,25 +140,6 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
                 tick(live, 120)
             }
         }
-        "failover-under-load" | "path-flapping" => {
-            if live.paths().len() < 2 {
-                return Err("profile requires a discovered standby path".into());
-            }
-            for _ in 0..if name == "path-flapping" { 3 } else { 1 } {
-                link.set_rate_share(0.65);
-                live.audio_delay = ms(85);
-                let port = live.silence_path_in_use().ok_or("no path to interrupt")?;
-                live.sink.watch(live.now_ns());
-                tick(live, 1700);
-                if live.sink.watched().is_none()
-                    || live.path_in_use().is_none_or(|p| p.port() == port)
-                {
-                    return Err("standby did not deliver fresh media during the outage".into());
-                }
-                live.revive_paths();
-                tick(live, 500);
-            }
-        }
         "sleep-wake" => {
             live.stop_sender();
             live.pause_video = true;
@@ -172,9 +154,7 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
             live.restart_sender()?;
         }
         "router-restart" => {
-            for path in live.paths() {
-                path.set_silent(true)
-            }
+            path(live).set_silent(true);
             tick(live, 1400);
             live.restart_sender()?;
             tick(live, 200);
@@ -266,7 +246,7 @@ pub fn burst(live: &mut Live, name: &str, rng: &mut Rng) -> Result<String, Strin
     live.jitter_ns = 0;
     live.set_picture(own)?;
     live.set_video_fps(live.scenario.fps.into());
-    live.revive_paths();
+    path(live).set_silent(false);
     link.set_rate_share(1.);
     Ok(name.into())
 }

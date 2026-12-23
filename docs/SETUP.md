@@ -320,7 +320,8 @@ If both PCs support 2.5 GbE, you can connect them directly without
 a 2.5 GbE switch. Keep each PC's normal internet connection, plug the
 cable in and pick the stream as usual. The receiver tries all available
 connections at once. It prefers wired connections over Wi-Fi, then
-faster links. Check the **Network** row to see which link it uses.
+faster links. A cable plugged in while a stream is running is used the
+next time it connects. Check the **Network** row to see which link it uses.
 
 ### Choosing a bitrate
 

@@ -373,14 +373,6 @@ relays whole protocol messages so it can break them. Faults:
 | `pixel-format` | NV12, I420 and BGRA with alpha (JPEG only: the FFmpeg encoder takes NV12) |
 | `timestamp-restart` | Video timestamps jump back 10 to 30 s (never below 1 s: early in a run, less), or forward to the clock again |
 | `timestamp-jitter` | Video timestamps move by up to ±2 ms for 3 s |
-| `path-dies` | The path the receiver is on passes nothing either way for 2 to 6 s, closing nothing, while a second path to the sender works |
-
-For `path-dies` the sender is reachable over two links that share the
-faults above: the receiver remembers the first and finds the second by
-mDNS (announced under a made-up id on loopback). If discovery does not
-find it within 5 s the run goes without this fault. Fresh audio and video
-must arrive within 1 s while the path is still dead. The detail says
-when the sender let the old connection go.
 
 For the whole run the sender's clock runs 100 ppm fast or slow (picked by
 the seed): the link rewrites every sender-clock time it relays (video,
@@ -389,9 +381,7 @@ receiver sees a drifting sender with no hook in the engine.
 
 Recovery requires a new video frame and three consecutive audio packets
 captured after the fault ends and delivered within 150 ms of capture.
-The limit is 3 s plus the 2 s keyframe interval for H.264/HEVC. The
-`path-dies` fault measures the first fresh pair on the standby path
-within one second of the outage. When a run restores the original
+The limit is 3 s plus the 2 s keyframe interval for H.264/HEVC. When a run restores the original
 format or clock, that transition gets its own timed recovery check
 before the last ten seconds of continuous playback.
 The `audio-buffer` fault also checks both streams during the last second

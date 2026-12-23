@@ -61,7 +61,6 @@ enum Action {
     MixerLag(u16),
     Immediate(bool),
     Reconnect,
-    Takeover,
     VideoPause(u16),
     Fps(u16),
 }
@@ -81,7 +80,7 @@ fn generate(r: &mut Rng, seed: u64, case: u64) -> Trace {
     let mut at = 1500;
     for _ in 0..15 {
         let d = r.pick(&[5, 21, 50, 85, 100, 150, 230, 500, 1100]);
-        let action = match r.next_u64() % 14 {
+        let action = match r.next_u64() % 13 {
             0 | 1 => Buffer(r.pick(&[0, 21, 42, 64, 85, 128, 149, 213])),
             2 | 3 => Stall(d),
             4 => Silence(d),
@@ -91,8 +90,7 @@ fn generate(r: &mut Rng, seed: u64, case: u64) -> Trace {
             8 => MixerLag(r.pick(&[0, 21, 42, 85, 128])),
             9 => Immediate(r.next_u64().is_multiple_of(2)),
             10 => Reconnect,
-            11 => Takeover,
-            12 => VideoPause(d),
+            11 => VideoPause(d),
             _ => Fps(r.pick(&[30, 60, 120, 144])),
         };
         trace.events.push((at, action));
@@ -369,10 +367,10 @@ impl Trace {
                     break;
                 }
                 events.next();
-                if matches!(a, Immediate(_) | Reconnect | Takeover) {
+                if matches!(a, Immediate(_) | Reconnect) {
                     progress = Progress::default();
                 }
-                if matches!(a, Reconnect | Takeover) {
+                if matches!(a, Reconnect) {
                     mix.interrupted();
                     waiting_for_track = None;
                 }
@@ -392,10 +390,6 @@ impl Trace {
                         picture.reset();
                         track.reset();
                         playout.reset_connection()
-                    }
-                    Takeover => {
-                        picture.took_over();
-                        track.took_over()
                     }
                     VideoPause(ms) => {
                         progress.waiting = None;
@@ -562,7 +556,7 @@ fn decode(bytes: &[u8]) -> Trace {
     for record in bytes[len..].as_chunks::<5>().0.iter().take(64) {
         let value = u16::from_le_bytes([record[1], record[2]]);
         at += u32::from(u16::from_le_bytes([record[3], record[4]]) % 2001);
-        let action = match record[0] % 12 {
+        let action = match record[0] % 11 {
             0 => Buffer(value % 251),
             1 => Stall(value % 1501),
             2 => Silence(value % 1501),
@@ -572,8 +566,7 @@ fn decode(bytes: &[u8]) -> Trace {
             6 => MixerLag(value % 151),
             7 => Immediate(value & 1 != 0),
             8 => Reconnect,
-            9 => Takeover,
-            10 => VideoPause(value % 1501),
+            9 => VideoPause(value % 1501),
             _ => Fps(24 + value % 217),
         };
         events.push((at, action));
@@ -849,7 +842,7 @@ mod tests {
         let mut trace = generate(&mut Rng::new(7), 7, 0);
         trace.events = vec![(5, Action::Packet(0))];
         assert!(trace.validate().is_err());
-        trace.events = vec![(10, Action::Takeover), (5, Action::Duplicate)];
+        trace.events = vec![(10, Action::Reconnect), (5, Action::Duplicate)];
         assert!(trace.validate().is_err());
         trace.events.clear();
         trace.rate = 0;
