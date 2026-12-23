@@ -5,10 +5,11 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
-## Unreleased
+## 1.9.4 (2026-12-23)
 
 - Fixed a short stall in the stream sometimes making OBS delay all its audio
   until OBS was restarted.
+- Update the receiving PC for this fix. The sending PC can stay on 1.9.3.
 
 ## 1.9.3 (2026-12-23)
 
