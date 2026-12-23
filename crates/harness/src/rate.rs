@@ -123,7 +123,7 @@ fn run_one(
     link_mbps: f64,
     adaptive: bool,
 ) -> Result<RateRun, String> {
-    let mut live = Live::start(scenario, discovery, Some(link_mbps), true, adaptive)?;
+    let mut live = Live::start(scenario, discovery, Some(link_mbps), adaptive)?;
     let link = live.faults.clone().expect("rate runs over a link");
     live.wait_connected(Duration::from_secs(10))?;
     // Frames before this were part of connecting.

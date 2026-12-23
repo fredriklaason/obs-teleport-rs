@@ -117,16 +117,14 @@ burst can end the run before the next line is written.
 | `display-change`, `alt-tab`, `scene-switch-storm` | Change frame rate, size, range and pixel format. Also jump timestamps on alt-tab or recreate the receiver on scene changes. |
 | `codec-switch` | Restart through H.264, HEVC and JPEG. Requires both video encoders and fresh output at each stage. |
 | `bad-wifi`, `asymmetric` | Interrupt receiver-to-sender traffic. Bad Wi-Fi also cycles bandwidth and delivery stalls. |
-| `failover-under-load`, `path-flapping` | Require live media on a discovered standby while the active path is silent. The second profile repeats this three times. Missing discovery fails these named runs. |
-| `router-restart`, `double-reconnect`, `shutdown-storm` | Silence all paths and restart the sender, or repeatedly cut a message and recreate both endpoints. |
+| `router-restart`, `double-reconnect`, `shutdown-storm` | Silence the link and restart the sender, or repeatedly cut a message and recreate both endpoints. |
 | `sleep-wake` | Stop the sender for 6.5 s, expect exactly one clear after the five-second hold and recover on a new port. |
 | `idle-to-motion` | Hold the scene still for 30 minutes, checking delivery with a changing stamp, then resume motion. |
 | `overnight-stream` | Alternate random bursts with up to seven checked ten-second windows for eight hours. |
 
 `--overlap` picks short sequences, with ten seconds of checked playback
 between bursts. It and the overnight run omit the dedicated codec,
-idle, device, sleep and long buffering tests. They skip standby-only
-sequences where discovery is unavailable. Use `--chaos <duration>` to
+idle, device, sleep and long buffering tests. Use `--chaos <duration>` to
 set the overlap run length or override either long profile. Durations
 include warm-up and final observation. A burst already underway finishes
 before shutdown. The other named profiles have a fixed sequence.
@@ -179,34 +177,6 @@ over the live bad-Wi-Fi sequence. It saves kernel counters in
 `harness-report/netem/netem.txt` and fails if no drops were observed.
 The host's network configuration stays untouched.
 
-## macOS bridge removal
-
-On a Mac with Wi-Fi and local discovery available, start a temporary
-VM or container that creates a bridge. With it running, check the
-interface classifications and run the multi-receiver burst with
-discovery enabled.
-
-```sh
-cargo test -p engine --lib print_this_machines_links -- --ignored --nocapture
-cargo harness --overlap --chaos 31s --seed 7 --check --out harness-report/bridge
-```
-
-Check that the bridge is virtual and the Wi-Fi interface is wireless.
-Stop the temporary VM about 20 seconds into the stream, during the
-ten-second recovery window. Confirm the event log shows `multi-receiver`
-and the summary shows continuous audio and video. The sender restart
-in this burst normally accounts for a second connection. Losing an
-unused VM bridge should cause no further reconnect. The fixed
-`--scenario multi-receiver` run uses loopback only and serves as a control.
-
-To exercise an interface appearing mid-stream, run the following and
-bring the VM up at 29 seconds, then stop it at 55 seconds. A healthy
-Wi-Fi stream should stay on Wi-Fi throughout the bridge change.
-
-```sh
-cargo harness --overlap --chaos 90s --seed 13 --check --out harness-report/bridge-change
-```
-
 ## Two-machine checks
 
 The profiles model the effects of scene, game, recording and hardware
@@ -223,7 +193,7 @@ machines to exercise drivers, the frontend and the actual network.
    and CPU fallback when hardware is unavailable.
 3. Unplug and reattach a USB camera and microphone, change the audio
    device rate, sleep and wake each host, then switch between Ethernet
-   and Wi-Fi with and without a standby. Check that the selected sender
+   and Wi-Fi. Check that the selected sender
    returns, the held frame clears only after expiry and audio catches up.
 4. Switch scene collections with properties open, duplicate and delete
    sources, rename a sender and restart OBS. Check saved settings, routes,

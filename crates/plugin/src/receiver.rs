@@ -736,8 +736,6 @@ impl FrameSink for Sink {
             codec,
             first_rtt_ns,
             sends_video,
-            failed_over,
-            moved_from,
             ..
         } = status
         {
@@ -745,18 +743,12 @@ impl FrameSink for Sink {
             if !sends_video {
                 lock(&self.published).1 = None;
             }
-            if failed_over.is_some() {
-                lock(&self.timing).took_over();
-            } else if moved_from.is_none() {
-                if *sends_video && *codec == engine::proto::Codec::Jpeg {
-                    lock(&self.timing).reset_jpeg(*first_rtt_ns);
-                } else {
-                    lock(&self.timing).reset();
-                }
-                lock(&self.timeline).playout.reset_connection();
+            if *sends_video && *codec == engine::proto::Codec::Jpeg {
+                lock(&self.timing).reset_jpeg(*first_rtt_ns);
+            } else {
+                lock(&self.timing).reset();
             }
-            // A move to a better path goes on with the same stream from
-            // where the path before stopped: the delay picked stays.
+            lock(&self.timeline).playout.reset_connection();
         }
         *lock(&self.connected) = match status {
             Status::Connected { addr, .. } => Some(*addr),

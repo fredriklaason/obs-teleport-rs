@@ -5,6 +5,14 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## Unreleased
+
+- Fixed a short network stall sometimes restarting the stream and losing the
+  picture and sound from the stall.
+- A receiver now stays on one connection. If its cable is pulled it switches
+  after 5 s instead of about 1 s, and it no longer moves from Wi-Fi to a cable
+  mid-stream.
+
 ## 1.9.4 (2026-12-23)
 
 - Fixed a short stall in the stream sometimes making OBS delay all its audio

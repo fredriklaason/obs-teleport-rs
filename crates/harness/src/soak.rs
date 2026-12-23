@@ -328,7 +328,7 @@ fn stream(
         std::fs::File::create(&csv_path).map_err(|e| format!("{}: {e}", csv_path.display()))?;
     writeln!(csv, "{CSV_HEADER}").map_err(|e| e.to_string())?;
 
-    let mut live = Live::start(scenario, discovery, link_mbps, false, false)?;
+    let mut live = Live::start(scenario, discovery, link_mbps, false)?;
     if let Some(faults) = &live.faults {
         faults.set_drift_ppm(DRIFT_PPM);
         report.drift_ppm = Some(DRIFT_PPM);

@@ -153,6 +153,21 @@ It left one silent block with no packet loss. The
 [OBS log](SETUP.md#troubleshooting) now reports a short audio queue
 separately from gaps in incoming packet timestamps.
 
+### One connection
+
+After 1.9.4 a receiver no longer tries the sender's other addresses while
+it is connected. Measured on 2026-12-23 with 1.9.4 on loopback: one link
+with two addresses, as a cable with IPv4 and IPv6 is, carried 60 fps JPEG
+and sound and passed nothing for 0.4 to 2.5 s, four times per length.
+
+| Stalls of 0.7 s or longer | Connection replaced | Sound lost |
+|---|---:|---:|
+| Other address known (1.9.4) | 2 of 20 | 0.83 s and 1.53 s |
+| No other address (as now) | 0 of 20 | none |
+
+Shorter stalls lost nothing either way. The failover measurements below
+are of code that has since been removed.
+
 ### Returning to a better network path
 
 After a move back to a better connection, 1.9.0 kept a copy of the

@@ -282,7 +282,7 @@ pub(crate) fn poll_connect(sockets: &[&socket2::Socket], timeout: Duration, read
 
 /// Polls non-blocking TCP listeners for incoming connections up to `timeout`.
 /// Returns early as soon as any listener is readable, avoiding fixed sleep
-/// latency on connect/failover while staying idle when nothing connects.
+/// latency on connect while staying idle when nothing connects.
 pub(crate) fn poll_accept(listeners: &[std::net::TcpListener], timeout: Duration) {
     if listeners.is_empty() {
         std::thread::sleep(timeout);

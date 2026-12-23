@@ -15,8 +15,8 @@ use engine::media::encode::{EncodeConfig, VideoEncoder};
 use engine::media::{FrameRef, PixelFormat};
 use engine::proto::{Codec, ColorInfo, Transfer, VideoInfo};
 use engine::{
-    Announcer, AudioFrame, Discovery, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig,
-    Status, Target,
+    AudioFrame, Discovery, FrameSink, Receiver, ReceiverConfig, Sender, SenderConfig, Status,
+    Target,
 };
 
 use crate::audio::{self, Received};
@@ -545,10 +545,6 @@ pub struct Live {
     // then the sender.
     receiver: Option<Receiver>,
     link: Option<Link>,
-    /// In `--chaos`, a second path to the sender through the same faults,
-    /// announced under [`Live::paths_id`] with `link` as the remembered
-    /// address, so the receiver knows both.
-    other_path: Option<(Link, Announcer)>,
     sender: Option<Sender>,
     pub picture: Picture,
     patterns: Vec<(Picture, Pattern)>,
@@ -584,13 +580,12 @@ pub struct Live {
 
 impl Live {
     /// Starts a sender and a receiver for `scenario`, through a link at
-    /// `link_mbps` if given (always with `chaos`), with [`Live::faults`]
+    /// `link_mbps` if given, with [`Live::faults`]
     /// whenever there is a link.
     pub fn start(
         scenario: &Scenario,
         discovery: &Arc<Discovery>,
         link_mbps: Option<f64>,
-        chaos: bool,
         adaptive_quality: bool,
     ) -> Result<Live, String> {
         let t0 = engine::clock::now();
@@ -601,7 +596,6 @@ impl Live {
             faults: None,
             receiver: None,
             link: None,
-            other_path: None,
             sender: None,
             picture: Picture {
                 format: scenario.format,
@@ -632,16 +626,10 @@ impl Live {
         };
         live.start_sender()?;
         let upstream = ([127, 0, 0, 1], live.sender_port()).into();
-        if chaos || link_mbps.is_some() {
+        if let Some(mbps) = link_mbps {
             let faults = Faults::new(upstream);
-            let mbps = link_mbps.unwrap_or(CHAOS_LINK_MBPS);
-            live.link = Some(
-                Link::with_faults(faults.clone(), mbps, "127.0.0.1:0")
-                    .map_err(|e| format!("link: {e}"))?,
-            );
-            if chaos {
-                live.other_path = live.announce_other_path(&faults, mbps)?;
-            }
+            live.link =
+                Some(Link::with_faults(faults.clone(), mbps).map_err(|e| format!("link: {e}"))?);
             live.faults = Some(faults);
         }
         live.start_receiver()?;
@@ -662,7 +650,7 @@ impl Live {
         let s = &self.scenario;
         let sender = Sender::listen(
             SenderConfig {
-                id: self.paths_id(),
+                id: format!("harness-{}-{}", s.name, std::process::id()),
                 name: format!("harness {}", s.name),
                 port: 0,
                 bind: None,
@@ -681,83 +669,9 @@ impl Live {
         Ok(())
     }
 
-    /// The id the second path is announced under.
-    fn paths_id(&self) -> String {
-        format!(
-            "harness-{}-paths-{}",
-            self.scenario.name,
-            std::process::id()
-        )
-    }
-
-    /// A second link through `faults`, on every address, announced under
-    /// [`Live::paths_id`]. `None`, and chaos goes without the path faults,
-    /// where discovery does not find it.
-    fn announce_other_path(
-        &self,
-        faults: &Arc<Faults>,
-        mbps: f64,
-    ) -> Result<Option<(Link, Announcer)>, String> {
-        let link =
-            Link::with_faults(faults.clone(), mbps, "[::]:0").map_err(|e| format!("link: {e}"))?;
-        let id = self.paths_id();
-        let announce = engine::proto::announce::Announce {
-            id: id.clone(),
-            name: id.clone(),
-            protocol: engine::proto::PROTOCOL_VERSION,
-            auth: engine::proto::announce::Auth::Open,
-            codecs: vec![self.scenario.encoder.map_or(Codec::Jpeg, |e| e.codec().0)],
-            has_audio: true,
-            has_video: true,
-            version: env!("CARGO_PKG_VERSION").into(),
-        };
-        let announcer = self
-            .discovery
-            .announce(&announce, link.port(), None)
-            .map_err(|e| format!("announce: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self
-            .discovery
-            .find(&id)
-            .is_none_or(|p| p.addresses.is_empty())
-        {
-            if Instant::now() > deadline {
-                eprintln!("harness: discovery did not find the second path; no path faults");
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(Some((link, announcer)))
-    }
-
-    /// The links the receiver can reach the sender over: the one it starts
-    /// on, and in `--chaos` a second.
-    pub fn paths(&self) -> Vec<&Link> {
-        self.link
-            .iter()
-            .chain(self.other_path.as_ref().map(|(link, _)| link))
-            .collect()
-    }
-
-    /// The path the receiver is connected over, if it is.
-    pub fn path_in_use(&self) -> Option<&Link> {
-        let addr = self.sink.connected_to()?;
-        self.paths().into_iter().find(|l| l.port() == addr.port())
-    }
-
-    /// Silences the path the receiver is connected over, both ways, and
-    /// returns its port; `None` if it is not connected over one.
-    pub fn silence_path_in_use(&self) -> Option<u16> {
-        let path = self.path_in_use()?;
-        path.set_silent(true);
-        Some(path.port())
-    }
-
-    /// Lets every path carry again.
-    pub fn revive_paths(&self) {
-        for path in self.paths() {
-            path.set_silent(false);
-        }
+    /// The link the receiver reaches the sender over, if there is one.
+    pub fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
     }
 
     /// How many receivers the sender serves.
@@ -767,18 +681,11 @@ impl Live {
 
     fn start_receiver(&mut self) -> Result<(), String> {
         let port = self.link.as_ref().map_or(self.sender_port(), Link::port);
-        let target = match &self.other_path {
-            Some(_) => Target::Discovered {
-                id: self.paths_id(),
-                remembered: Some(([127, 0, 0, 1], port).into()),
-            },
-            None => Target::Manual(format!("127.0.0.1:{port}")),
-        };
         let receiver = Receiver::start(
             ReceiverConfig {
                 id: "harness-receiver".into(),
                 name: "harness receiver".into(),
-                target,
+                target: Target::Manual(format!("127.0.0.1:{port}")),
                 bind: None,
                 pairing: None,
                 video: true,

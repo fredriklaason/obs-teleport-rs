@@ -127,8 +127,6 @@ mod tests {
             encrypted: true,
             unwanted_video: false,
             sends_video: true,
-            failed_over: None,
-            moved_from: None,
         }
     }
 
