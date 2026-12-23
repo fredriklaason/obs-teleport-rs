@@ -383,16 +383,23 @@ As built in P6: "Teleport RS (Any Source)" is a non-async video filter
 (declaring audio would keep OBS from adding it to sources without audio,
 scenes included; it still gets its parent's audio through `filter_audio`) that
 passes video through and renders its parent in an `obs_view` at the parent's
-size, only while a receiver is connected. It sends JPEG; an encoder on a view
-is left for later. The Tools dialog sends each ticked extra canvas as its own
-stream ("<name> (<canvas>)", automatic port) with the program's codec and
-security settings, re-applied on `canvas_create`/`canvas_remove`. Every
+size, only while a receiver is connected. It takes the view's frames through
+a private raw output (`obs::TapOutput`): OBS renders raw frames for a mix only
+while an output or encoder uses it, so `video_output_connect` alone never gets
+one. As with the program, OBS refuses new video settings meanwhile. It sends
+JPEG; an encoder on a view is left for later. The Tools dialog sends each
+ticked extra canvas as its own stream ("<name> (<canvas>)", automatic port)
+with the program's codec and security settings, re-applied on `canvas_create`/`canvas_remove`. Every
 program and canvas sender taps track 1, or with Separate audio tracks on
 the ticked mixes (tracks 1–6), with
 `obs_add_raw_audio_callback`; `StreamInfo` lists them up front and each
 receiver plays one (its choice, else the lowest sent). The taps run while
 any receiver is connected and the video output only while one takes
 video, so audio-only receivers need no video capture.
+
+A filter's stream with a blank Stream Name is called "<source> (<computer>)"
+and follows the source's renames. It starts once OBS has put the filter on its
+source, just after creating it, so it never starts under another name first.
 
 **Setting up both PCs.** The Tools dialog also adds a stream to the scene
 being edited (`plugin::add_stream`), at once rather than on OK. It reuses a

@@ -9,6 +9,7 @@
 //!   picture with the sender's clock off, for about seven minutes.
 //!   Use `--chaos 20s` for repeated source updates, destruction and
 //!   (on macOS) camera and multitrack checks. See docs/RELIABILITY.md.
+//!   `--any-source` runs only the Any Source filter's picture check (macOS).
 //! - `package [--target <triple>]`: build a release package for users in
 //!   `dist/` (see `package.rs`).
 //!
@@ -19,6 +20,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+#[cfg(target_os = "macos")]
+mod any_source;
 mod chaos;
 mod obslog;
 mod package;
@@ -47,6 +50,7 @@ const SOURCE_TYPES: &[(&CStr, &str)] = &[
 
 /// Output types the plugin must register: (id, display name).
 const OUTPUT_TYPES: &[(&CStr, &str)] = &[
+    (c"obs-teleport-rs-tap-output", "Teleport RS (source)"),
     (c"obs-teleport-rs-output", "Teleport RS"),
     (c"obs-teleport-rs-encoded-output", "Teleport RS (encoded)"),
 ];
@@ -429,7 +433,7 @@ fn smoke(bundle: &Path, libobs: Option<PathBuf>, drift: bool) -> Result<(), Stri
             child.arg(flag).arg(value);
         }
     }
-    for flag in ["--multitrack", "--camera-chaos"] {
+    for flag in ["--multitrack", "--camera-chaos", "--any-source"] {
         if args.iter().any(|a| a == flag) {
             child.arg(flag);
         }
@@ -1009,6 +1013,8 @@ unsafe fn run_smoke(
         unsafe {
             let settings = (api.data_create)();
             (api.data_set_int)(settings, c"port".as_ptr(), i64::from(port));
+            // On no source, so it has none to be named after.
+            (api.data_set_string)(settings, c"identifier".as_ptr(), c"smoke sender".as_ptr());
             // Paired, so the smoke covers the encrypted path end to end.
             (api.data_set_string)(settings, c"security".as_ptr(), c"paired".as_ptr());
             let sender = (api.create_private)(
@@ -4951,6 +4957,11 @@ unsafe fn run_smoke(
             (|| -> Result<String, String> {
                 let mut lines = vec![];
                 #[cfg(target_os = "macos")]
+                if options.any_source {
+                    shrink_canvas(libobs, reset_video)?;
+                    return any_source::exercise(&api, &lib);
+                }
+                #[cfg(target_os = "macos")]
                 if options.camera || options.multitrack {
                     lines.push(h264_through_videotoolbox(
                         &api,
@@ -5132,6 +5143,19 @@ unsafe fn run_smoke(
                             #[cfg(not(target_os = "macos"))]
                             {
                                 Ok(String::from("  echo: macOS only"))
+                            }
+                        }))
+                        .chain(std::iter::once_with(|| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                shrink_canvas(libobs, reset_video)?;
+                                any_source::exercise(&api, &lib)
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Ok(String::from(
+                                    "  Teleport RS (Any Source) on a scene: macOS only",
+                                ))
                             }
                         }))
                         .chain(std::iter::once_with(|| {

@@ -860,7 +860,7 @@ impl SettingsSource for SettingsDialog {
                 true
             });
         props.add_group(sender::STREAM_GROUP, "Stream", |props| {
-            sender::name_properties(props);
+            sender::name_properties(props, "this computer's name");
             encoding::properties(props);
             track_properties(props);
             sender::status_properties(props, self, |_| receivers_text(), Some(echo_text));

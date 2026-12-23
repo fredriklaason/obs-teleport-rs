@@ -70,6 +70,13 @@ pub trait Filter: Send + Sync + Sized + 'static {
 
     /// One audio packet of the parent, in OBS's mixer format (kinds with audio).
     fn audio(&self, _audio: &AudioFrame<'_>) {}
+
+    /// The filter was put on `parent`, which outlives its time there:
+    /// `detached` comes first.
+    fn attached(&self, _parent: SourceRef) {}
+
+    /// The filter was taken off its parent, or the parent is being destroyed.
+    fn detached(&self) {}
 }
 
 /// Registers `F` as a filter of `kind`. Call once per kind from
@@ -92,6 +99,8 @@ fn register<F: Filter, const KIND: u8>(id: &'static CStr, name: &'static CStr) {
     if kind.has_audio() {
         info.filter_audio = Some(filter_audio::<F>);
     }
+    info.filter_add = Some(filter_add::<F>);
+    info.filter_remove = Some(filter_remove::<F>);
     register_source(&info);
 }
 
@@ -157,6 +166,24 @@ unsafe extern "C" fn filter_audio<F: Filter>(
     })
 }
 
+unsafe extern "C" fn filter_add<F: Filter>(data: *mut c_void, parent: *mut sys::obs_source_t) {
+    guard("filter add", (), || {
+        // SAFETY: `data` is the live instance from `create`.
+        if let Some(instance) = unsafe { instance::<F>(data) } {
+            instance.attached(SourceRef::from_raw(parent));
+        }
+    });
+}
+
+unsafe extern "C" fn filter_remove<F: Filter>(data: *mut c_void, _parent: *mut sys::obs_source_t) {
+    guard("filter remove", (), || {
+        // SAFETY: `data` is the live instance from `create`.
+        if let Some(instance) = unsafe { instance::<F>(data) } {
+            instance.detached();
+        }
+    });
+}
+
 /// A filter that passes its parent's video through unchanged and sends it
 /// some other way, through an [`View`](crate::View) of the parent: works on
 /// sync sources (scenes, Game Capture), which never call `filter_video`.
@@ -179,7 +206,11 @@ pub trait ViewFilter: Send + Sync + Sized + 'static {
     /// One audio packet of the parent, in OBS's mixer format.
     fn audio(&self, _audio: &AudioFrame<'_>) {}
 
-    /// The filter was taken off its parent.
+    /// The filter was put on `parent`, which outlives its time there:
+    /// `detached` comes first.
+    fn attached(&self, _parent: SourceRef) {}
+
+    /// The filter was taken off its parent, or the parent is being destroyed.
     fn detached(&self) {}
 
     /// The filter itself, as passed to `create`.
@@ -203,6 +234,7 @@ pub fn register_view_filter<F: ViewFilter>(id: &'static CStr, name: &'static CSt
     info.video_render = Some(view_render::<F>);
     info.video_tick = Some(view_tick::<F>);
     info.filter_audio = Some(view_audio::<F>);
+    info.filter_add = Some(view_add::<F>);
     info.filter_remove = Some(view_remove::<F>);
     register_source(&info);
 }
@@ -281,6 +313,15 @@ unsafe extern "C" fn view_audio<F: ViewFilter>(
         instance.audio(&view);
         audio
     })
+}
+
+unsafe extern "C" fn view_add<F: ViewFilter>(data: *mut c_void, parent: *mut sys::obs_source_t) {
+    guard("view filter add", (), || {
+        // SAFETY: `data` is the live instance from `create`.
+        if let Some(instance) = unsafe { instance::<F>(data) } {
+            instance.attached(SourceRef::from_raw(parent));
+        }
+    });
 }
 
 unsafe extern "C" fn view_remove<F: ViewFilter>(

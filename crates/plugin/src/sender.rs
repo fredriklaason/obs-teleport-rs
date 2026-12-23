@@ -48,18 +48,19 @@ pub fn stream_properties<S: 'static>(
     status: fn(&S) -> String,
 ) {
     props.add_group(STREAM_GROUP, "Stream", |props| {
-        name_properties(props);
+        name_properties(props, "the source's name and this computer's");
         status_properties(props, source, status, None);
     });
 }
 
-/// The stream's name and, while Security is Paired, its code.
-pub fn name_properties<S: 'static>(props: &mut Properties<S>) {
+/// The stream's name (`default` when blank) and, while Security is Paired,
+/// its code.
+pub fn name_properties<S: 'static>(props: &mut Properties<S>, default: &str) {
     props
         .add_text(IDENTIFIER, "Stream Name", TextKind::Default)
-        .long_description(
-            "Choose a name you'll recognize on the other PC, like Gaming PC or Webcam. Leave blank to use this computer's name.",
-        );
+        .long_description(&format!(
+            "Choose a name you'll recognize on the other PC, like Gaming PC or Webcam. Leave blank to use {default}."
+        ));
     props
         .add_text(PAIRING_CODE, "Pairing Code", TextKind::Password)
         .long_description(
@@ -253,6 +254,15 @@ pub fn sender_config(
             Tolerance::EXACT
         },
     })
+}
+
+/// The name a filter's sender goes by when Stream Name is blank: "sync
+/// (Fredrik's MacBook Pro)", so it is not taken for the program.
+fn filter_name(source: &str) -> String {
+    match source.trim() {
+        "" => default_name(),
+        source => format!("{source} ({})", default_name()),
+    }
 }
 
 /// The name a sender goes by when Stream Name is blank: the name people know
@@ -546,8 +556,25 @@ fn start_failure(error: &std::io::Error, port: u16) -> String {
 struct Wanted {
     /// From the filter's settings; `None` if they cannot start one.
     config: Option<SenderConfig>,
+    /// Stream Name is filled in. If not, the stream is named after `parent`.
+    named: bool,
+    /// The name of the source the filter is on, once it is on one.
+    parent: Option<String>,
     /// The filter's eye icon is on.
     shown: bool,
+}
+
+impl Wanted {
+    /// The sender to run now. A filter that takes its source's name waits
+    /// until OBS has put it on one, right after creating it: it would
+    /// otherwise start under another name and restart at once.
+    fn desired(&self) -> Option<SenderConfig> {
+        let mut config = self.config.clone().filter(|_| self.shown)?;
+        if !self.named {
+            config.name = filter_name(self.parent.as_deref()?);
+        }
+        Some(config)
+    }
 }
 
 type OnReceivers = Arc<dyn Fn(engine::Receivers) + Send + Sync>;
@@ -558,6 +585,8 @@ type OnReceivers = Arc<dyn Fn(engine::Receivers) + Send + Sync>;
 pub struct FilterSender {
     // Dropped first: queues no swap once the lifecycle is closing.
     _shown: Option<SourceSignal>,
+    /// The parent's `rename`, while the filter is on it.
+    renamed: Mutex<Option<SourceSignal>>,
     // Then: finishes queued swaps, so the last sender drops on the thread
     // that destroys the filter.
     lifecycle: Arc<Lifecycle>,
@@ -579,6 +608,8 @@ impl FilterSender {
         // created; loading a hidden one then emits `enable`.
         let wanted = Arc::new(Mutex::new(Wanted {
             config: None,
+            named: false,
+            parent: None,
             shown: true,
         }));
         let on_receivers: OnReceivers = Arc::new(on_receivers);
@@ -596,6 +627,7 @@ impl FilterSender {
         };
         FilterSender {
             _shown: shown,
+            renamed: Mutex::new(None),
             lifecycle,
             slot,
             wanted,
@@ -603,16 +635,49 @@ impl FilterSender {
         }
     }
 
-    /// Runs the sender `config` describes while the filter is shown. An
-    /// edit swaps it once the edits settle.
-    pub fn set(&self, config: Option<SenderConfig>, edited: bool) {
-        lock(&self.wanted).config = config;
+    /// Runs the JPEG sender `settings` describe while the filter is shown.
+    /// An edit swaps it once the edits settle.
+    pub fn set(&self, settings: DataRef<'_>, has_video: bool, audio_tracks: u8, edited: bool) {
+        let config = sender_config(settings, Codec::Jpeg, has_video, audio_tracks);
+        let named = !settings.string(IDENTIFIER).trim().is_empty();
+        {
+            let mut wanted = lock(&self.wanted);
+            wanted.config = config;
+            wanted.named = named;
+        }
         let swap = swap(&self.slot, &self.wanted, &self.on_receivers);
         if edited {
             self.lifecycle.run_latest(swap);
         } else {
             self.lifecycle.run(swap);
         }
+    }
+
+    /// The filter is on `parent` now: follows its name until `detached`.
+    pub fn attached(&self, parent: SourceRef) {
+        let follow = {
+            let (slot, wanted, on_receivers) = (
+                self.slot.clone(),
+                self.wanted.clone(),
+                self.on_receivers.clone(),
+            );
+            let lifecycle = Arc::downgrade(&self.lifecycle);
+            move || {
+                lock(&wanted).parent = Some(parent.name());
+                if let Some(lifecycle) = lifecycle.upgrade() {
+                    lifecycle.run(swap(&slot, &wanted, &on_receivers));
+                }
+            }
+        };
+        follow();
+        let signal = SourceSignal::connect(parent, c"rename", move |_| follow());
+        *lock(&self.renamed) = signal;
+    }
+
+    /// The filter leaves its parent, whose signals go with it.
+    pub fn detached(&self) {
+        let renamed = lock(&self.renamed).take();
+        drop(renamed);
     }
 
     pub fn slot(&self) -> &Arc<Slot> {
@@ -638,10 +703,7 @@ fn swap(
 ) -> impl FnOnce() + Send + 'static {
     let (slot, wanted, on_receivers) = (slot.clone(), wanted.clone(), on_receivers.clone());
     move || {
-        let desired = {
-            let wanted = lock(&wanted);
-            wanted.config.clone().filter(|_| wanted.shown)
-        };
+        let desired = lock(&wanted).desired();
         slot.set(desired, move |n| on_receivers(n));
     }
 }
@@ -778,13 +840,12 @@ impl SenderFilter {
     /// lifecycle thread: video filters get `update` on the graphics thread.
     /// An edit swaps it once the edits settle.
     fn apply(&self, settings: DataRef<'_>, edited: bool) {
-        let config = sender_config(
+        self.sender.set(
             settings,
-            Codec::Jpeg,
             self.kind.has_video(),
             u8::from(self.kind.has_audio()),
+            edited,
         );
-        self.sender.set(config, edited);
     }
 }
 
@@ -831,6 +892,14 @@ impl Filter for SenderFilter {
         self.sender
             .slot()
             .with(|sender| push_audio(sender, 0, audio));
+    }
+
+    fn attached(&self, parent: SourceRef) {
+        self.sender.attached(parent);
+    }
+
+    fn detached(&self) {
+        self.sender.detached();
     }
 }
 

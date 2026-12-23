@@ -4,12 +4,14 @@
 
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use obs_sys as sys;
 
-use crate::frame::{ColorParams, VideoDesc, VideoFormat, VideoFrame};
-use crate::{SourceRef, cstring, guard};
+use crate::frame::{ColorParams, VideoFormat, VideoFrame};
+use crate::output::{OutputHandle, OutputRef, RawOutput};
+use crate::{DataRef, SourceRef, cstring, guard};
 
 /// A `video_t`: OBS's main video, a canvas's or a view's mix. Valid while its
 /// owner (OBS, a [`CanvasHandle`] or an added [`View`]) is.
@@ -231,11 +233,56 @@ impl Drop for CanvasHandle {
 
 type VideoCallback = Box<dyn Fn(&VideoFrame<'_>) + Send + Sync>;
 
+/// Callbacks of taps being created, by their output's name: OBS creates the
+/// output, which then takes its callback from here.
+static NEW_TAPS: Mutex<Vec<(String, VideoCallback)>> = Mutex::new(Vec::new());
+
+/// The output behind a [`RawVideoTap`]. Register it with
+/// [`register_output`](crate::register_output). A mix renders raw frames only
+/// while an output or encoder takes them: `video_output_connect` alone
+/// connects a callback that is never called.
+pub struct TapOutput {
+    output: OutputRef,
+    callback: Option<VideoCallback>,
+}
+
+impl RawOutput for TapOutput {
+    const ID: &'static CStr = c"obs-teleport-rs-tap-output";
+    const NAME: &'static CStr = c"Teleport RS (source)";
+    const AUDIO: bool = false;
+
+    fn create(_settings: DataRef<'_>, output: OutputRef) -> Self {
+        let name = output.name();
+        let mut taps = NEW_TAPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let callback = taps
+            .iter()
+            .position(|(tap, _)| *tap == name)
+            .map(|at| taps.swap_remove(at).1);
+        TapOutput { output, callback }
+    }
+
+    fn start(&self) -> bool {
+        self.callback.is_some()
+            && self.output.can_begin_data_capture()
+            && self.output.begin_data_capture()
+    }
+
+    fn stop(&self, _ts: u64) {
+        self.output.end_data_capture();
+    }
+
+    fn raw_video(&self, frame: &VideoFrame<'_>) {
+        if let Some(callback) = &self.callback {
+            callback(frame);
+        }
+    }
+}
+
 /// Raw frames of a [`VideoRef`] while alive, optionally converted to a
 /// format. Callbacks run on that video's output thread and must not block.
+/// OBS refuses to change its video settings meanwhile.
 pub struct RawVideoTap {
-    video: VideoRef,
-    state: Box<(VideoCallback, VideoDesc)>,
+    output: OutputHandle,
 }
 
 impl RawVideoTap {
@@ -245,60 +292,30 @@ impl RawVideoTap {
         format: Option<VideoFormat>,
         callback: impl Fn(&VideoFrame<'_>) + Send + Sync + 'static,
     ) -> Option<Self> {
-        // SAFETY: the video is valid; its info lives as long.
-        let info = unsafe { sys::video_output_get_info(video.as_ptr()).as_ref() }?;
-        let format = format.unwrap_or(VideoFormat::from_raw(info.format)?);
-        let desc = VideoDesc {
-            format,
-            width: info.width,
-            height: info.height,
-            color: ColorParams::for_format(info.colorspace, info.range, format)?,
-        };
-        let conversion = sys::video_scale_info {
-            format: format.to_raw(),
-            width: info.width,
-            height: info.height,
-            range: info.range,
-            colorspace: info.colorspace,
-        };
-        let state: Box<(VideoCallback, VideoDesc)> = Box::new((Box::new(callback), desc));
-        let param = (&*state as *const (VideoCallback, VideoDesc))
-            .cast_mut()
-            .cast();
-        // SAFETY: the param points into the box, which outlives the
-        // connection (`Drop` disconnects); OBS copies `conversion`.
-        let connected = unsafe {
-            sys::video_output_connect(video.as_ptr(), &conversion, Some(raw_video), param)
-        };
-        connected.then_some(RawVideoTap { video, state })
-    }
-
-    fn param(&self) -> *mut c_void {
-        (&*self.state as *const (VideoCallback, VideoDesc))
-            .cast_mut()
-            .cast()
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("tap {}", COUNT.fetch_add(1, Ordering::Relaxed));
+        let taps = || NEW_TAPS.lock().unwrap_or_else(PoisonError::into_inner);
+        taps().push((name.clone(), Box::new(callback)));
+        let output = OutputHandle::create(TapOutput::ID, &cstring(&name));
+        // Still there if OBS created no output.
+        taps().retain(|(tap, _)| *tap != name);
+        let tap = RawVideoTap { output: output? };
+        let output = tap.output.output();
+        output.set_video(video);
+        let format = format.or_else(|| output.native_video_format())?;
+        (output.set_video_conversion(format) && tap.output.start()).then_some(tap)
     }
 }
 
 impl Drop for RawVideoTap {
     fn drop(&mut self) {
-        // SAFETY: disconnects the callback added in `new`; video-io holds its
-        // input lock while calling back, so none runs once this returns.
-        unsafe { sys::video_output_disconnect(self.video.as_ptr(), Some(raw_video), self.param()) };
-    }
-}
-
-unsafe extern "C" fn raw_video(param: *mut c_void, frame: *mut sys::video_data) {
-    guard("raw video", (), || {
-        // SAFETY: `param` is the live box from `RawVideoTap::new`.
-        let Some((callback, desc)) =
-            (unsafe { param.cast::<(VideoCallback, VideoDesc)>().as_ref() })
-        else {
-            return;
-        };
-        // SAFETY: `frame` is NULL or valid for the call, laid out as `desc`.
-        if let Some(view) = unsafe { VideoFrame::from_video_data(frame, desc) } {
-            callback(&view);
+        // Disconnected on a thread of the output's own, which must be done
+        // with the video before its owner frees it. Destroying the output
+        // waits for that too, but not if someone listing OBS's outputs holds
+        // a reference just now.
+        self.output.stop();
+        while self.output.active() {
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
-    });
+    }
 }

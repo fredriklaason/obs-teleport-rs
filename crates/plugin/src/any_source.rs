@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engine::media::OwnedFrame;
-use engine::proto::Codec;
 use obs::{
     AudioFrame, DataRef, Properties, RawVideoTap, SourceHandle, SourceRef, VideoFormat, View,
     ViewFilter,
@@ -53,8 +52,7 @@ impl AnySourceFilter {
     fn apply(&self, settings: DataRef<'_>, edited: bool) {
         self.transparency
             .store(settings.bool(TRANSPARENCY), Ordering::Release);
-        let config = sender::sender_config(settings, Codec::Jpeg, true, 1);
-        self.sender.set(config, edited);
+        self.sender.set(settings, true, 1, edited);
     }
 
     /// Stops rendering and returns our parent reference, which the caller
@@ -141,6 +139,13 @@ impl AnySourceFilter {
                 sender.with(|s| sender::push_video(s, frame));
             }
         });
+        if showing.tap.is_none() {
+            obs::log!(
+                obs::Level::Warning,
+                "'{}' cannot be captured, so it is not sent",
+                parent.name()
+            );
+        }
         released
     }
 }
@@ -203,7 +208,12 @@ impl ViewFilter for AnySourceFilter {
         self.sender.slot().with(|s| sender::push_audio(s, 0, audio));
     }
 
+    fn attached(&self, parent: SourceRef) {
+        self.sender.attached(parent);
+    }
+
     fn detached(&self) {
+        self.sender.detached();
         // While the view shows the parent we hold a reference to it, so this
         // runs from a user's filter removal or after `hide` let go, never
         // from inside the view's render.
