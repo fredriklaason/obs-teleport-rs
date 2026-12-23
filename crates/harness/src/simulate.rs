@@ -132,6 +132,10 @@ impl Progress {
     }
 }
 
+// Room and cushion the scheduler adds when it moves the sound later. OBS
+// can leave that much silence, but settled playback needs it once at most.
+const LEAD_STEP: u64 = 5 * MS;
+
 // Independent model of OBS's sample queue. A missed window advances the
 // mixer cursor but consumes no samples. Counts suffice, even for long traces.
 #[derive(Default)]
@@ -140,6 +144,13 @@ struct Mixer {
     cursor: Option<u64>,
     next: Option<u64>,
     queued: u64,
+    // Silent stretches of the queue, as sample offsets from its front.
+    gaps: Vec<(u64, u64)>,
+    // Gaps of at most `LEAD_STEP` played in settled playback.
+    steps: u32,
+    // OBS's `last_audio_input_buf_size` and `pending_stop`.
+    short_at: u64,
+    stopping: bool,
     // First mix due after startup or an input discontinuity, then the
     // end of the last audible window. Settled playback permits no gaps.
     expected_from: Option<u64>,
@@ -203,10 +214,29 @@ impl Mixer {
                 // OBS truncates the first window's starting sample.
                 let need = 1024 - at.saturating_sub(start) * rate / 1_000_000_000;
                 self.cursor = Some(self.end);
-                if self.queued >= need {
+                if self.queued < need {
+                    self.discard_if_stopped();
+                } else {
                     self.queued -= need;
-                    self.expected_from = self.expected_from.map(|from| from.max(self.end));
-                    continue;
+                    self.short_at = 0;
+                    self.stopping = false;
+                    let short = LEAD_STEP * rate / 1_000_000_000;
+                    let mut silent = false;
+                    for &(from, to) in self.gaps.iter().filter(|gap| gap.0 < need) {
+                        silent |= to - from > short;
+                        if start >= check_from && to <= need {
+                            self.steps += 1;
+                            silent |= self.steps > 1;
+                        }
+                    }
+                    self.gaps.retain_mut(|gap| {
+                        *gap = (gap.0.saturating_sub(need), gap.1.saturating_sub(need));
+                        gap.1 > 0
+                    });
+                    if !silent {
+                        self.expected_from = self.expected_from.map(|from| from.max(self.end));
+                        continue;
+                    }
                 }
             }
             if start >= check_from {
@@ -222,21 +252,57 @@ impl Mixer {
         Ok(())
     }
 
+    // Too little queued for a window, and nothing new in three of them:
+    // OBS drops the rest and places the next packet afresh.
+    fn discard_if_stopped(&mut self) {
+        if self.queued == 0 {
+        } else if self.short_at != self.queued {
+            self.short_at = self.queued;
+        } else if !self.stopping {
+            self.stopping = true;
+        } else {
+            self.queued = 0;
+            self.gaps.clear();
+            self.short_at = 0;
+            self.stopping = false;
+            self.cursor = None;
+        }
+    }
+
+    // OBS writes the packet at its timestamp (`source_output_audio_place`):
+    // what is queued before that still plays, a gap in between is silent and
+    // anything queued after it goes.
+    fn place(&mut self, stamp: u64, rate: u64) {
+        let Some(cursor) = self.cursor.filter(|&cursor| cursor <= stamp) else {
+            self.queued = 0;
+            self.gaps.clear();
+            self.cursor = Some(stamp);
+            return;
+        };
+        let at = (stamp - cursor) * rate / 1_000_000_000;
+        self.gaps.retain_mut(|gap| {
+            gap.1 = gap.1.min(at);
+            gap.0 < gap.1
+        });
+        if at > self.queued {
+            self.gaps.push((self.queued, at));
+        }
+        self.queued = at;
+    }
+
     // Where the first sample actually plays, including any queued audio.
     fn output(&mut self, stamp: u64, frames: u64, rate: u64) -> Result<u64, String> {
-        let label = match self.next {
-            Some(n) if n.abs_diff(stamp) < 70 * MS => n,
-            _ => {
-                if stamp < self.end {
-                    return Err("OBS would add buffering".into());
-                }
-                self.queued = 0;
-                self.cursor = Some(stamp);
-                stamp
+        let near = self.next.filter(|n| n.abs_diff(stamp) < 70 * MS);
+        let label = near.unwrap_or(stamp);
+        if near.is_none() || self.cursor.is_none() {
+            if label < self.end {
+                return Err("OBS would add buffering".into());
             }
-        };
+            self.place(label, rate);
+        }
         let first = self.cursor.expect("packet placed") + self.queued * 1_000_000_000 / rate;
         self.queued += frames;
+        self.short_at = 0;
         self.next = Some(label + frames * 1_000_000_000 / rate);
         Ok(first)
     }
@@ -613,6 +679,111 @@ mod tests {
             mix.advance(1900 * MS, 48000, 10_000 * MS).unwrap_err(),
             "sustained mixer silence with audio input"
         );
+    }
+
+    #[test]
+    fn a_packet_placed_past_the_queue_keeps_it_and_leaves_only_the_gap_silent() {
+        // 480 ms queued from 0, then a packet at 600 ms: 120 ms of silence.
+        let queue = || {
+            let mut mix = Mixer::default();
+            mix.output(0, 480 * 48, 48000).unwrap();
+            mix.output(600 * MS, 480 * 48, 48000).unwrap();
+            mix
+        };
+        // 22 windows of 21.3 ms play before the gap, and it fails there.
+        queue().advance(469 * MS, 48000, 0).unwrap();
+        assert_eq!(
+            queue().advance(491 * MS, 48000, 0).unwrap_err(),
+            "silent mixer window"
+        );
+        // Sound again from 618.7 ms, the first whole window after it, to 1080.
+        queue().advance(1067 * MS, 48000, 618 * MS).unwrap();
+        assert!(queue().advance(1100 * MS, 48000, 618 * MS).is_err());
+    }
+
+    #[test]
+    fn one_lead_step_is_allowed_but_not_a_second_or_a_longer_one() {
+        // 480 ms packets, each placed `gap` ms after the one before ends.
+        let play = |gap: u64, packets: u64| {
+            let mut mix = Mixer::default();
+            for i in 0..packets {
+                mix.output(i * (480 + gap) * MS, 480 * 48, 48000).unwrap();
+                mix.next = None;
+            }
+            mix.advance((packets * 480 - 22) * MS, 48000, 0)
+        };
+        assert_eq!(play(4, 2), Ok(()));
+        assert!(play(4, 3).is_err());
+        assert!(play(6, 2).is_err());
+    }
+
+    #[test]
+    fn a_packet_placed_inside_the_queue_replaces_only_what_follows() {
+        let mut mix = Mixer::default();
+        mix.output(0, 480 * 48, 48000).unwrap();
+        mix.output(200 * MS, 100 * 48, 48000).unwrap();
+        assert_eq!(mix.queued, 300 * 48);
+        mix.advance(298 * MS, 48000, 0).unwrap();
+        assert!(mix.advance(330 * MS, 48000, 0).is_err());
+    }
+
+    #[test]
+    fn leftover_sound_is_dropped_after_three_short_windows() {
+        let left = |windows: u64| {
+            let mut mix = Mixer::default();
+            mix.output(0, 1500, 48000).unwrap();
+            mix.advance((1 + windows) * 1024 * 1_000_000 / 48, 48000, u64::MAX)
+                .unwrap();
+            (mix.queued, mix.cursor.is_some())
+        };
+        assert_eq!(left(2), (476, true));
+        assert_eq!(left(3), (0, false));
+    }
+
+    #[test]
+    fn sound_queued_before_a_pause_still_plays() {
+        // Reduced from --simulate 1000000 --seed 51273644044, case 860718.
+        // OBS mixes 128 ms behind, so 200 ms is queued when the sound pauses.
+        use Action::*;
+        Trace {
+            seed: 51_273_644_044,
+            case: 860_718,
+            rate: 44_100,
+            ppm: -130,
+            phase_ns: 21_018_621,
+            render_hz: 60,
+            events: vec![
+                (1500, Stall(500)),
+                (1833, Immediate(true)),
+                (1893, Buffer(42)),
+                (2513, Packet(2048)),
+                (3683, Buffer(0)),
+                (4183, MixerLag(128)),
+                (4233, Packet(1024)),
+                (5733, Silence(85)),
+            ],
+        }
+        .play()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_stall_that_makes_obs_drop_the_queue_adds_no_buffering() {
+        // Reduced from --simulate 1000000 --seed 1003, case 2762. OBS mixes
+        // two windows without the stream, a packet too late to use is left
+        // out, and it mixes a third.
+        use Action::*;
+        Trace {
+            seed: 1003,
+            case: 2762,
+            rate: 48_000,
+            ppm: 180,
+            phase_ns: 19_468_403,
+            render_hz: 60,
+            events: vec![(1500, Stall(85)), (1520, Buffer(42))],
+        }
+        .play()
+        .unwrap();
     }
 
     #[test]
