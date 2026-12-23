@@ -212,6 +212,7 @@ fn load() -> bool {
         any_source::ID,
         c"Teleport RS (Any Source)",
     );
+    obs::register_output::<obs::TapOutput>();
     obs::register_output::<program::RawCanvasOutput>();
     obs::register_encoded_output::<program::EncodedCanvasOutput>();
     obs::register_settings_source::<program::SettingsDialog>();

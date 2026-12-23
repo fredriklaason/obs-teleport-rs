@@ -12,6 +12,8 @@ pub(super) struct Options {
     duration: Duration,
     pub camera: bool,
     pub multitrack: bool,
+    /// Only the Any Source filter's picture check.
+    pub any_source: bool,
 }
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self, String> {
@@ -31,6 +33,7 @@ impl Options {
                 }
                 "--camera-chaos" => o.camera = true,
                 "--multitrack" => o.multitrack = true,
+                "--any-source" => o.any_source = true,
                 "--chaos" => {
                     let s = value()?;
                     let (n, factor) = if let Some(n) = s.strip_suffix('m') {
@@ -56,13 +59,17 @@ impl Options {
         if o.enabled() && args.iter().any(|a| a == "--drift") {
             return Err("run --drift separately".into());
         }
-        if (o.camera || o.multitrack) && !cfg!(target_os = "macos") {
+        if (o.camera || o.multitrack || o.any_source) && !cfg!(target_os = "macos") {
             return Err("camera and mixer smoke require macOS graphics".into());
         }
         Ok(o)
     }
     pub fn enabled(&self) -> bool {
-        self.cycles > 0 || !self.duration.is_zero() || self.camera || self.multitrack
+        self.cycles > 0
+            || !self.duration.is_zero()
+            || self.camera
+            || self.multitrack
+            || self.any_source
     }
     pub fn timeout(&self) -> Duration {
         self.duration + Duration::from_secs(120 + self.cycles as u64 * 2)

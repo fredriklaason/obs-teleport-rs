@@ -83,7 +83,7 @@ under **Show Advanced**.
 
 | Setting | Meaning |
 |---|---|
-| Stream Name | The name shown on the receiving PC. Leave it blank to use the computer name. |
+| Stream Name | The name shown on the receiving PC. Leave it blank to use the computer name, or for a filter the source's name and the computer name, like "Webcam (Gaming PC)". |
 | Codec (whole output only) | Use JPEG for low delay on Ethernet. Try HEVC or H.264 through an OBS hardware encoder to save bandwidth on Wi-Fi. |
 | JPEG Quality or Bitrate | JPEG defaults to quality 90. For HEVC and H.264, set a target bitrate in Mbit/s. |
 | Separate audio tracks (whole output only) | Off sends track 1, the normal stream mix. Turn it on to choose which tracks to send, for [separate faders](#separate-audio-on-the-streaming-pc) on the other PC. |

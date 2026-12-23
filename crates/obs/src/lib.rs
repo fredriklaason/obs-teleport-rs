@@ -57,7 +57,7 @@ pub use source::{
     register_input, register_settings_source,
 };
 pub use sources::{SourceInfo, input_sources, queue_ui_task};
-pub use view::{CanvasHandle, CanvasInfo, RawVideoTap, VideoRef, View, extra_canvases};
+pub use view::{CanvasHandle, CanvasInfo, RawVideoTap, TapOutput, VideoRef, View, extra_canvases};
 
 #[doc(hidden)]
 pub use obs_sys as sys;
