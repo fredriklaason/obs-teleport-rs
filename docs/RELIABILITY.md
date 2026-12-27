@@ -5,6 +5,20 @@ for real streams and the OBS smoke child for plugin behaviour. Keep each
 report in its own directory. A live seed reproduces the choices given the
 same available routes and encoders. Scheduling and timeout races can vary.
 
+## GitHub Actions
+
+Relevant pull requests run the OBS smoke test and a short timing fuzz test.
+For longer checks, open **Actions → reliability → Run workflow** and choose
+a suite. Neither suite runs on a schedule.
+
+* `standard` (default, about an hour) runs OBS, timing fuzzing, virtual
+  streams, three 15-minute chaos runs, recovery profiles and Linux packet loss.
+* `long` (about 5½ hours) runs only the idle-to-motion test and a five-hour
+  stream with intermittent failures.
+
+For a steady stream with latency and memory checks, run the separate
+[soak workflow](HARNESS.md) on demand.
+
 ## Virtual time
 
 ```sh
@@ -64,7 +78,7 @@ record selects an action, its argument and the time since the last action.
 Up to 64 events share one stream and can land together. The fuzzer keeps
 inputs that reach new coverage in `harness-report/fuzz/corpus/` for the
 next local run. The reliability workflow runs 20,000 inputs on relevant
-pull requests and 500,000 nightly.
+pull requests and 500,000 in the manual `standard` suite.
 
 For a failed check, replay the reduced JSON with the ordinary harness.
 For a panic, use the raw artifact path printed by libFuzzer in place of

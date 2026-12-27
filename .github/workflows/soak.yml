@@ -1,11 +1,8 @@
 name: soak
 
-# An hour of one scenario through the real sender and receiver over a
-# modelled gigabit link, every night. It reports; it never gates a push.
-# Run it by hand from the Actions tab with workflow_dispatch.
+# Run one scenario on demand through the real sender and receiver over a
+# modelled gigabit link.
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       duration:
@@ -34,9 +31,12 @@ jobs:
       # decodes 1440p60 JPEG in one process with no headroom, and a soak
       # that drops frames for want of CPU says nothing about the engine.
       # --load 0 for the same reason as the CI harness job.
-      - run: >-
-          cargo harness --soak ${{ inputs.duration || '1h' }} --link 940 --load 0 --check
-          --only ${{ inputs.scenario || 'game-1080p60' }} --out soak-report
+      - env:
+          DURATION: ${{ inputs.duration || '1h' }}
+          SCENARIO: ${{ inputs.scenario || 'game-1080p60' }}
+        run: >-
+          cargo harness --soak "$DURATION" --link 940 --load 0 --check
+          --only "$SCENARIO" --out soak-report
       - if: always()
         uses: actions/upload-artifact@v4
         with:

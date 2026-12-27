@@ -1,9 +1,14 @@
 name: reliability
 on:
-  schedule:
-    - cron: "11 1 * * *"
-    - cron: "23 3 * * 0"
   workflow_dispatch:
+    inputs:
+      suite:
+        description: "Standard checks (~1 h) or long stream only (~5.5 h)"
+        type: choice
+        default: standard
+        options:
+          - standard
+          - long
   pull_request:
     paths: ["crates/**", "xtask/**", "scripts/fuzz-timing.sh", ".github/workflows/reliability.yml"]
 
@@ -13,7 +18,7 @@ permissions:
 jobs:
   obs:
     runs-on: macos-latest
-    if: github.event.schedule != '23 3 * * 0'
+    if: inputs.suite != 'long'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +34,7 @@ jobs:
           name: obs-chaos
           path: obs-chaos.log
   timing-fuzz:
-    if: github.event.schedule != '23 3 * * 0'
+    if: inputs.suite != 'long'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -48,7 +53,7 @@ jobs:
           name: timing-fuzz
           path: harness-report/fuzz/
   streams:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
@@ -58,7 +63,7 @@ jobs:
         run: cargo build --release --package harness
       # Each step and seed below runs whatever the ones before it found, so
       # one failure does not hide another.
-      - if: github.event.schedule != '23 3 * * 0'
+      - if: inputs.suite != 'long'
         name: Clock, mixer, congestion and recovery
         run: |
           failed=0
@@ -67,7 +72,7 @@ jobs:
             target/release/harness --overlap --chaos 15m --only game-1080p60 --load 0 --check --seed "$seed" --out "harness-report/stream-$seed" || failed=1
           done
           exit $failed
-      - if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event.schedule != '23 3 * * 0' }}
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.suite != 'long' }}
         name: Device outages, format changes and slow peers
         run: |
           failed=0
@@ -75,10 +80,10 @@ jobs:
             target/release/harness --scenario "$profile" --only game-1080p60 --load 0 --check --seed 42 --out "harness-report/$profile" || failed=1
           done
           exit $failed
-      - if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event.schedule != '23 3 * * 0' }}
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.suite != 'long' }}
         name: TCP loss and jitter inside a fresh network namespace
         run: sudo scripts/chaos-netem.sh
-      - if: github.event.schedule == '23 3 * * 0'
+      - if: inputs.suite == 'long'
         name: Idle to motion and a long stream with intermittent failures
         run: |
           failed=0

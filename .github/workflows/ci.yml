@@ -132,9 +132,8 @@ jobs:
       - name: Overlapping failures on a live stream
         if: github.event_name == 'pull_request' && runner.os == 'Linux'
         run: cargo harness --chaos 60s --overlap --only game-1080p60 --seed 13 --load 0 --check --out harness-report/overlap
-      # A minute of the long-run mode, so its code path keeps working; the
-      # nightly soak workflow runs it for an hour. Its checks need minutes
-      # of data, so it reports without --check.
+      # Exercise soak mode for a minute. Its checks need more data, so
+      # leave --check to the manual soak workflow.
       - run: cargo harness --soak 60s --only game-1080p60 --load 0 --out harness-report/soak
       - if: always()
         uses: actions/upload-artifact@v4

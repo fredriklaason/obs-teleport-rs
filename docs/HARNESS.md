@@ -314,11 +314,11 @@ The checks, with their limits as constants at the top of
 
 The slope, not the difference between two readings, judges memory: the
 allocator moves resident memory by a few MiB either way, and a leak shows
-as a trend. CI runs a 60 s soak so the code keeps working (too short for
-the latency and memory checks); `.github/workflows/soak.yml` runs an hour
-every night over `--link 940` and uploads `soak-report`. It never gates a
-push. It runs `game-1080p60`: a 4-vCPU runner has no headroom for 1440p60
-JPEG in one process.
+as a trend. CI runs a 60 s soak, too short for the latency and memory
+checks. For a longer run, open **Actions → soak → Run workflow** and
+choose a duration and scenario. The defaults are `1h` and `game-1080p60`
+because a 4-vCPU runner has no headroom for 1440p60 JPEG in one process.
+The workflow uses `--link 940` and uploads `soak-report`.
 
 #### `--fast [--cpu <percent>]`
 
