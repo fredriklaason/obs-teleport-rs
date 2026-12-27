@@ -731,8 +731,7 @@ their true colour on the receiver.
   handoff budget (4 ms or half an interval, whichever is smaller) and
   2 ms of margin. Round up to a whole millisecond and cap at 1 s.
   (Multiples of 5 ms put connections over one path on one target, but
-  cost up to 5 ms each; the lined-up microphone and camera follow the
-  target whatever it is.)
+  cost up to 5 ms each.)
   The sound must meet the same target, so for a sender that reports its
   audio timing (`AudioTiming`, §4), the source also samples its audio
   packets over the same window: the largest capture-to-arrival time
@@ -760,7 +759,7 @@ their true colour on the receiver.
   Once picked, the target moves only when conditions change for good:
   each move is itself a disturbance (OBS places the sound afresh, with
   picture and sound apart for a few seconds; the picture repeats or skips
-  a frame; the lined-up microphone and camera move). Over spans of
+  a frame). Over spans of
   500 ms, the source works out the target the second latest frame of each
   span would have needed; a span is late when that is more than 5 ms over
   the target (more than the 3 ms a frame may come late and keep its place
@@ -866,8 +865,8 @@ their true colour on the receiver.
   - **Persistent A/V re-sync.** In buffered playback (`Basis::Picture`), only
     when the sender confirms persistent OBS audio buffering (`buffering_us >= 20 ms`)
     for 2 s (or already reports it during initial settle), `Timing::sync_audio`
-    raises the picture delay (and therefore synced local devices and audio-only
-    track followers) in 5 ms steps up to `MAX_AV_SYNC_DELAY_NS` (250 ms) so
+    raises the picture delay and its audio track followers in 5 ms steps
+    up to `MAX_AV_SYNC_DELAY_NS` (250 ms) so
     picture and sound return to lip-sync without triggering OBS-wide audio
     buffering on the receiver. The reported hold is the **minimum**
     across callbacks. As at normal startup, allow 10 ms for later
@@ -877,8 +876,8 @@ their true colour on the receiver.
     picture plays no track itself, a separate Audio Track source feeds
     its buffering changes back to the picture it follows.
     Intermittent or recurring stalls without
-    confirmed sender OBS buffering leave video and synced local devices
-    untouched while `Playout` still keeps audio audible. When confirmed sender
+    confirmed sender OBS buffering leave video untouched while `Playout`
+    still keeps audio audible. When confirmed sender
     buffering clears for 4 s, the picture delay steps back down to the
     connection's target (what picture and sound needed at settle, and any
     move since) and `Pacer` trims any superseded future frames so playback
@@ -900,6 +899,13 @@ their true colour on the receiver.
   would exceed 500 ms, Render Delay is unavailable, or the camera carries
   the audio, use Video Delay (Async). A shared camera and mic gets no
   additional Sync Offset.
+
+  Local devices take the first settled delay per connection. Updating
+  Render Delay clears its textures, leaving the camera transparent until
+  the queue fills. Later playback adjustments only move the picture and
+  its audio tracks. **Resync** applies the current picture delay once,
+  directly on the UI thread, to the already applied device choices.
+  The switch removes and restores the locked delay.
 
   The receiver saves its own contributions, the difference between the
   camera's requested delay and the slider, and its filter UUID. That keeps

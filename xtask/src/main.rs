@@ -4146,6 +4146,7 @@ unsafe fn run_smoke(
         let get_id: GetString = unsafe { func(lib, b"obs_source_get_id")? };
         let frame_interval: unsafe extern "C" fn() -> u64 =
             unsafe { func(lib, b"obs_get_frame_interval_ns")? };
+        let enabled: PropertyVisible = unsafe { func(lib, b"obs_property_enabled")? };
         let cstr = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).expect("no NUL");
         let (binary_c, data_c) = (cstr(&binary), cstr(&bundle.join("Resources")));
         let mut module = std::ptr::null_mut();
@@ -4258,23 +4259,64 @@ unsafe fn run_smoke(
         let added = || unsafe { get_offset(mic) } - USER_OFFSET;
         let start = Instant::now();
         let interval = Duration::from_nanos(16_666_667);
+        // Start the camera test near two frames of delay at 60 fps.
+        let age = if camera_chaos { 14_000_000 } else { 0 };
         let mut i = 0u32;
         while start.elapsed() < Duration::from_secs(8)
             && (added() == 0 || camera_delay(filter_name).is_none())
         {
             std::thread::sleep((start + interval * i).saturating_duration_since(Instant::now()));
-            sender.push_video(&frame, engine::clock::now(), &color);
+            sender.push_video(&frame, engine::clock::now() - age, &color);
             i += 1;
         }
         let picked = added();
         let filter = camera_delay(filter_name);
         let camera_result = if camera_chaos {
+            // Sustained late game frames move playback by more than a tick.
+            // Both local devices must stay put until the actual button click.
+            let late = picked.max(0) as u64 + 4_000_000;
             // SAFETY: both sources live through the synchronous probe.
             unsafe {
                 chaos::camera(lib, camera, || {
-                    sender.push_video(&frame, engine::clock::now(), &color)
+                    sender.push_video(&frame, engine::clock::now() - late, &color)
                 })
             }
+            .and_then(|report| {
+                if added() != picked || camera_delay(filter_name) != filter {
+                    return Err("local devices followed a midstream playback change".into());
+                }
+                // SAFETY: the picture outlives the dialog and all callbacks.
+                let clicked = unsafe {
+                    let props = (api.source_properties)(picture);
+                    let get = |key: &CStr| (api.properties_get)(props, key.as_ptr());
+                    let button = get(c"sync-resync");
+                    let switch = get(c"sync-enabled");
+                    let settings = (api.source_settings)(picture);
+                    let toggle = |on| {
+                        (api.data_set_bool)(settings, c"sync-enabled".as_ptr(), on);
+                        (api.property_modified)(switch, settings);
+                        enabled(button)
+                    };
+                    let clicked = !button.is_null() && !switch.is_null()
+                        && enabled(button) && !toggle(false) && toggle(true)
+                        && (api.button_clicked)(button, picture);
+                    (api.data_release)(settings);
+                    (api.properties_destroy)(props);
+                    clicked
+                };
+                let new = added();
+                let tick = unsafe { frame_interval() } as i64;
+                let updated = camera_delay(filter_name);
+                if !clicked || new <= picked || updated == filter
+                    || !updated.as_ref().is_some_and(|(kind, setting)| {
+                        let actual = (setting * 1_000_000 / tick - 1).max(0) * tick;
+                        kind.as_c_str() == c"gpu_delay" && (actual - new).abs() * 2 <= tick
+                    })
+                {
+                    return Err(format!("Resync clicked={clicked}, mic {picked} -> {new} ns, camera {filter:?} -> {updated:?}"));
+                }
+                Ok(format!("{report}, local delay held until Resync ({} to {} ms)", picked/1_000_000, new/1_000_000))
+            })
         } else {
             Ok(String::new())
         };

@@ -40,6 +40,7 @@ const SPLIT_INFO: &CStr = c"split-info";
 const DOUBLED: &CStr = c"doubled-audio";
 const STATISTICS: &CStr = c"statistics";
 const SYNC_GROUP: &CStr = c"sync-settings";
+const RESYNC: &CStr = c"sync-resync";
 /// Why the sync group is greyed out.
 const SYNC_OFF: &CStr = c"sync-off";
 pub(crate) const MANUAL_ADDRESS: &CStr = c"manual-address";
@@ -367,8 +368,7 @@ struct Sink {
     status: Mutex<Option<Status>>,
     /// Address of the current connection, for `save`.
     connected: Mutex<Option<SocketAddr>>,
-    /// The microphone and camera of this PC that play this delay too; a
-    /// picture source's only.
+    /// Local devices hold the connection's initial delay until Resync.
     sync: Lineup,
 }
 
@@ -545,7 +545,11 @@ impl Sink {
         if changed && let Some(delay) = delay {
             if self.video && self.sends_video.load(Ordering::Relaxed) {
                 lock(&self.published).1 = Some(delay);
-                self.sync.delay_picked(delay);
+                // Audio tracks follow every move. Changing a local Render
+                // Delay empties its queue and makes the camera disappear.
+                if picked {
+                    self.sync.delay_picked(delay);
+                }
             }
             let ms = |ns: u64| ns / 1_000_000;
             if let Some(raises) = raises {
@@ -684,7 +688,7 @@ impl FrameSink for Sink {
             if !picture.video {
                 return;
             }
-            // Only move video (and synced local mic/camera) when the sender
+            // Only move video for A/V sync when the sender
             // confirms persistent OBS audio buffering — never on transient or
             // recurring link/CPU stalls. A separate track follows the
             // picture, so its timing cannot move the delay on its own.
@@ -853,6 +857,32 @@ impl<K: Kind> Receiver<K> {
         })
     }
 
+    /// Properties edits are deferred until OK. Never retime the old
+    /// devices or use a previous connection's held picture on a click.
+    fn resync_delay(&self, settings: DataRef<'_>) -> Option<u64> {
+        if settings.bool(UNBUFFERED) || !self.sink.sync.matches_devices(settings) {
+            return None;
+        }
+        if lock(&self.sink.published).0 != target(settings)
+            || !matches!(
+                *lock(&self.sink.status),
+                Some(Status::Connected {
+                    sends_video: true,
+                    ..
+                })
+            )
+        {
+            return None;
+        }
+        self.sink.delay().filter(|&delay| delay > 0)
+    }
+
+    fn update_resync(&self, props: &PropertiesView<'_>, settings: DataRef<'_>) {
+        if let Some(button) = props.get(RESYNC) {
+            button.set_enabled(self.resync_delay(settings).is_some());
+        }
+    }
+
     /// Whether a pairing code matters for the stream in `settings`. A source
     /// with a code refuses open streams, so one that is set always shows.
     fn wants_code(&self, settings: DataRef<'_>) -> bool {
@@ -885,6 +915,7 @@ impl<K: Kind> Receiver<K> {
         if !K::VIDEO {
             return changed;
         }
+        self.update_resync(props, settings);
         self.split.review(settings);
         let sent = self.sender(settings).map_or(0, |sender| sender.tracks);
         let prepared = self.split.prepared(settings);
@@ -1234,7 +1265,29 @@ impl<K: Kind> InputSource for Receiver<K> {
         });
         if K::VIDEO {
             props.add_group(SYNC_GROUP, "Sync local devices with the stream", |props| {
-                lineup::properties(props, self.sink.source.settings().view());
+                props.add_bool(lineup::ENABLED, "Delay mic and camera")
+                    .long_description(
+                        "Keep the delay picked when the stream connects. Turn off to remove it without clearing your device choices.",
+                    )
+                    .on_modified(|receiver, props, settings| {
+                        receiver.update_resync(props, settings);
+                        true
+                    });
+                props.add_button(RESYNC, "Resync", |receiver, props| {
+                    let settings = receiver.sink.source.settings();
+                    if let Some(delay) = receiver.resync_delay(settings.view()) {
+                        receiver.sink.sync.resync(delay);
+                    }
+                    receiver.update_resync(props, settings.view());
+                    if let Some(status) = props.get(STATUS) {
+                        status.set_description(&receiver.readout().summary);
+                    }
+                    true
+                })
+                .long_description(
+                    "Match the selected devices to the current playback delay now. The camera may blink once. Click OK to apply device changes first.",
+                );
+                lineup::devices(props, self.sink.source.settings().view(), Self::update_resync);
                 props.add_info(
                     SYNC_OFF,
                     "Off while <b>Show frames immediately</b> is on, under <b>Show Advanced</b>.",
@@ -1268,8 +1321,9 @@ impl<K: Kind> InputSource for Receiver<K> {
                     .long_description(
                         "Leave off for smoother video and automatic mic and camera sync. Turning this on reduces delay but can cause stutter and disables local sync.",
                     )
-                    .on_modified(|_, props, settings| {
+                    .on_modified(|receiver, props, settings| {
                         let immediate = settings.bool(UNBUFFERED);
+                        receiver.update_resync(props, settings);
                         if let Some(sync) = props.get(SYNC_GROUP) {
                             sync.set_enabled(!immediate);
                         }

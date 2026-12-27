@@ -589,7 +589,9 @@ pub(super) unsafe fn camera(
     // SAFETY: video is running.
     let before = unsafe { (ticks(), lagged()) };
     let start = Instant::now();
-    for i in 0..420 {
+    // Keep pushing long enough to cover even the receiver's 10 s path
+    // for a lasting delay increase on a jittery machine.
+    for i in 0..720 {
         sleep(
             (start + Duration::from_nanos(i * 1_000_000_000 / 60))
                 .saturating_duration_since(Instant::now()),
@@ -633,6 +635,15 @@ pub(super) unsafe fn camera(
     let mut changes = Vec::new();
     let mut previous = 0u8;
     for (at, y) in records.into_inner().unwrap() {
+        // Even our darkest camera frame is well above black. An empty
+        // Render Delay queue exposes the background for just a few ticks,
+        // too briefly for the gap check below to catch.
+        if previous != 0 && y < 30 {
+            return Err(format!(
+                "camera disappeared at {:?} (Y={y})",
+                at.duration_since(start)
+            ));
+        }
         if y.abs_diff(previous) > 5 && at.duration_since(start) > Duration::from_secs(1) {
             changes.push(at);
             previous = y;
@@ -650,7 +661,7 @@ pub(super) unsafe fn camera(
         worst[0],
         worst[1]
     );
-    // The pause, the last fault, ends 1.8 s before the end: a camera that
+    // The pause, the last fault, ends well before the end: a camera that
     // stays frozen after a fault fails at any speed.
     let running = |within: u64| {
         changes
@@ -664,10 +675,10 @@ pub(super) unsafe fn camera(
             Err(format!("{report}; it stopped"))
         };
     }
-    // 348 pictures are sent after the first second. The camera and OBS each
+    // 648 pictures are sent after the first second. The camera and OBS each
     // run at 60 Hz on a clock of their own: while a picture lands next to a
     // tick, as many as every other one is replaced before it is drawn.
-    if changes.len() < 150
+    if changes.len() < 280
         || worst[0] > Duration::from_millis(100)
         || worst[1] > Duration::from_millis(300)
         || worst[1] < Duration::from_millis(150)

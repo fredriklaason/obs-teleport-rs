@@ -228,8 +228,17 @@ streaming PC’s mixer by sending their audio tracks or by sending each source.
 **A microphone and camera on the streaming PC** are live, while the
 gameplay they react to arrives the delay later, so voice and face come
 slightly early. Under **Sync local devices with the stream**, pick a
-**Microphone** and **Camera**. Teleport RS delays them to match the
-incoming video. The microphone list includes Mic/Aux, Audio Input Capture, JACK Input Client
+**Microphone** and **Camera**, then click **OK**. Both keep the delay
+picked when the connection settles, even if playback adjusts later.
+Reconnecting picks a new delay.
+
+To match the current playback delay, click **Resync** just below
+**Delay mic and camera**. This takes effect immediately and keeps your
+own timing adjustments. The camera may blink once if OBS needs to
+change its delay. If the dialog was open while connecting, click
+**Refresh** after the picture starts.
+
+The microphone list includes Mic/Aux, Audio Input Capture, JACK Input Client
 and cameras with sound. The camera list includes Video Capture Device,
 capture cards, Blackmagic and NDI sources. A microphone that OBS does not capture yet needs one of those
 first (Settings → Audio → Mic/Auxiliary Audio, or an Audio Input Capture
@@ -424,8 +433,9 @@ increases its own audio buffering whenever a local audio source stalls (common
 during game launches/switches with Application Audio Capture or virtual audio
 drivers) and never shrinks it until OBS restarts. Teleport RS detects this
 automatically, keeps sound playing without adding global buffering to the
-streaming PC's OBS, and in buffered mode smoothly re-syncs the picture (and
-synced local mic/camera) up to 250 ms to stay in lip-sync. Restart OBS on the
+streaming PC's OBS, and in buffered mode re-syncs the picture up to 250 ms
+to stay in lip-sync. Use **Resync** if you want the local mic and camera
+to follow the new delay. Restart OBS on the
 sending PC to return to baseline delay, and check the sending PC's OBS log for
 `adding ... milliseconds of audio buffering (source: ...)` to see which source
 triggered it.

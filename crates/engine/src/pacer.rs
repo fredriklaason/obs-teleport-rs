@@ -81,8 +81,7 @@ const MARGIN_NS: u64 = 2_000_000;
 /// Delays are whole milliseconds. Multiples of 5 ms put connections over
 /// the same path on the same delay, but cost up to 5 ms on every one, and
 /// rounding the sound's need up that far put the audio lead's cushion on
-/// top. The microphone and camera lined up with a source follow its delay
-/// whatever it is.
+/// top.
 const STEP_NS: u64 = 1_000_000;
 /// Audio packets needed before their lateness counts toward the delay.
 const MIN_AUDIO_SAMPLES: u32 = 5;
@@ -118,8 +117,8 @@ const SPAN_NS: u64 = 500_000_000;
 /// A span is late when it needed more than this beyond the delay: more
 /// than the [`STICK_NS`] a frame may come late and still keep its place
 /// in the sequence of ticks. A frame a little later than that shows a tick
-/// late once, which no one sees; moving the delay is a disturbance (OBS
-/// places the sound afresh, the lined-up microphone and camera move).
+/// late once, which no one sees; moving the delay is a disturbance as OBS
+/// places the sound afresh.
 const RAISE_MARGIN_NS: u64 = 5_000_000;
 /// The delay follows a level shift, every frame later by about the same
 /// amount from then on (OBS's raw output taking over from Faster Frame
@@ -171,8 +170,7 @@ const AV_SYNC_STEP_NS: u64 = 5_000_000;
 const MAX_DELAY_NS: u64 = 1_000_000_000;
 /// Maximum automatic video playback delay when syncing video to persistent
 /// sender audio buffering. Beyond this, audio keeps adapting independently so
-/// a runaway OBS buffering ratchet never queues unbounded frames or over-delays
-/// synced local devices.
+/// a runaway OBS buffering ratchet never queues unbounded frames.
 pub const MAX_AV_SYNC_DELAY_NS: u64 = 250_000_000;
 /// Persistent elevated audio delay must hold this long before video delay
 /// raises to re-sync A/V, avoiding video jumps on transient bursts.

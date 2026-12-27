@@ -79,8 +79,8 @@ and music on track 3.
 3. Rename the new sources **Game**, **Chat** and **Music**.
 
 **Camera or mic on the streaming PC?** In the picture source, pick them
-under **Sync local devices with the stream**. Teleport RS uses the
-picture's playback target to delay them.
+under **Sync local devices with the stream**. They keep the delay picked
+when the stream connects. Click **Resync** to match the current playback delay.
 
 The [audio guide](docs/SETUP.md#separate-audio-on-the-streaming-pc)
 shows the routing diagram and how to hear alerts in your gaming headset

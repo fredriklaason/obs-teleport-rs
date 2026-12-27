@@ -157,11 +157,14 @@ separately for the full existing smoke suite.
   catches up. The final ten seconds must have continuous, correctly routed
   markers with at most 5 ms skew and no OBS-wide buffering increase.
 * A synthetic camera passes through the plugin's Render Delay filter.
+  Sustained late game frames must raise playback delay without changing
+  the mic offset, moving the camera filter or exposing the background.
+  Clicking **Resync** must then move both devices to the new delay.
   Rendered output must keep changing through clock jumps, repeats and
   resets. Gaps over 100 ms fail outside the intentional 200 ms pause,
   where the measured gap must be between 150 and 300 ms. If OBS lags more
   than a tenth of its frames, as on a slow software renderer, the test
-  only requires that the camera is still running after the last fault.
+  relaxes the gap limits but still checks visibility, sync and recovery.
 
 ## Linux packet loss
 

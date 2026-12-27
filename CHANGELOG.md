@@ -5,6 +5,14 @@ to one or two lines: what a user sees change, and the one number that
 matters. Leave out how it works and how it was measured; that belongs in
 the commit message. -->
 
+## 1.10.1 (2026-12-27)
+
+- Fixed a brief webcam flicker when playback delay changes midstream.
+  The local mic and camera now keep the delay picked at connection.
+- Click **Resync** below **Delay mic and camera** to match the current
+  playback delay. The camera may blink once when you do.
+- Update the streaming PC for this fix. The gaming PC can stay on 1.10.0.
+
 ## 1.10.0 (2026-12-23)
 
 - Fixed a short network stall sometimes restarting the stream and losing the

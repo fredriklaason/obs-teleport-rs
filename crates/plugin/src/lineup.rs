@@ -1,5 +1,6 @@
 //! Lines up a microphone and a camera of this PC with a Teleport RS
-//! picture source: both play the delay it picked (docs/DESIGN.md §7).
+//! picture source: both hold the delay it picked at connection or manual
+//! resync (docs/DESIGN.md §7).
 //!
 //! The gameplay arrives that delay after capture, while a live microphone
 //! and camera do not, so the voice and face come early. The microphone gets
@@ -8,14 +9,15 @@
 //! A camera carrying the microphone needs OBS's async filter for A/V sync.
 //! Keep the user's own offset and any adjustment to our filter.
 //!
-//! All changes run on OBS's UI thread ([`obs::queue_ui_task`]), where the
+//! All changes run on OBS's UI thread (a button or [`obs::queue_ui_task`]), where the
 //! Advanced Audio Properties and Filters windows make theirs.
 
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
 use obs::{
-    Data, DataRef, Level, Properties, RenderDelay, SourceHandle, SourceInfo, SourceRef, sys,
+    Data, DataRef, Level, Properties, PropertiesView, RenderDelay, SourceHandle, SourceInfo,
+    SourceRef, sys,
 };
 
 use crate::receiver::lock;
@@ -52,8 +54,8 @@ struct State {
     camera: String,
     /// "Delay mic and camera" is on.
     enabled: bool,
-    /// The last delay picked since OBS started, in ns. Use each saved
-    /// contribution until a connection picks a new one.
+    /// Local delay in ns, fixed until the next connection or manual resync.
+    /// Use each saved contribution until a connection picks a new one.
     delay: Option<u64>,
     mic_added: i64,
     mic_added_to: String,
@@ -115,6 +117,24 @@ impl Lineup {
         state.delay = Some(delay);
         drop(state);
         self.queue();
+    }
+
+    /// Resync acts immediately, so require an applied, enabled selection.
+    pub fn matches_devices(&self, settings: DataRef<'_>) -> bool {
+        let state = lock(&self.0);
+        state.enabled
+            && !state.removed
+            && settings.bool(ENABLED)
+            && !(state.mic.is_empty() && state.camera.is_empty())
+            && state.mic == settings.string(MIC)
+            && state.camera == settings.string(CAMERA)
+    }
+
+    /// The button already runs on the UI thread. Update the status line
+    /// before the properties dialog reads it back.
+    pub fn resync(&self, delay: u64) {
+        lock(&self.0).delay = Some(delay);
+        self.apply();
     }
 
     /// The picture source was removed: take back the offset and the filter.
@@ -436,12 +456,13 @@ fn listed(source: &SourceInfo, kinds: &[&str], flag: u32) -> bool {
 }
 
 /// The Microphone and Camera lists, for a picture source's properties.
-pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
+pub fn devices<S>(
+    props: &mut Properties<S>,
+    settings: DataRef<'_>,
+    on_change: fn(&S, &PropertiesView<'_>, DataRef<'_>),
+) {
     let mut sources = obs::input_sources();
     sources.sort_by_key(|s| s.name.to_lowercase());
-    props.add_bool(ENABLED, "Delay mic and camera").long_description(
-        "Turn off to remove the delay from the chosen mic and camera while keeping them selected.",
-    );
     let both = [MIC_KINDS, CAMERA_KINDS].concat();
     let lists = [
         (
@@ -472,7 +493,11 @@ pub fn properties<S>(props: &mut Properties<S>, settings: DataRef<'_>) {
             let name = sources.iter().find(|s| s.uuid == current);
             list = list.item(name.map_or("(not found)", |s| s.name.as_str()), &current);
         }
-        list.long_description(help);
+        list.long_description(help)
+            .on_modified(move |source, props, settings| {
+                on_change(source, props, settings);
+                true
+            });
     }
 }
 
